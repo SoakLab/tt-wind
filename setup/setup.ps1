@@ -86,13 +86,13 @@ try {
         }
         foreach ($store in $stores) { Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null }
         Set-TestSigning on
-        Write-Host (Say "`nReady. Restart the PC, then run 2_install.cmd." "`n준비가 끝났습니다. PC를 다시 시작한 뒤 2_install.cmd 를 실행하세요.") -ForegroundColor Green
+        Write-Host (Say "`nReady. Restart the PC (Restart, not Shut down), then run 2_install.cmd." "`n준비가 끝났습니다. PC를 '다시 시작'한 뒤 2_install.cmd 를 실행하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.") -ForegroundColor Green
     }
 
     if ($Step -eq 'install') {
         if (-not (Test-SigningOn)) {
-            throw (Say 'Test signing is not active yet. Run 1_prepare.cmd and restart the PC first.' `
-                       '테스트 서명 모드가 아직 적용되지 않았습니다. 1_prepare.cmd 를 실행하고 PC를 다시 시작했는지 확인하세요.')
+            throw (Say 'Test signing is not active yet. Run 1_prepare.cmd and restart the PC first (Restart, not Shut down).' `
+                       "테스트 서명 모드가 아직 적용되지 않았습니다. 1_prepare.cmd 를 실행한 뒤 PC를 '다시 시작'하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.")
         }
         $thumbprint = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer).Thumbprint
         if ($stores | Where-Object { -not (Test-Path "$_\$thumbprint") }) {
@@ -126,8 +126,8 @@ try {
         }
         Save-State
         Set-ItemProperty $hvci -Name Enabled -Value 0 -Type DWord
-        Write-Host (Say "`nMemory Integrity is off. Restart the PC, then run 2_install.cmd again." `
-                        "`n메모리 무결성을 껐습니다. PC를 다시 시작한 뒤 2_install.cmd 를 다시 실행하세요.") -ForegroundColor Green
+        Write-Host (Say "`nMemory Integrity is off. Restart the PC (Restart, not Shut down), then run 2_install.cmd again." `
+                        "`n메모리 무결성을 껐습니다. PC를 '다시 시작'한 뒤 2_install.cmd 를 다시 실행하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.") -ForegroundColor Green
     }
 
     if ($Step -eq 'undo') {

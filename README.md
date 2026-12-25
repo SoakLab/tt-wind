@@ -33,6 +33,9 @@ The driver now reads which connection the card is on, and leaves that range alon
   [another Windows driver](https://github.com/Enigma-Labs-Technology/tt-win-kmd/blob/main/CHANGELOG.md).
 - Three settings of the card's memory windows can stop the card or the PC. The driver accepts them,
   but uses the nearest safe setting. [docs/contract.md](docs/contract.md) says which.
+- When the PC goes to sleep, programs lose their view of the card first. Reading a card without power
+  can freeze the PC.
+- The card can reach the PC's memory only while its window leads to the driver's own buffer.
 - A power plug that is not pushed in all the way is reported.
 
 **Faster**
@@ -70,20 +73,27 @@ The driver now reads which connection the card is on, and leaves that range alon
 2. In PowerShell, in this folder, run `powershell -ExecutionPolicy Bypass -File setup\build.ps1`.
    It downloads about 310 MB of Microsoft's driver kit from nuget.org, under Microsoft's licence
    terms, and signs the driver with a certificate made on your PC.
-3. In `build\package`, run `1_prepare.cmd` and restart the PC.
+3. In `build\package`, run `1_prepare.cmd` and restart the PC. Choose Restart: after Shut down,
+   Windows keeps the old setting if its fast startup is on.
 4. Save your work, then run `2_install.cmd`. It installs the driver and asks the card for its
    status.
 5. Only if step 4 says that the driver did not load: run `3_core_isolation_off.cmd`, restart the PC
-   and repeat step 4. This turns off Memory Integrity, a protection of Windows. If it is on, you
-   probably need this step: Windows then refused another driver that was signed like this one.
+   and repeat step 4. This turns off Memory Integrity, a protection of Windows. Microsoft's
+   [documentation](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)
+   says that a driver signed like this one loads with it on, but one PC refused another such driver
+   until it was off.
 
 When all is well, step 4 shows `3 (message queue located)`, `Firmware errors : none` and
 `6 (verified - sysmem armed)`. The PCIe tile is `x = 2` on p150 boards and `x = 11` on p100 boards.
 Then, while no other program uses the card, `ttwind-info bench` measures its speed. It takes about
 a second and puts back the 2 MiB of card memory that it uses.
 
-To go back, run `undo.cmd` and restart. If the PC no longer starts, switch it off, take the card
-out, start it and run `undo.cmd`.
+To go back, run `undo.cmd` and restart.
+
+If the PC no longer starts, switch it off and on until Windows shows its recovery screen (two or
+three times). In Troubleshoot > Advanced options > Command Prompt, run
+`bcdedit /set {default} testsigning off`. Windows then starts without the driver, and `undo.cmd`
+removes it. Or switch the PC off, take the card out, start it and run `undo.cmd`.
 
 If you try this on a card, please [open an issue](../../issues) with the output of step 4. It is
 also in the `log-install` file next to the scripts; delete the PC and account names at the top of
@@ -137,13 +147,18 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
    "C++를 사용한 데스크톱 개발" 항목과 함께 설치합니다.
 2. 이 폴더에서 PowerShell을 열고 `powershell -ExecutionPolicy Bypass -File setup\build.ps1`을 실행합니다.
    Microsoft의 드라이버 개발 도구 약 310MB를 받아 빌드하고, 이 PC에서 만든 인증서로 서명합니다.
-3. `build\package` 폴더에서 `1_prepare.cmd`를 실행하고 PC를 다시 시작합니다.
+3. `build\package` 폴더에서 `1_prepare.cmd`를 실행하고 PC를 다시 시작합니다. 꼭 "다시 시작"을 고르세요. 윈도우의
+   빠른 시작이 켜져 있으면, 시스템 종료 후 켜는 것으로는 적용되지 않습니다.
 4. 작업하던 것을 저장하고 `2_install.cmd`를 실행합니다. 드라이버를 설치하고 카드가 응답하는지 확인합니다.
 5. 4번에서 드라이버가 올라오지 않았다고 나올 때만 `3_core_isolation_off.cmd`를 실행하고, 다시 시작한 뒤 4번을
-   반복합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계이고, 이 보호가 켜져 있으면 필요할 가능성이 높습니다.
+   반복합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계이고, [마이크로소프트 문서](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)에는
+   켜 둔 채로도 이런 서명의 드라이버가 올라간다고 되어 있지만, 비슷한 드라이버가 막힌 PC도 있었습니다.
 
-되돌리려면 `undo.cmd`를 실행하고 다시 시작합니다. PC가 켜지지 않으면 전원을 끄고 카드를 뺀 뒤, 켜서 `undo.cmd`를
-실행합니다.
+되돌리려면 `undo.cmd`를 실행하고 다시 시작합니다.
+
+PC가 켜지지 않으면 복구 화면이 나올 때까지 두세 번 껐다 켭니다. 문제 해결 > 고급 옵션 > 명령 프롬프트에서
+`bcdedit /set {default} testsigning off`를 실행하면 윈도우가 이 드라이버 없이 켜지고, 그다음 `undo.cmd`로
+지우면 됩니다. 전원을 끄고 카드를 뺀 뒤, 켜서 `undo.cmd`를 실행해도 됩니다.
 
 설치가 잘 되었으면 카드를 쓰는 다른 프로그램이 없을 때 `ttwind-info bench`로 속도를 재 볼 수 있습니다. 1초쯤
 걸리고, 쓴 자리는 원래 내용으로 되돌려 놓습니다.
