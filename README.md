@@ -4,9 +4,9 @@ Windows driver for Tenstorrent Blackhole PCIe cards. This is a fork of
 [InputNamePlz/tt-wind](https://github.com/InputNamePlz/tt-wind) in which one driver serves both
 p100 and p150 boards. It is a community project, not made or supported by Tenstorrent.
 
-> **Status: this version has not run on a real card yet.** The original was developed on a p100a.
-> The changes here were checked against Tenstorrent's Linux driver and public documentation, and
-> tested against a simulated p100a and p150a. How a real p150 reacts is not known.
+> **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). Restarting the card
+> (`ttwind-info reset`), sleep of the PC and running models have not been tried on it. This version has
+> not run on a p100 or p150b; the p100a was only simulated.
 
 [한국어 안내](#한국어-안내)
 
@@ -54,6 +54,25 @@ The driver now reads which connection the card is on, and leaves that range alon
 - `setup\build.ps1` builds, tests and signs the driver without an installed Windows Driver Kit.
 - `tests/board-sim` runs the whole driver against a simulated card.
 
+## Results on a p150a
+
+The card was in a slot that gives it PCIe Gen4 x4, 7.9 GB/s. It can do Gen5 x16.
+
+| `ttwind-info bench` | Result |
+|---|---|
+| Write to the card's memory | 5.5 to 5.7 GB/s |
+| Read 4 bytes | 0.93 to 0.99 us |
+| Aim a memory window | 1.3 to 1.5 us |
+
+The driver loaded with Memory Integrity on, after one restart.
+
+262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed.
+Some of them need no card. The others covered memory windows, all DRAM channels, host memory, the
+firmware, the clock, and small programs on the RISC-V cores. Tests that reset the card or change its
+power limit were left out, and 45 were skipped, many of them because they are for other cards. The 14
+tests of memory windows only ran with a version check in the test switched off, because tt-umd reports
+the driver version as 0.0.0 on Windows.
+
 ## Before you install
 
 - Windows only accepts this driver with Secure Boot off and test signing on. That makes the PC
@@ -62,9 +81,9 @@ The driver now reads which connection the card is on, and leaves that range alon
 - On p150 boards, do not run `ttwind-info reset`, `arcmsg` or `sysmemtest`. They have not been
   tried there. During a reset a p150 leaves the PCIe bus for a moment, and nobody knows yet how
   Windows takes that.
-- The driver alone does not run models. That also takes the original author's Windows ports of
-  [tt-umd](https://github.com/InputNamePlz/tt-umd/tree/windows-v3) and
-  [tt-metal](https://github.com/InputNamePlz/tt-metal/tree/windows).
+- The driver alone does not run models. That also takes Windows ports of tt-umd and tt-metal, both by the
+  original author: [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) with the changes that go with
+  this driver, and [tt-metal](https://github.com/InputNamePlz/tt-metal/tree/windows).
 
 ## Install
 
@@ -118,8 +137,17 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 [원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 두 카드를 모두 쓰게 했습니다.
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
-> **이 버전은 아직 실제 카드에서 돌려 보지 않았습니다.** Tenstorrent의 리눅스 드라이버, 공개 문서와 맞춰
-> 보고, p100a와 p150a를 흉내 낸 프로그램으로만 시험했습니다.
+> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. 카드 재시작(`ttwind-info reset`),
+> PC 절전, AI 모델 실행은 해 보지 않았습니다. 이 버전을 p100과 p150b에서 돌려 본 적은 없습니다.
+
+**p150a에서 확인한 결과**
+
+- PCIe Gen4 x4 슬롯(초당 7.9GB)에서 카드 메모리에 쓰는 속도는 초당 5.5~5.7GB, 4바이트를 읽는 시간은
+  0.93~0.99마이크로초였습니다.
+- "메모리 무결성"을 켜 둔 채로, 다시 시작 한 번으로 설치되었습니다.
+- [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)의 시험 262개를 통과했고 실패는 없었습니다. 카드 없이 도는
+  시험도 일부 있습니다. 카드를 재시작하거나 전력 한계를 바꾸는 시험은 뺐습니다. RISC-V 코어에서 작은 프로그램을
+  돌리는 시험도 통과했습니다.
 
 **원본에서 바뀐 점**
 
