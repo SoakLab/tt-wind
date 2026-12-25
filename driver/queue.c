@@ -197,9 +197,10 @@ TtWindEvtIoDeviceControl(
      * armed reset is stale - the reset reclaimed its TLB windows and
      * invalidated its view of the device. Every ioctl from it fails as
      * device-gone; the handle that issued the reset was carried forward
-     * to the current generation and passes. Reading the generation
-     * without a lock is safe: it is only written by RESET_DEVICE, which
-     * runs on this same sequential queue.
+     * to the current generation and passes. The same goes for a handle
+     * from before a sleep. Reading the generation without a lock is
+     * safe: it is only written by RESET_DEVICE, which runs on this same
+     * sequential queue, and while the queue is stopped.
      */
     if (fileObject != NULL &&
         TtWindGetFileContext(fileObject)->ResetGeneration !=

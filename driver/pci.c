@@ -20,7 +20,8 @@
  *    passes them on unchanged (tt-isa-documentation,
  *    BlackholeA0/PCIExpressTile/README.md, "Outbound iATU"), and the
  *    A3 message does not stop its RISC-V cores. What a killed program
- *    left running there would write into other memory of the PC.
+ *    left running there, still using its part of the buffer, would write
+ *    into other memory of the PC.
  *  - A PCIe read request size of 4096 bytes. Windows leaves it at 512,
  *    so the card would have to ask eight times as often while it copies
  *    commands and data out of host memory. Only a limited number of

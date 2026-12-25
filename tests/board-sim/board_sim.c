@@ -81,6 +81,7 @@ typedef struct {
     UINT32  AnswerUs;    /* how long it works on one message              */
     BOOLEAN ApbNotOnNoc; /* ARC registers read as zero over the NOC       */
     BOOLEAN NoNocIdPage; /* the driver cannot map the NOC_ID page         */
+    BOOLEAN BadWindow;   /* the window leads somewhere else in host memory */
     BOOLEAN CableFault;
     BOOLEAN OtherOrder;  /* Windows lists the BARs in another order       */
 } BOARD;
@@ -238,9 +239,9 @@ static UINT64 HostPhys;          /* every new one sits somewhere else  */
 static int CardViews, HostViews; /* what programs have mapped          */
 
 /*
- * While the card may use the bus, whatever it sends has to end up in the
- * driver's buffer. Addresses that match no window of the outbound iATU go
- * out unchanged, so without the window it would write to other memory.
+ * While the card may use the bus, its window has to lead to the driver's
+ * buffer. Addresses that match no window of the outbound iATU go out
+ * unchanged, so without it the card would write to other memory.
  */
 static void CheckReach(void)
 {
@@ -414,7 +415,8 @@ static void HostAccess(UINT64 Address, BOOLEAN Write, UINT32 *Value)
             if (Write || phys < HostPhys || phys + 4 > HostPhys + HOST_SIZE) {
                 break;
             }
-            *Value = *(UINT32 *)(HostVa + (phys - HostPhys));
+            *Value = Card.Board.BadWindow
+                         ? 0 : *(UINT32 *)(HostVa + (phys - HostPhys));
             return;
         }
     }
@@ -674,6 +676,7 @@ PVOID MmAllocateContiguousMemorySpecifyCacheNode(
 {
     CHECK(Lowest.QuadPart == 0 && Boundary.QuadPart == 0 && Node == 0);
     CHECK(Highest.QuadPart == (1ll << 58) - 1 && CacheType == MmCached);
+    CHECK((Config16(COMMAND) & 4) == 0); /* this can take a while */
     if (Bytes != HOST_SIZE) {
         return NULL;
     }
@@ -770,18 +773,19 @@ PVOID MmMapLockedPagesSpecifyCache(PMDL Mdl, KPROCESSOR_MODE Mode,
 }
 
 /*
- * With the queue stopped it is the driver that takes a view away, not its
- * owner. The lock then keeps the owner from exiting in the middle of it.
+ * Outside the queue the lock is held until a view is gone. Otherwise its
+ * owner could exit in the middle of it, or the card could lose its power
+ * while the view is there and no longer in the list.
  */
-static void CheckOwnerStays(void)
+static void CheckViewLock(void)
 {
-    CHECK(QueueRunning || Ctx->StateLock->Held);
+    CHECK(QueueBusy || Ctx->StateLock->Held);
 }
 
 VOID MmUnmapLockedPages(PVOID Va, PMDL Mdl)
 {
     CHECK(Va != NULL && Mdl != NULL);
-    CheckOwnerStays();
+    CheckViewLock();
     CardViews--;
 }
 
@@ -816,7 +820,7 @@ NTSTATUS ZwUnmapViewOfSection(HANDLE Process, PVOID Base)
 {
     CHECK(Process == ZwCurrentProcess());
     CHECK(Base == (PVOID)(ULONG_PTR)0x7000000000);
-    CheckOwnerStays();
+    CheckViewLock();
     HostViews--;
     return STATUS_SUCCESS;
 }
@@ -1383,6 +1387,22 @@ static TTWIND_QUERY_SYSMEM_OUT QuerySysmem(void)
     return out;
 }
 
+/* After a sleep the programs find their handles dead and open new ones. */
+static void Reopen(void)
+{
+    const WDFFILEOBJECT files[] = { A, B };
+    TTWIND_DEVICE_INFO_OUT info;
+    UINT32 i;
+
+    for (i = 0; i < ARRAYSIZE(files); i++) {
+        CHECK(Ioctl(files[i], IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                    sizeof(info)) == STATUS_DEVICE_REMOVED);
+        Close(files[i]);
+        Open(files[i]);
+    }
+    CHECK(CardViews == 0 && HostViews == 0);
+}
+
 /* The card is set up and usable, with its power on. */
 static void CheckUp(BOOLEAN FirmwareTalks)
 {
@@ -1664,7 +1684,7 @@ static void TestSleep(void)
 {
     struct SIM_REQUEST late = { IOCTL_TTWIND_CONFIGURE_TLB, A };
     UINT64 bar, window, host;
-    UINT32 accesses, id;
+    UINT32 accesses, id, again;
 
     Start(&P150);
     CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
@@ -1675,7 +1695,7 @@ static void TestSleep(void)
     PowerDown();
     CHECK(HostViews == 1); /* the PC's own memory is still there */
 
-    /* Its own window, but the card has no power. */
+    /* It had this window, but now the card has no power. */
     accesses = Card.Accesses;
     ((TTWIND_CONFIGURE_TLB_IN *)late.Buffer)->TlbId = id;
     late.InLength = sizeof(TTWIND_CONFIGURE_TLB_IN);
@@ -1689,19 +1709,20 @@ static void TestSleep(void)
     Card.PowerOnAt = Card.Now;
     Card.Board.QueueAtMs = Card.Board.ReadyAtMs = 2000;
     PowerUp(FALSE);
-    CHECK(late.Completed == 1 && late.Status == STATUS_DEVICE_NOT_READY);
+    CHECK(late.Completed == 1 && late.Status == STATUS_DEVICE_REMOVED);
+    Reopen();
     CheckRefused(STATUS_DEVICE_NOT_READY);
     Advance(2000);
     CheckUp(TRUE);
-    /* A kept its window, but not what was in it, and not the view. */
+
+    /* The same window again, and nothing is left of what was in it. */
+    CHECK(AllocateTlb(A, &again) == STATUS_SUCCESS && again == id);
     CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS);
     CHECK(Card.Tlb[STRIDED + id] == 0);
-    CHECK(Unmap(A, window) == STATUS_NOT_FOUND);
-    CHECK(Unmap(B, bar) == STATUS_NOT_FOUND);
-    CHECK(Unmap(B, host) == STATUS_SUCCESS);
     CHECK(MapTlb(A, id, &window) == STATUS_SUCCESS);
 
     Restart();
+    Reopen();
     CheckUp(TRUE);
     Stop();
 }
@@ -1741,7 +1762,10 @@ static void TestBars(void)
 
         CHECK(MapSysmem(A, 0x12000, &va) == STATUS_SUCCESS);
         CHECK(LastUserPhys == HostPhys + 0x10000 && (va & 0xFFFF) == 0x2000);
-        CHECK(HostViews == 1); /* left for Stop to take away */
+        CHECK(MapBar(B, 4, 0, &va) == STATUS_SUCCESS);
+        Close(B); /* takes its own view along, and no other */
+        CHECK(CardViews == 0 && HostViews == 1);
+        Open(B); /* the view of A is left for Stop to take away */
         Stop();
     }
 }
@@ -1959,6 +1983,7 @@ static void TestResetThenSleep(void)
     ConfigByWindows();
     Card.PowerOnAt = Card.Now;
     PowerUp(FALSE);
+    Reopen();
     CheckRefused(STATUS_DEVICE_NOT_READY);
     Advance(9000);
     CheckUp(TRUE);
@@ -1988,7 +2013,21 @@ static void TestResetNeverComes(void)
     CHECK(PostReset(A) == STATUS_DEVICE_BUSY);
     CheckRefused(STATUS_REINITIALIZATION_NEEDED);
     Restart();
+    Reopen();
     CheckUp(TRUE);
+    Stop();
+}
+
+/* The driver's own test shows that the card does not reach the buffer. */
+static void TestBadWindow(void)
+{
+    BOARD board = P150;
+    UINT32 answer;
+
+    board.BadWindow = TRUE;
+    Start(&board);
+    CHECK(QuerySysmem().TotalSize == 0 && (Config16(COMMAND) & 4) == 0);
+    CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS); /* the rest works */
     Stop();
 }
 
@@ -2092,6 +2131,7 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "reset that never comes, then a restart",         TestResetNeverComes },
     { "reset by a message from a program",              TestResetByMessage },
     { "handle closed while a request is at work",       TestClosedMeanwhile },
+    { "window that does not lead to the buffer",        TestBadWindow },
     { "power cable, link and host memory reports",      TestReports },
 };
 

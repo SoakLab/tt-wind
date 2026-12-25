@@ -33,8 +33,8 @@ The driver now reads which connection the card is on, and leaves that range alon
   [another Windows driver](https://github.com/Enigma-Labs-Technology/tt-win-kmd/blob/main/CHANGELOG.md).
 - Three settings of the card's memory windows can stop the card or the PC. The driver accepts them,
   but uses the nearest safe setting. [docs/contract.md](docs/contract.md) says which.
-- When the PC goes to sleep, programs lose their view of the card first. Reading a card without power
-  can freeze the PC.
+- When the PC goes to sleep, programs lose the card first, and have to open it again afterwards.
+  Reading a card without power can freeze the PC.
 - The card can reach the PC's memory only while its window leads to the driver's own buffer.
 - A power plug that is not pushed in all the way is reported.
 

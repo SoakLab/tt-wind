@@ -50,7 +50,7 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Identity | `GET_DEVICE_INFO`, sysfs | `GET_DEVICE_INFO`; the PCI domain is always 0 |
 | PCIe link | sysfs | `LINK_STATUS` |
 | BARs | `QUERY_MAPPINGS`, then `mmap` | `MAP_BAR`, `UNMAP_BAR`; at most 8 MiB per call |
-| Mappings of the card when the PC sleeps | kept; Linux freezes the programs first | taken away, because Windows lets the programs run on; a program maps again after the sleep |
+| Open handles when the PC sleeps | kept; Linux freezes the programs first | ended, and their mappings of the card taken away, because Windows lets the programs run on; requests fail with `ERROR_DEVICE_REMOVED`, as after a reset, until the program opens the card again |
 | TLB windows | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `mmap`, `FREE_TLB`; 2 MiB and 4 GiB | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `MAP_TLB`, `FREE_TLB`; 2 MiB |
 | Aiming a window quickly | tt-umd writes the registers itself, through BAR0 | `CONFIGURE_TLB` runs on the caller's thread, not in the queue |
 | Host memory for the card | `PIN_PAGES`, `UNPIN_PAGES`, `ALLOCATE_DMA_BUF`, `FREE_DMA_BUF` | one buffer of up to 1 GiB: `QUERY_SYSMEM`, `MAP_SYSMEM` |

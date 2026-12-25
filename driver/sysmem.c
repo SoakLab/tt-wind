@@ -429,6 +429,8 @@ TtWindSysmemArm(
     ctx->SysmemStage = TTWIND_SYSMEM_STAGE_LOOPBACK;
     status = TtWindSysmemLoopbackVerify(ctx);
     if (!NT_SUCCESS(status)) {
+        /* The window may lead anywhere. */
+        TtWindPciBusMaster(ctx, FALSE);
         goto record;
     }
 

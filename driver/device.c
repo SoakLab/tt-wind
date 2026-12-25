@@ -182,6 +182,15 @@ TtWindEvtDevicePrepareHardware(
         return status;
     }
 
+    /*
+     * Windows can have given the card the bus already, and allocating the
+     * sysmem buffer takes a while. What a killed program left running on
+     * the card does not wait for that (see pci.c).
+     */
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    TtWindPciBusMaster(ctx, FALSE);
+    WdfWaitLockRelease(ctx->ArcLock);
+
     KdPrint(("ttwind: device %04X:%04X (subsystem %04X:%04X) at "
              "%04X:%02X:%02X.%X\n",
              ctx->VendorId, ctx->DeviceId,
@@ -365,7 +374,7 @@ TtWindEvtDeviceD0Entry(
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
-    TtWindPciBusMaster(ctx, FALSE); /* until TtWindSysmemArm */
+    TtWindPciBusMaster(ctx, FALSE); /* Windows may restore it; see pci.c */
     ctx->Stopping = FALSE;
     if (!ctx->NeedsHwInit) {
         TtWindPciSetup(ctx);
@@ -403,10 +412,12 @@ TtWindEvtDeviceD0Exit(
     /*
      * Windows does not promise to stop programs before a device goes to
      * sleep, and an access to a tile without power can hang the PC. So
-     * first take the card away from the programs that have a view of it;
-     * they get an access violation if they go on.
+     * first take the card away from the programs that have it open. They
+     * get an access violation if they go on using a view of it, and
+     * STATUS_DEVICE_REMOVED for every request until they open it again:
+     * nothing they had on the card is there after the sleep.
      */
-    TtWindRevokeCardViews(Device);
+    TtWindRevokeCard(Device);
     TtWindArcPowerDown(Device);
 
     /* ReleaseHardware may give the sysmem buffer back to Windows next. */

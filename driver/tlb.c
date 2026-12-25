@@ -196,10 +196,6 @@ TtWindUpdateTlbGate(
     WdfWaitLockAcquire(Ctx->StateLock, NULL);
     Ctx->TlbGateOpen = !Ctx->NeedsHwInit && !Ctx->FirmwarePending &&
                        !Ctx->Stopping && Ctx->TlbRegs != NULL;
-    if (!Ctx->TlbGateOpen) {
-        /* The card can lose its registers before the gate opens again. */
-        Ctx->TlbStridedClear = 0;
-    }
     WdfWaitLockRelease(Ctx->StateLock);
 }
 

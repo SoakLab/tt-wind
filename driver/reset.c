@@ -234,7 +234,6 @@ TtWindIoctlResetDevice(
     BOOLEAN busy;
     BOOLEAN byTimer;
     BOOLEAN sysmemWasVerified;
-    ULONG i;
     NTSTATUS status;
 
     status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
@@ -353,12 +352,7 @@ TtWindIoctlResetDevice(
      */
     WdfWaitLockAcquire(ctx->StateLock, NULL);
     NT_ASSERT(IsListEmpty(&ctx->MappingList));
-    ctx->ResetGeneration++;
-    for (i = 0; i < TTWIND_BH_TLB_2M_COUNT; i++) {
-        ctx->TlbOwner[i] = NULL;
-    }
-    RtlClearAllBits(&ctx->TlbBitmap);
-    RtlSetBit(&ctx->TlbBitmap, TTWIND_BH_KERNEL_TLB_INDEX);
+    TtWindExpireHandles(ctx);
     WdfWaitLockRelease(ctx->StateLock);
 
     if (fileObject != NULL) {

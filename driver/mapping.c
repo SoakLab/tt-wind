@@ -49,15 +49,15 @@
  * ---------------------
  * Every mapping is recorded in the device context's MappingList together
  * with its owning WDFFILEOBJECT. EvtFileCleanup unmaps everything the
- * closing handle owns (and releases its TLB windows);
- * TtWindRevokeCardViews (D0Exit) takes every view of the card away before
- * the card loses its power; TtWindRevokeAllMappings (ReleaseHardware)
- * force-unmaps whatever is left so no user mapping of BAR space ever
- * outlives the device's resources. No mapping survives its handle.
+ * closing handle owns (and releases its TLB windows); TtWindRevokeCard
+ * (D0Exit) takes every view of the card away before the card loses its
+ * power; TtWindRevokeAllMappings (ReleaseHardware) force-unmaps whatever
+ * is left so no user mapping of BAR space ever outlives the device's
+ * resources. No mapping survives its handle.
  *
  * Changed in the p150 fork, 2026-12-26: MAP_BAR takes PCI BAR numbers,
- * views of the card end when it loses its power, and a request leaves no
- * view behind when its handle is closed meanwhile.
+ * handles and views of the card end when it loses its power, and a
+ * request leaves no view behind when its handle is closed meanwhile.
  */
 
 /*
@@ -516,68 +516,22 @@ TtWindIoctlUnmapBar(
 }
 
 /*
- * TtWindEvtFileCleanup - the last handle reference to a file object is
- * going away: unmap every mapping it owns and release every TLB window
- * it allocated. Runs at PASSIVE_LEVEL, usually in the context of the
- * closing process.
- */
-VOID
-TtWindEvtFileCleanup(
-    _In_ WDFFILEOBJECT FileObject
-    )
-{
-    WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
-    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(device);
-    LIST_ENTRY toDestroy;
-    PLIST_ENTRY entry;
-    PLIST_ENTRY next;
-    ULONG i;
-
-    InitializeListHead(&toDestroy);
-
-    WdfWaitLockAcquire(ctx->StateLock, NULL);
-
-    TtWindGetFileContext(FileObject)->Closed = TRUE;
-
-    for (entry = ctx->MappingList.Flink; entry != &ctx->MappingList;
-         entry = next) {
-        PTTWIND_USER_MAPPING m =
-            CONTAINING_RECORD(entry, TTWIND_USER_MAPPING, ListEntry);
-        next = entry->Flink;
-        if (m->FileObject == FileObject) {
-            RemoveEntryList(&m->ListEntry);
-            InsertTailList(&toDestroy, &m->ListEntry);
-        }
-    }
-
-    for (i = 0; i < TTWIND_BH_TLB_2M_COUNT; i++) {
-        if (ctx->TlbOwner[i] == FileObject) {
-            ctx->TlbOwner[i] = NULL;
-            RtlClearBit(&ctx->TlbBitmap, i);
-        }
-    }
-
-    WdfWaitLockRelease(ctx->StateLock);
-
-    while (!IsListEmpty(&toDestroy)) {
-        PTTWIND_USER_MAPPING m = CONTAINING_RECORD(
-            RemoveHeadList(&toDestroy), TTWIND_USER_MAPPING, ListEntry);
-        TtWindDestroyMapping(m);
-    }
-}
-
-/*
- * Take views away from the programs that have them: all views of the
- * card, and unless CardOnly those of the sysmem buffer too.
+ * Take views away from the programs that have them: those that belong to
+ * FileObject, or everybody's if it is NULL. With CardOnly, views of the
+ * sysmem buffer stay.
  *
- * Caller holds StateLock, and keeps it until this is done. A process
- * closes its handles before it takes down its address space, so an owner
- * that exits meanwhile waits in EvtFileCleanup for the lock, and its
- * address space is still there when TtWindDestroyMapping needs it.
+ * Caller holds StateLock, and keeps it until the views are gone:
+ *  - D0Exit and RESET_DEVICE take a list without views to mean that no
+ *    program can reach the card.
+ *  - A process closes its handles before it takes down its address space.
+ *    An owner that exits meanwhile waits in EvtFileCleanup for the lock,
+ *    and its address space is still there when TtWindDestroyMapping needs
+ *    it.
  */
 static VOID
 TtWindRevokeViews(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_opt_ WDFFILEOBJECT FileObject,
     _In_ BOOLEAN CardOnly
     )
 {
@@ -590,31 +544,82 @@ TtWindRevokeViews(
             CONTAINING_RECORD(entry, TTWIND_USER_MAPPING, ListEntry);
 
         next = entry->Flink;
-        if (CardOnly && m->Kind != TTWIND_MAPPING_KIND_MDL) {
+        if ((FileObject != NULL && m->FileObject != FileObject) ||
+            (CardOnly && m->Kind != TTWIND_MAPPING_KIND_MDL)) {
             continue;
         }
-        KdPrint(("ttwind: revoking leftover user mapping %p (%Iu bytes)\n",
-                 m->UserVa, m->Length));
         RemoveEntryList(&m->ListEntry);
         TtWindDestroyMapping(m);
     }
 }
 
 /*
- * TtWindRevokeCardViews - unmap every user view of the card, because it
- * is about to lose its power (D0Exit). The TLB windows stay with their
- * owners, and views of the sysmem buffer stay as well: that is the PC's
- * own memory, and it is there until ReleaseHardware.
+ * TtWindEvtFileCleanup - the last handle reference to a file object is
+ * going away: unmap every mapping it owns and release every TLB window
+ * it allocated. Runs at PASSIVE_LEVEL, usually in the context of the
+ * closing process.
  */
 VOID
-TtWindRevokeCardViews(
+TtWindEvtFileCleanup(
+    _In_ WDFFILEOBJECT FileObject
+    )
+{
+    WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(device);
+    ULONG i;
+
+    WdfWaitLockAcquire(ctx->StateLock, NULL);
+
+    TtWindGetFileContext(FileObject)->Closed = TRUE;
+    TtWindRevokeViews(ctx, FileObject, FALSE);
+    for (i = 0; i < TTWIND_BH_TLB_2M_COUNT; i++) {
+        if (ctx->TlbOwner[i] == FileObject) {
+            ctx->TlbOwner[i] = NULL;
+            RtlClearBit(&ctx->TlbBitmap, i);
+        }
+    }
+
+    WdfWaitLockRelease(ctx->StateLock);
+}
+
+/*
+ * TtWindExpireHandles - what the open handles had on the card is gone.
+ * Take all TLB windows back and make the handles stale: the dispatcher
+ * (queue.c) fails their requests with STATUS_DEVICE_REMOVED from now on.
+ * Caller holds StateLock, and no request is at work but the caller's.
+ */
+VOID
+TtWindExpireHandles(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    ULONG i;
+
+    Ctx->ResetGeneration++;
+    for (i = 0; i < TTWIND_BH_TLB_2M_COUNT; i++) {
+        Ctx->TlbOwner[i] = NULL;
+    }
+    RtlClearAllBits(&Ctx->TlbBitmap);
+    /* The kernel window reservation survives. */
+    RtlSetBit(&Ctx->TlbBitmap, TTWIND_BH_KERNEL_TLB_INDEX);
+}
+
+/*
+ * TtWindRevokeCard - the card is about to lose its power or its driver
+ * (D0Exit): unmap every user view of it and expire the handles. Views of
+ * the sysmem buffer stay until their handles close: that is the PC's own
+ * memory, and it is there until ReleaseHardware.
+ */
+VOID
+TtWindRevokeCard(
     _In_ WDFDEVICE Device
     )
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
 
     WdfWaitLockAcquire(ctx->StateLock, NULL);
-    TtWindRevokeViews(ctx, TRUE);
+    TtWindRevokeViews(ctx, NULL, TRUE);
+    TtWindExpireHandles(ctx);
     WdfWaitLockRelease(ctx->StateLock);
 }
 
@@ -630,15 +635,9 @@ TtWindRevokeAllMappings(
     )
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-    ULONG i;
 
     WdfWaitLockAcquire(ctx->StateLock, NULL);
-    TtWindRevokeViews(ctx, FALSE);
-    for (i = 0; i < TTWIND_BH_TLB_2M_COUNT; i++) {
-        ctx->TlbOwner[i] = NULL;
-    }
-    RtlClearAllBits(&ctx->TlbBitmap);
-    /* The kernel window reservation survives every revocation. */
-    RtlSetBit(&ctx->TlbBitmap, TTWIND_BH_KERNEL_TLB_INDEX);
+    TtWindRevokeViews(ctx, NULL, FALSE);
+    TtWindExpireHandles(ctx);
     WdfWaitLockRelease(ctx->StateLock);
 }

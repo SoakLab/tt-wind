@@ -384,7 +384,8 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
 
     /*
      * Reset generation. Bumped (under StateLock) every time
-     * RESET_DEVICE arms a reset. Each open handle captures the value
+     * RESET_DEVICE arms a reset, and when the card loses its power or its
+     * driver (TtWindExpireHandles). Each open handle captures the value
      * current at create time (TTWIND_FILE_CONTEXT); the dispatcher
      * fails every ioctl from a stale-generation handle with
      * STATUS_DEVICE_REMOVED. The handle that issued the reset is
@@ -445,6 +446,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_DEVICE_CONTEXT, TtWindGetDeviceContext
  * the dispatcher (queue.c) fails all their ioctls with
  * STATUS_DEVICE_REMOVED so no stale handle can touch the device across
  * a reset. The resetting handle itself is moved to the new generation.
+ * A sleep makes every handle stale.
  *
  * Closed is set by EvtFileCleanup, under StateLock. Another thread can
  * close a handle while a request on it is still at work; that request
@@ -493,7 +495,8 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL TtWindEvtIoDeviceControl;
 NTSTATUS TtWindMappingInitDevice(_In_ WDFDEVICE Device);
 EVT_WDF_FILE_CLEANUP TtWindEvtFileCleanup;
 VOID TtWindRevokeAllMappings(_In_ WDFDEVICE Device);
-VOID TtWindRevokeCardViews(_In_ WDFDEVICE Device);
+VOID TtWindRevokeCard(_In_ WDFDEVICE Device);
+VOID TtWindExpireHandles(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 NTSTATUS TtWindRecordMapping(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
                              _In_ PTTWIND_USER_MAPPING Mapping);
 NTSTATUS TtWindIoctlMapBar(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,

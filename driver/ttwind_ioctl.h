@@ -170,9 +170,9 @@ typedef struct _TTWIND_MAP_BAR_OUT {
  *
  * Mappings of the card (MAP_BAR, MAP_TLB) also end when the card loses
  * its power or its driver, for example when the PC goes to sleep. An
- * access after that is an access violation, and UNMAP_BAR answers
- * STATUS_NOT_FOUND. The handle keeps its TLB windows through a sleep, but
- * they have to be configured and mapped again.
+ * access after that is an access violation. The handle ends with them:
+ * every request on it fails with STATUS_DEVICE_REMOVED, as after a reset.
+ * Close it and open the card again.
  */
 typedef struct _TTWIND_UNMAP_BAR_IN {
     unsigned __int64 UserVa;
