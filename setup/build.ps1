@@ -75,10 +75,10 @@ $sdkx = "$Packages\microsoft.windows.sdk.cpp.x64\c"
 $userInc = "/I$vc\include", "/I$sdk\Include\$kit\ucrt", "/I$sdk\Include\$kit\um", "/I$sdk\Include\$kit\shared", "/I$repo\driver"
 $userLib = "/LIBPATH:$vc\lib\x64", "/LIBPATH:$sdkx\ucrt\x64", "/LIBPATH:$sdkx\um\x64"
 
-# ---- test: the driver's start and stop code against a simulated card ----
+# ---- test: the driver's own code against a simulated card ----
 $sim = "$repo\tests\board-sim"
 Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4324', "/Fo$obj\sim/", "/Fe$obj\sim\board_sim.exe", "/I$sim\stubs") + $userInc +
-    "$sim\board_sim.c" + ('device', 'arc', 'tlb', 'sysmem' | ForEach-Object { "$repo\driver\$_.c" }) + '/link' + $userLib)
+    "$sim\board_sim.c" + ('driver', 'device', 'pci', 'queue', 'mapping', 'tlb', 'arc', 'reset', 'sysmem' | ForEach-Object { "$repo\driver\$_.c" }) + '/link' + $userLib)
 Invoke-Tool "$obj\sim\board_sim.exe"
 
 # ---- driver ----

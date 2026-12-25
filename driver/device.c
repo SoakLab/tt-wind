@@ -2,10 +2,13 @@
 /*
  * device.c - hardware arrival/departure for tt-wind.
  *
- * EvtDevicePrepareHardware records (without mapping) the PCI memory BARs
- * assigned by PnP and reads the device's PCI identity through the bus
- * interface. Mapping the BARs and touching the hardware come with later
- * milestones (BAR mmap, TLB windows).
+ * EvtDevicePrepareHardware records the PCI memory BARs assigned by PnP,
+ * reads the device's PCI identity through the bus interface and maps the
+ * register blocks the driver itself uses. D0 entry and exit switch the
+ * card's own access to host memory on and off.
+ *
+ * Changed in the p150 fork, 2026-12-26: BARs are known by their PCI BAR
+ * number, and D0 entry/exit are new.
  */
 
 #include "ttwind.h"
@@ -149,11 +152,8 @@ TtWindReadPciIdentity(
 
 /*
  * TtWindEvtDevicePrepareHardware - record the translated memory
- * resources (the PCIe BARs) and read the PCI identity.
- *
- * Nothing is mapped here yet: milestone 1 only needs to know where the
- * BARs are. MmMapIoSpaceEx of the TLB/register regions arrives with the
- * BAR-mapping milestone.
+ * resources (the PCIe BARs), read the PCI identity, map the driver's own
+ * register blocks and allocate the sysmem buffer.
  */
 NTSTATUS
 TtWindEvtDevicePrepareHardware(
@@ -167,8 +167,15 @@ TtWindEvtDevicePrepareHardware(
     ULONG i;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
     PAGED_CODE();
+
+    /*
+     * Each PnP start is a new beginning, whatever state a failed reset
+     * or a hung chip left behind before the device was stopped.
+     */
+    ctx->NeedsHwInit = FALSE;
+    ctx->FirmwarePending = FALSE;
+    ctx->PcieTileX = 0;
 
     status = TtWindReadPciIdentity(Device, ctx);
     if (!NT_SUCCESS(status)) {
@@ -182,9 +189,11 @@ TtWindEvtDevicePrepareHardware(
              ctx->PciDomain, ctx->Bus, ctx->Device, ctx->Function));
 
     /*
-     * Walk the translated resources and record every memory descriptor.
-     * The PCI bus driver hands the BARs over in BAR order; interrupt and
-     * other resource types are skipped for now.
+     * Walk the resources and record every memory descriptor under its
+     * PCI BAR number. The raw list holds the bus addresses, which are
+     * what the BAR registers contain; the translated list, entry for
+     * entry the same, holds the addresses the CPU uses. Interrupt and
+     * other resource types are skipped.
      */
     ctx->BarCount = 0;
     RtlZeroMemory(ctx->Bars, sizeof(ctx->Bars));
@@ -193,37 +202,41 @@ TtWindEvtDevicePrepareHardware(
     for (i = 0; i < count; i++) {
         const CM_PARTIAL_RESOURCE_DESCRIPTOR *desc =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw =
+            WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+        UINT32 bar;
 
-        if (desc->Type != CmResourceTypeMemory &&
-            desc->Type != CmResourceTypeMemoryLarge) {
+        if (desc == NULL || raw == NULL ||
+            (desc->Type != CmResourceTypeMemory &&
+             desc->Type != CmResourceTypeMemoryLarge)) {
             continue;
         }
 
-        if (ctx->BarCount >= TTWIND_MAX_BARS) {
-            KdPrint(("ttwind: more than %u memory resources; ignoring "
-                     "extras\n", TTWIND_MAX_BARS));
-            break;
+        bar = TtWindPciBarNumber(ctx, (UINT64)raw->u.Memory.Start.QuadPart);
+        if (bar >= TTWIND_MAX_BARS || ctx->Bars[bar].Size != 0) {
+            KdPrint(("ttwind: memory resource at 0x%I64X belongs to no "
+                     "BAR; ignored\n",
+                     (UINT64)raw->u.Memory.Start.QuadPart));
+            continue;
         }
 
-        ctx->Bars[ctx->BarCount].Phys = desc->u.Memory.Start;
-        ctx->Bars[ctx->BarCount].Size = TtWindMemoryDescriptorLength(desc);
+        ctx->Bars[bar].Phys = desc->u.Memory.Start;
+        ctx->Bars[bar].Size = TtWindMemoryDescriptorLength(desc);
 
-        KdPrint(("ttwind: BAR[%u] phys 0x%I64X size 0x%I64X\n",
-                 ctx->BarCount,
-                 (UINT64)ctx->Bars[ctx->BarCount].Phys.QuadPart,
-                 ctx->Bars[ctx->BarCount].Size));
+        KdPrint(("ttwind: BAR%u phys 0x%I64X size 0x%I64X\n",
+                 bar,
+                 (UINT64)ctx->Bars[bar].Phys.QuadPart,
+                 ctx->Bars[bar].Size));
 
         ctx->BarCount++;
     }
 
     /*
      * Map the Blackhole TLB configuration registers (a 4 KiB block high
-     * in BAR0) for kernel use - the only device memory the kernel
-     * itself touches, and only from CONFIGURE_TLB. A device whose BAR0
-     * cannot hold them is not a device this driver can operate.
+     * in BAR0) for kernel use. A device whose BAR0 cannot hold them is
+     * not a device this driver can operate.
      */
-    if (ctx->BarCount == 0 ||
-        ctx->Bars[0].Size <
+    if (ctx->Bars[0].Size <
             (UINT64)TTWIND_BH_TLB_REGS_START + TTWIND_BH_TLB_REGS_LEN) {
         KdPrint(("ttwind: BAR0 missing or too small for TLB registers\n"));
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -309,18 +322,11 @@ TtWindEvtDevicePrepareHardware(
         }
     }
 
-    /*
-     * 2. The outbound iATU register block in BAR2. Bars[] is compact
-     *    (implemented memory BARs in BAR order), so Blackhole's BAR2 is
-     *    entry 1 - BAR0 (entry 0), BAR2 (entry 1), BAR4 (entry 2).
-     */
-    if (ctx->BarCount > TTWIND_BH_BAR2_RESOURCE_INDEX &&
-        ctx->Bars[TTWIND_BH_BAR2_RESOURCE_INDEX].Size >=
-            TTWIND_BH_IATU_REGS_LEN) {
+    /* 2. The outbound iATU register block in BAR2. */
+    if (ctx->Bars[TTWIND_BH_BAR2].Size >= TTWIND_BH_IATU_REGS_LEN) {
         PHYSICAL_ADDRESS iatuPhys;
 
-        iatuPhys.QuadPart =
-            ctx->Bars[TTWIND_BH_BAR2_RESOURCE_INDEX].Phys.QuadPart;
+        iatuPhys.QuadPart = ctx->Bars[TTWIND_BH_BAR2].Phys.QuadPart;
         ctx->Bar2Iatu = (PUCHAR)MmMapIoSpaceEx(iatuPhys,
                                                TTWIND_BH_IATU_REGS_LEN,
                                                PAGE_READWRITE | PAGE_NOCACHE);
@@ -335,6 +341,61 @@ TtWindEvtDevicePrepareHardware(
 
     /* 3. The contiguous sysmem buffer itself (1 GiB -> 512 -> 256). */
     TtWindSysmemAllocate(Device);
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * TtWindEvtDeviceD0Entry - the card has power: at start, and again after
+ * every sleep. Everything set here was lost with the power.
+ *
+ * The queue starts to dispatch before SelfManagedIoRestart runs, so the
+ * "firmware is not ready yet" state has to begin here, not there. A
+ * restricted device (see NeedsHwInit) stays restricted through a sleep;
+ * POST_RESET finishes its recovery.
+ */
+NTSTATUS
+TtWindEvtDeviceD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    ctx->Stopping = FALSE;
+    if (!ctx->NeedsHwInit) {
+        TtWindPciEnable(ctx);
+        TtWindArcExpectFirmware(ctx);
+    }
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * TtWindEvtDeviceD0Exit - the card is about to lose its power or its
+ * driver, and ReleaseHardware will give the sysmem buffer back to
+ * Windows after this. From here on the card must not write into that
+ * memory any more, so close its window to host memory and then take away
+ * its right to use the bus (tt-kmd does both when it lets go of a card).
+ *
+ * The queue is stopped and SelfManagedIoSuspend is done. After a
+ * surprise removal the card is gone, and both calls see that for
+ * themselves.
+ */
+NTSTATUS
+TtWindEvtDeviceD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState
+    )
+{
+    UNREFERENCED_PARAMETER(TargetState);
+
+    TtWindSysmemDisarm(Device);
+    TtWindPciDisable(TtWindGetDeviceContext(Device));
 
     return STATUS_SUCCESS;
 }
@@ -396,11 +457,13 @@ TtWindEvtDeviceReleaseHardware(
     TtWindSysmemFree(Device);
 
     /*
-     * The power-managed default queue is already purged here, so no
-     * CONFIGURE_TLB can be in flight; take the lock anyway so TlbRegs
-     * never changes under a reader.
+     * The power-managed default queue is already purged here, and the
+     * direct path of CONFIGURE_TLB was closed by SelfManagedIoSuspend;
+     * it runs under this lock and looks at the gate first, so no
+     * CONFIGURE_TLB can be using TlbRegs.
      */
     WdfWaitLockAcquire(ctx->StateLock, NULL);
+    ctx->TlbGateOpen = FALSE;
     if (ctx->TlbRegs != NULL) {
         MmUnmapIoSpace(ctx->TlbRegs, TTWIND_BH_TLB_REGS_LEN);
         ctx->TlbRegs = NULL;

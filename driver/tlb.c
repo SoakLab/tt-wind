@@ -20,19 +20,22 @@
  *   linked       [72]
  *   use_static_vc[73]
  *   stream_header[74]      (not exposed; written as 0)
- *   static_vc    [75..77]  (value field, not exposed; written as 0)
+ *   static_vc    [75..77]  buddy bit, then the two class bits
  *
  * The first 32 windows additionally have a 4-byte strided-multicast
- * register (at TLB regs + 2520 + 4*i); like tt-kmd, CONFIGURE_TLB
- * clears it so a stale strided setup can never alias a fresh config.
- *
- * These TLB configuration registers are the ONLY device registers the
- * kernel writes.
+ * register (at TLB regs + 2520 + 4*i). Nothing in this interface sets
+ * it, so it is cleared once for each new owner of a window (by the first
+ * CONFIGURE_TLB after ALLOCATE_TLB); a stale strided setup can never
+ * alias a fresh config. tt-kmd clears it on every CONFIGURE_TLB.
  *
  * Ownership: a window belongs to the file object (handle) that
  * allocated it; only that handle may configure, map, or free it, and
  * cleanup of the handle releases it (mapping.c). Allocator state lives
  * in the device context under StateLock.
+ *
+ * Changed in the p150 fork, 2026-12-26: CONFIGURE_TLB has a direct path
+ * that does not go through the queue, and needs fewer register writes.
+ * Settings that can stop the card or the PC are replaced by safe ones.
  */
 
 #include "ttwind.h"
@@ -77,6 +80,10 @@ TtWindPutField(
 /*
  * Pack Cfg into the 96-bit TLB_2M_REG image (Lo = bits 0..63, Hi =
  * bits 64..95) per tt-kmd's struct TLB_2M_REG; see the file header.
+ *
+ * Every window setting passes through here, so this is where the ones
+ * that can stop the card or the PC are replaced. ttwind_ioctl.h says
+ * which and why, next to TTWIND_NOC_TLB_CONFIG.
  */
 static VOID
 TtWindPackTlb2M(
@@ -87,6 +94,11 @@ TtWindPackTlb2M(
 {
     UINT64 lo = 0;
     UINT32 hi = 0;
+    UINT32 ordering = Cfg->Ordering;
+
+    if (Cfg->Mcast && ordering == TTWIND_NOC_ORDERING_POSTED_STRICT) {
+        ordering = TTWIND_NOC_ORDERING_STRICT;
+    }
 
     TtWindPutField(&lo, &hi,  0, 43, Cfg->Addr >> TTWIND_BH_TLB_2M_SHIFT);
     TtWindPutField(&lo, &hi, 43,  6, Cfg->XEnd);
@@ -95,10 +107,22 @@ TtWindPackTlb2M(
     TtWindPutField(&lo, &hi, 61,  6, Cfg->YStart);
     TtWindPutField(&lo, &hi, 67,  2, Cfg->Noc);
     TtWindPutField(&lo, &hi, 69,  1, Cfg->Mcast);
-    TtWindPutField(&lo, &hi, 70,  2, Cfg->Ordering);
-    TtWindPutField(&lo, &hi, 72,  1, Cfg->Linked);
-    TtWindPutField(&lo, &hi, 73,  1, Cfg->StaticVc); /* use_static_vc */
-    /* stream_header and the static_vc value field stay 0. */
+    TtWindPutField(&lo, &hi, 70,  2, ordering);
+    /* linked and stream_header stay 0. */
+
+    /*
+     * One static channel per direction, the same ones as in tt-umd: writes
+     * on buddy 0, reads on buddy 1, multicast writes in class 2.
+     */
+    if (Cfg->StaticVc &&
+        (Cfg->Mcast || Cfg->Direction != TTWIND_TLB_BOTH)) {
+        TtWindPutField(&lo, &hi, 73,  1, 1); /* use_static_vc */
+        if (Cfg->Mcast) {
+            TtWindPutField(&lo, &hi, 76,  2, 2);
+        } else if (Cfg->Direction == TTWIND_TLB_READ) {
+            TtWindPutField(&lo, &hi, 75,  1, 1);
+        }
+    }
 
     *Lo = lo;
     *Hi = hi;
@@ -114,6 +138,10 @@ TtWindPackTlb2M(
  * (0..200) are written under StateLock, the kernel window (201) under
  * ArcLock; the register blocks are disjoint, so the two lock domains
  * never touch the same registers. Ctx->TlbRegs must be mapped.
+ *
+ * The stores arrive in program order. The fence behind the last one (in
+ * WRITE_REGISTER_ULONG) makes sure that no access through the window can
+ * overtake them, not even a write-combined one.
  */
 VOID
 TtWindProgramTlb2M(
@@ -131,21 +159,44 @@ TtWindProgramTlb2M(
 
     TtWindPackTlb2M(Cfg, &lo, &hi);
 
-    regs = Ctx->TlbRegs + (TlbId * TTWIND_BH_TLB_REG_SIZE);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(regs + 0), (ULONG)lo);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(regs + 4), (ULONG)(lo >> 32));
-    WRITE_REGISTER_ULONG((volatile ULONG *)(regs + 8), hi);
-
     /*
      * Strided multicast is not exposed through this API; clear any
-     * configuration set by other means (mirrors tt-kmd).
+     * configuration set by other means before the window's present owner
+     * got it.
      */
-    if (TlbId < TTWIND_BH_TLB_STRIDED_COUNT) {
+    if (TlbId < TTWIND_BH_TLB_STRIDED_COUNT &&
+        (Ctx->TlbStridedClear & (1u << TlbId)) == 0) {
         PUCHAR strided = Ctx->TlbRegs +
             TTWIND_BH_TLB_STRIDED_REGS_OFFSET +
             (TlbId * TTWIND_BH_TLB_STRIDED_REG_SIZE);
-        WRITE_REGISTER_ULONG((volatile ULONG *)strided, 0);
+        TTWIND_WRITE_REGISTER_IN_ORDER(strided, 0);
+        Ctx->TlbStridedClear |= 1u << TlbId;
     }
+
+    regs = Ctx->TlbRegs + (TlbId * TTWIND_BH_TLB_REG_SIZE);
+    TTWIND_WRITE_REGISTER_IN_ORDER(regs + 0, lo);
+    TTWIND_WRITE_REGISTER_IN_ORDER(regs + 4, lo >> 32);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(regs + 8), hi);
+}
+
+/*
+ * TtWindUpdateTlbGate - open or close the direct path of CONFIGURE_TLB
+ * to match the state of the device.
+ *
+ * Called with ArcLock held after every change of NeedsHwInit,
+ * FirmwarePending or Stopping. Once this returns with the gate closed,
+ * no CONFIGURE_TLB is writing registers on another thread, and none will
+ * start to.
+ */
+VOID
+TtWindUpdateTlbGate(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    Ctx->TlbGateOpen = !Ctx->NeedsHwInit && !Ctx->FirmwarePending &&
+                       !Ctx->Stopping && Ctx->TlbRegs != NULL;
+    WdfWaitLockRelease(Ctx->StateLock);
 }
 
 /*
@@ -191,7 +242,8 @@ TtWindKernelTlbSanityCheck(
     cfg.XEnd = 8;      /* ARC tile, matching arc.c's kernel window use */
     cfg.YEnd = 0;
     cfg.Noc = 0;
-    cfg.Ordering = 1;  /* strict - guarantees a nonzero readback image */
+    /* Guarantees a nonzero readback image. */
+    cfg.Ordering = TTWIND_NOC_ORDERING_STRICT;
 
     TtWindPackTlb2M(&cfg, &lo, &hi);
     TtWindProgramTlb2M(Ctx, TTWIND_BH_KERNEL_TLB_INDEX, &cfg);
@@ -256,6 +308,9 @@ TtWindIoctlAllocateTlb(
     if (id != 0xFFFFFFFF) {
         NT_ASSERT(ctx->TlbOwner[id] == NULL);
         ctx->TlbOwner[id] = fileObject;
+        if (id < TTWIND_BH_TLB_STRIDED_COUNT) {
+            ctx->TlbStridedClear &= ~(1u << id);
+        }
     }
     WdfWaitLockRelease(ctx->StateLock);
 
@@ -332,9 +387,83 @@ TtWindIoctlFreeTlb(
     return status;
 }
 
+/* TRUE if every field of a CONFIGURE_TLB request is in range. */
+static BOOLEAN
+TtWindTlbConfigIsValid(
+    _In_ const TTWIND_CONFIGURE_TLB_IN *In
+    )
+{
+    const TTWIND_NOC_TLB_CONFIG *cfg = &In->Config;
+
+    if (In->Reserved != 0 ||
+        cfg->Reserved0[0] != 0 || cfg->Reserved0[1] != 0 ||
+        cfg->Reserved1[0] != 0 || cfg->Reserved1[1] != 0) {
+        return FALSE;
+    }
+
+    /* A 2 MiB window can only start on a 2 MiB boundary. */
+    if ((cfg->Addr & (TTWIND_BH_TLB_2M_SIZE - 1)) != 0) {
+        return FALSE;
+    }
+
+    /* Range-check every field so nothing truncates silently. */
+    return cfg->XEnd <= 0x3F && cfg->YEnd <= 0x3F &&
+           cfg->XStart <= 0x3F && cfg->YStart <= 0x3F &&
+           cfg->Noc <= 1 && cfg->Mcast <= 1 &&
+           cfg->Ordering <= TTWIND_NOC_ORDERING_POSTED_STRICT &&
+           cfg->Linked <= 1 && cfg->StaticVc <= 1 &&
+           cfg->Direction <= TTWIND_TLB_READ;
+}
+
+/*
+ * TtWindConfigureTlbDirect - CONFIGURE_TLB on the caller's own thread,
+ * without the queue (queue.c TtWindEvtIoInCallerContext).
+ *
+ * Handles only the plain good case: a valid request for a window that
+ * this handle owns, on a card that is up. Returns TRUE when the window
+ * is configured. Returns FALSE, with nothing touched, when the request
+ * has to take the normal way.
+ *
+ * Nothing holds the device in D0 for a request that is not in the queue.
+ * The gate does that job: it is closed under this lock before the card
+ * loses power, starts a reset or gives up its registers.
+ */
+BOOLEAN
+TtWindConfigureTlbDirect(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    WDFFILEOBJECT fileObject = WdfRequestGetFileObject(Request);
+    TTWIND_CONFIGURE_TLB_IN *in;
+    BOOLEAN done;
+
+    if (fileObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
+                                                  (PVOID *)&in, NULL)) ||
+        !TtWindTlbConfigIsValid(in)) {
+        return FALSE;
+    }
+
+    WdfWaitLockAcquire(ctx->StateLock, NULL);
+    done = ctx->TlbGateOpen &&
+           NT_SUCCESS(TtWindCheckTlbOwner(ctx, fileObject, in->TlbId));
+    if (done) {
+        TtWindProgramTlb2M(ctx, in->TlbId, &in->Config);
+    }
+    WdfWaitLockRelease(ctx->StateLock);
+
+    return done;
+}
+
 /*
  * Handler for IOCTL_TTWIND_CONFIGURE_TLB - write the window's config
  * registers through the kernel's own UC mapping of BAR0.
+ *
+ * Only what TtWindConfigureTlbDirect left over arrives here: mostly
+ * requests that deserve an error, and those sent while the PC went to
+ * sleep.
  */
 NTSTATUS
 TtWindIoctlConfigureTlb(
@@ -345,7 +474,6 @@ TtWindIoctlConfigureTlb(
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
     WDFFILEOBJECT fileObject = WdfRequestGetFileObject(Request);
     TTWIND_CONFIGURE_TLB_IN *in;
-    const TTWIND_NOC_TLB_CONFIG *cfg;
     NTSTATUS status;
 
     if (fileObject == NULL) {
@@ -358,25 +486,7 @@ TtWindIoctlConfigureTlb(
         return status;
     }
 
-    cfg = &in->Config;
-
-    if (in->Reserved != 0 ||
-        cfg->Reserved0[0] != 0 || cfg->Reserved0[1] != 0 ||
-        cfg->Reserved0[2] != 0 ||
-        cfg->Reserved1[0] != 0 || cfg->Reserved1[1] != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* A 2 MiB window can only start on a 2 MiB boundary. */
-    if ((cfg->Addr & (TTWIND_BH_TLB_2M_SIZE - 1)) != 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* Range-check every field so nothing truncates silently. */
-    if (cfg->XEnd > 0x3F || cfg->YEnd > 0x3F ||
-        cfg->XStart > 0x3F || cfg->YStart > 0x3F ||
-        cfg->Noc > 1 || cfg->Mcast > 1 || cfg->Ordering > 3 ||
-        cfg->Linked > 1 || cfg->StaticVc > 1) {
+    if (!TtWindTlbConfigIsValid(in)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -388,7 +498,7 @@ TtWindIoctlConfigureTlb(
     }
 
     if (NT_SUCCESS(status)) {
-        TtWindProgramTlb2M(ctx, in->TlbId, cfg);
+        TtWindProgramTlb2M(ctx, in->TlbId, &in->Config);
     }
 
     WdfWaitLockRelease(ctx->StateLock);

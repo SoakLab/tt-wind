@@ -2,6 +2,10 @@
 /*
  * sysmem.c - host system memory (sysmem) for tt-wind.
  *
+ * Changed in the p150 fork, 2026-12-26: the card's window to the buffer
+ * is closed before the buffer goes back to Windows, and a card that is
+ * off the bus is left alone.
+ *
  * Sysmem gives the Blackhole device DMA access to one large host buffer
  * - the backing store for tt-metal's command queue. Three pieces:
  *
@@ -9,8 +13,9 @@
  *    physically contiguous, CACHED buffer - 1 GiB, falling back to
  *    512 MiB then 256 MiB - below the chip's 58-bit DMA reach,
  *    preferring the device's NUMA node, zeroed, kept for the device's
- *    started lifetime (freed at ReleaseHardware). Contiguity is what
- *    lets a single iATU region (and a single user view) cover it.
+ *    started lifetime (freed at ReleaseHardware, after D0Exit has
+ *    closed the card's window to it: TtWindSysmemDisarm). Contiguity is
+ *    what lets a single iATU region (and a single user view) cover it.
  *
  * 2. iATU programming + loopback verification (TtWindSysmemArm):
  *    outbound iATU region 0 of the PCIe controller (reached through
@@ -238,6 +243,9 @@ TtWindSysmemDetectPcieTile(
     if (Ctx->NocIdRegs == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    if (!TtWindDevicePresent(Ctx)) {
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
 
     nocId = READ_REGISTER_ULONG((volatile ULONG *)
         (Ctx->NocIdRegs + (TTWIND_BH_NOC_ID_OFFSET & 0xFFFu)));
@@ -247,7 +255,7 @@ TtWindSysmemDetectPcieTile(
     }
 
     x = nocId & 0x3Fu;
-    if (x != 2 && x != 11) {
+    if (x != TTWIND_BH_PCIE0_X && x != TTWIND_BH_PCIE1_X) {
         KdPrint(("ttwind: unexpected PCIe NOC_ID 0x%08X (x=%u)\n",
                  nocId, x));
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -279,7 +287,7 @@ TtWindSysmemNocRead32(
     cfg.XEnd = (unsigned short)Ctx->PcieTileX;
     cfg.YEnd = 0;
     cfg.Noc = 0;
-    cfg.Ordering = 1; /* strict */
+    cfg.Ordering = TTWIND_NOC_ORDERING_STRICT;
 
     TtWindProgramTlb2M(Ctx, TTWIND_BH_KERNEL_TLB_INDEX, &cfg);
 
@@ -441,6 +449,31 @@ out:
 }
 
 /*
+ * TtWindSysmemDisarm - close the card's window to the buffer (disable
+ * outbound iATU region 0). Called from D0Exit: when ReleaseHardware
+ * frees the buffer after that, nothing on the card can write into memory
+ * that belongs to somebody else by then.
+ *
+ * Skipped while restricted (the reset clears the iATU anyway) and when
+ * the card is off the bus.
+ */
+VOID
+TtWindSysmemDisarm(
+    _In_ WDFDEVICE Device
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    ctx->SysmemVerified = FALSE;
+    if (!ctx->NeedsHwInit && ctx->OutboundIatu[0].Enabled &&
+        TtWindDevicePresent(ctx)) {
+        (VOID)TtWindIatuProgramOutbound(ctx, 0, 0, 0, 0);
+    }
+    WdfWaitLockRelease(ctx->ArcLock);
+}
+
+/*
  * TtWindSysmemInvalidate - mark sysmem unavailable (no MMIO). Called
  * from SelfManagedIoSuspend before the power-down; the matching
  * Restart re-arms.
@@ -504,9 +537,8 @@ TtWindIoctlQuerySysmem(
  * arm path (the ARC_STATUS pattern): report how far the last arm
  * attempt got and what it observed, changing nothing. The only hardware
  * touch is a bounded read-only readback of outbound iATU region 0's
- * nine registers, skipped (IatuValid = 0) while restricted or when BAR2
- * is unmapped - the dispatcher already blocks this ioctl while
- * restricted; the in-handler check is defense in depth.
+ * nine registers, skipped (IatuValid = 0) while the card is restricted,
+ * still starting or off the bus, and when BAR2 is unmapped.
  */
 NTSTATUS
 TtWindIoctlSysmemStatus(
@@ -546,7 +578,8 @@ TtWindIoctlSysmemStatus(
 
     RtlCopyMemory(out->Probes, ctx->SysmemProbes, sizeof(out->Probes));
 
-    if (!ctx->NeedsHwInit && ctx->Bar2Iatu != NULL) {
+    if (!ctx->NeedsHwInit && !ctx->FirmwarePending &&
+        ctx->Bar2Iatu != NULL && TtWindDevicePresent(ctx)) {
         /* Live region-0 readback, in the arm path's write order. */
         static const UINT32 regOrder[TTWIND_SYSMEM_IATU_REGS] = {
             TTWIND_BH_IATU_LOWER_BASE,   TTWIND_BH_IATU_UPPER_BASE,

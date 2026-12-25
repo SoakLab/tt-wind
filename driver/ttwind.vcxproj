@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Changed in the p150 fork, 2026-12-25: driver version and date. -->
+<!-- Changed in the p150 fork, 2026-12-26: driver version and date,
+     pci.c, and CET compatibility. -->
 <Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -57,6 +58,11 @@
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
     </ClCompile>
+    <Link>
+      <!-- Without this mark a Windows with kernel-mode shadow stacks
+           refuses to load the driver. -->
+      <CETCompat>true</CETCompat>
+    </Link>
     <Inf2Cat>
       <UseLocalTime>true</UseLocalTime>
     </Inf2Cat>
@@ -67,16 +73,17 @@
            that earlier builds stamped with the default time-derived
            version (hh.mm.ss.ms, at most 23.x) on a same-date compare;
            minor tracks the milestone. -->
-      <TimeStamp>100.4.1.1</TimeStamp>
+      <TimeStamp>100.4.2.0</TimeStamp>
       <!-- Pin the DriverVer date to UTC: this machine's local date runs
            ahead of UTC in the evening, and inf2cat (which compares in
            UTC) rejects a locally-stamped "tomorrow" as postdated. -->
-      <DateStamp>12/25/2026</DateStamp>
+      <DateStamp>12/26/2026</DateStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="driver.c" />
     <ClCompile Include="device.c" />
+    <ClCompile Include="pci.c" />
     <ClCompile Include="queue.c" />
     <ClCompile Include="mapping.c" />
     <ClCompile Include="tlb.c" />

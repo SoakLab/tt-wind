@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * ttwind.h - private declarations of the tt-wind KMDF driver.
+ *
+ * Changed in the p150 fork, 2026-12-26: Bars[] is indexed by PCI BAR
+ * number, the driver waits for the firmware after power-on, and
+ * CONFIGURE_TLB has a direct path around the queue.
  */
 
 #pragma once
@@ -19,6 +23,37 @@
  * its MSI/PCIe caps; extended >0x100 capabilities revert to defaults).
  */
 #define TTWIND_PCI_CFG_SAVE_BYTES 256u
+
+/* Standard PCI config-space offsets and COMMAND bits. */
+#define TTWIND_PCI_CFG_VENDOR_ID  0x00u
+#define TTWIND_PCI_CFG_COMMAND    0x04u
+#define TTWIND_PCI_CMD_BUS_MASTER 0x0004u
+#define TTWIND_PCI_CMD_PARITY     0x0040u /* used as the reset marker    */
+
+/*
+ * How long the firmware gets to come up after power-on or a reset, and
+ * how often to look. tt-kmd waits the same 60 s: training the GDDR
+ * memory can take 40 s.
+ */
+#define TTWIND_ARC_BOOT_TIMEOUT_MS 60000u
+#define TTWIND_ARC_BOOT_POLL_MS    100u
+
+/*
+ * One register write without the full memory fence that
+ * WRITE_REGISTER_ULONG puts behind every store. Stores to uncached
+ * memory reach the card in program order on x64, so a group of register
+ * writes needs one fence behind the last store, not one behind each.
+ * (tests\board-sim brings its own version.)
+ */
+#ifndef TTWIND_WRITE_REGISTER_IN_ORDER
+#if defined(_M_AMD64)
+#define TTWIND_WRITE_REGISTER_IN_ORDER(Register, Value) \
+    ((VOID)(*(volatile ULONG *)(Register) = (ULONG)(Value)))
+#else
+#define TTWIND_WRITE_REGISTER_IN_ORDER(Register, Value) \
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Register), (ULONG)(Value))
+#endif
+#endif
 
 /*
  * Blackhole TLB geometry (from tt-kmd blackhole.c). BAR0 starts with 202
@@ -74,6 +109,8 @@
 #define TTWIND_BH_NOC_ID_PAGE_START \
     (TTWIND_BH_NOC2AXI_CFG_START + (TTWIND_BH_NOC_ID_OFFSET & ~0xFFFu))
 #define TTWIND_BH_NOC_ID_PAGE_LEN    0x1000u
+#define TTWIND_BH_PCIE0_X            2u   /* p150 boards                 */
+#define TTWIND_BH_PCIE1_X            11u  /* p100 boards                 */
 
 /*
  * Outbound iATU of the PCIe controller, reached through BAR2. Layout
@@ -83,7 +120,7 @@
  * all 16 outbound regions. Register offsets within a block and the
  * control bits are tt-kmd's IATU_*_OUTBOUND values verbatim.
  */
-#define TTWIND_BH_BAR2_RESOURCE_INDEX  1u /* Bars[] is compact: 0,2,4    */
+#define TTWIND_BH_BAR2                 2u /* PCI BAR number              */
 #define TTWIND_BH_IATU_BASE            0x1000u /* BAR2 offset            */
 #define TTWIND_BH_IATU_REGS_LEN        0x3000u /* base + 16 regions      */
 #define TTWIND_BH_IATU_OUTBOUND_REGIONS 16u
@@ -174,9 +211,10 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
 
     /*
      * Memory BARs as reported by PnP (CmResourceTypeMemory /
-     * CmResourceTypeMemoryLarge, translated). Recorded only - nothing is
-     * mapped yet. Indexed in resource-list order, which for this device
-     * matches BAR order.
+     * CmResourceTypeMemoryLarge, translated), indexed by PCI BAR number
+     * (pci.c TtWindPciBarNumber): 0, 2 and 4 on Blackhole. BARs the card
+     * does not have, or whose upper half they are, have Size 0. BarCount
+     * is how many there are, not the highest index.
      */
     UINT32 BarCount;
     struct {
@@ -188,8 +226,7 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * Kernel UC mapping of the Blackhole TLB configuration registers
      * (BAR0 + TTWIND_BH_TLB_REGS_START, TTWIND_BH_TLB_REGS_LEN bytes).
      * Mapped at PrepareHardware, unmapped at ReleaseHardware; NULL while
-     * the device is not started. This is the only device memory the
-     * kernel itself writes.
+     * the device is not started.
      */
     PUCHAR TlbRegs;
 
@@ -205,8 +242,8 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     /*
      * ArcLock serializes ALL use of the ARC mailbox and of the kernel
      * TLB window (every kernel NOC access reprograms the window). Taken
-     * at PASSIVE_LEVEL only; ordered after nothing (never acquired while
-     * holding StateLock and vice versa).
+     * at PASSIVE_LEVEL only. Lock order: ArcLock first, then StateLock;
+     * never acquired while holding StateLock.
      */
     WDFWAITLOCK ArcLock;
 
@@ -258,8 +295,10 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * re-established by TtWindSysmemArm. Guarded by ArcLock (writers);
      * ioctl readers run on the sequential queue and take ArcLock too.
      *
-     * PcieTileX is the active PCIe instance's NOC0 x-coordinate (2 or
-     * 11), re-read from NOC_ID on every arm; 0 until detected.
+     * PcieTileX is the active PCIe instance's NOC0 x-coordinate
+     * (TTWIND_BH_PCIE0_X or TTWIND_BH_PCIE1_X), read from NOC_ID when
+     * the firmware is first looked for and again on every arm; 0 until
+     * detected.
      */
     PVOID            SysmemVa;
     PHYSICAL_ADDRESS SysmemPhys;
@@ -296,17 +335,16 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     } OutboundIatu[TTWIND_BH_IATU_OUTBOUND_REGIONS];
 
     /*
-     * NeedsHwInit - TRUE from the moment RESET_DEVICE arms the DBI
-     * reset timer until POST_RESET completes the recovery (config
-     * restore + first bounded MMIO readback). While TRUE the device is
-     * in the RESTRICTED state: the ioctl dispatcher (queue.c) allows
-     * only GET_DEVICE_INFO, QUERY_SYSMEM (reports unavailable; no
-     * hardware touched), RESET_DEVICE, and POST_RESET; every other
+     * NeedsHwInit - TRUE from the moment RESET_DEVICE arms a reset
+     * until POST_RESET completes the recovery (config restore + first
+     * bounded MMIO readback), and also when the NOC is already hung as
+     * the driver starts (arc.c TtWindArcBringUp). While TRUE the device
+     * is in the RESTRICTED state: the ioctl dispatcher (queue.c) allows
+     * only the ioctls that do not need the hardware; every other
      * ioctl fails with STATUS_REINITIALIZATION_NEEDED BEFORE touching
      * hardware, and the ARC mailbox path (arc.c, which also serves the
      * SelfManagedIo power callbacks) refuses likewise under ArcLock.
-     * The state is always recoverable by a (retryable) POST_RESET -
-     * never permanently dead; only PnP removal is dead.
+     * A PnP start of the device clears it.
      *
      * Why MMIO is forbidden while restricted (incident 2026-08-30):
      * with a wedged chip, a reset was issued; the DBI arm write landed,
@@ -319,12 +357,30 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * device return all-1s from the root complex - so the whole
      * arm-to-recovery window is config-space-only by construction.
      *
-     * Synchronization: written by RESET_DEVICE/POST_RESET under
-     * ArcLock on the sequential ioctl queue; read by the dispatcher on
-     * the same sequential queue (no race) and by the ARC mailbox path
-     * under ArcLock.
+     * Synchronization: written and read under ArcLock. Whoever changes
+     * NeedsHwInit, FirmwarePending or Stopping calls
+     * TtWindUpdateTlbGate before letting go of the lock.
      */
     BOOLEAN NeedsHwInit;
+
+    /*
+     * Waiting for the firmware. After power-on the ARC firmware needs up
+     * to a minute (it trains the GDDR memory), and the driver must not
+     * hold up the start of Windows for that long: SelfManagedIoInit
+     * waits half a second, then FirmwareTimer looks every
+     * TTWIND_ARC_BOOT_POLL_MS until the firmware is ready or
+     * FirmwareDeadline (interrupt time) has passed.
+     *
+     * FirmwarePending is TRUE from D0 entry until then; the dispatcher
+     * meanwhile answers STATUS_DEVICE_NOT_READY to everything that needs
+     * the hardware. POST_RESET sets it again and does the waiting
+     * itself. Stopping is TRUE from SelfManagedIoSuspend until the next
+     * D0 entry and ends every wait early. All guarded by ArcLock.
+     */
+    BOOLEAN  FirmwarePending;
+    BOOLEAN  Stopping;
+    UINT64   FirmwareDeadline;
+    WDFTIMER FirmwareTimer;
 
     /*
      * Reset generation. Bumped (under StateLock) every time
@@ -338,10 +394,10 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
 
     /*
      * Saved PCI config space (first TTWIND_PCI_CFG_SAVE_BYTES: header +
-     * capability chain) for POST_RESET to restore. Captured by
-     * RESET_DEVICE just before arming (only when not already
-     * restricted, so a re-arm never overwrites the good save with
-     * post-reset defaults) and refreshed after every successful
+     * capability chain) for POST_RESET to restore. Captured at every D0
+     * entry (pci.c) and by RESET_DEVICE just before arming (only when
+     * not already restricted, so a re-arm never overwrites the good save
+     * with post-reset defaults), and refreshed after every successful
      * restore. Guarded by ArcLock.
      */
     UINT32  SavedConfig[TTWIND_PCI_CFG_SAVE_BYTES / 4];
@@ -357,15 +413,26 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
 
     /*
      * Shared mapping/TLB state, guarded by StateLock (all users run at
-     * PASSIVE_LEVEL: sequential-queue ioctl handlers, file cleanup, and
-     * ReleaseHardware).
+     * PASSIVE_LEVEL: sequential-queue ioctl handlers, the direct path of
+     * CONFIGURE_TLB, file cleanup, and ReleaseHardware).
+     *
+     * TlbGateOpen lets CONFIGURE_TLB run on the caller's own thread
+     * instead of waiting in the queue (tlb.c TtWindConfigureTlbDirect).
+     * It is TRUE only while the card is powered, started and not
+     * restricted. TlbStridedClear has one bit for each window with a
+     * strided-multicast register: set once that register is known to
+     * hold 0 for the window's present owner.
      */
     WDFWAITLOCK   StateLock;
     LIST_ENTRY    MappingList;                        /* TTWIND_USER_MAPPING */
     RTL_BITMAP    TlbBitmap;                          /* 2M window allocator */
     ULONG         TlbBitmapBits[(TTWIND_BH_TLB_2M_COUNT + 31) / 32];
     WDFFILEOBJECT TlbOwner[TTWIND_BH_TLB_2M_COUNT];   /* NULL if free        */
+    BOOLEAN       TlbGateOpen;
+    UINT32        TlbStridedClear;
 } TTWIND_DEVICE_CONTEXT, *PTTWIND_DEVICE_CONTEXT;
+
+C_ASSERT(TTWIND_BH_TLB_STRIDED_COUNT <= 32); /* bits of TlbStridedClear */
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_DEVICE_CONTEXT, TtWindGetDeviceContext)
 
@@ -393,9 +460,27 @@ EVT_WDF_DEVICE_FILE_CREATE TtWindEvtDeviceFileCreate;
 /* device.c */
 EVT_WDF_DEVICE_PREPARE_HARDWARE TtWindEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE TtWindEvtDeviceReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY TtWindEvtDeviceD0Entry;
+EVT_WDF_DEVICE_D0_EXIT TtWindEvtDeviceD0Exit;
+
+/* pci.c */
+BOOLEAN TtWindCfgRead(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ ULONG Offset,
+                      _Out_writes_bytes_(Length) PVOID Buffer,
+                      _In_ ULONG Length);
+BOOLEAN TtWindCfgWrite(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ ULONG Offset,
+                       _In_reads_bytes_(Length) PVOID Buffer,
+                       _In_ ULONG Length);
+BOOLEAN TtWindDevicePresent(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+UINT32 TtWindPciBarNumber(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
+                          _In_ UINT64 BusAddress);
+VOID TtWindPciEnable(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+VOID TtWindPciDisable(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+NTSTATUS TtWindIoctlLinkStatus(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
+                               _Out_ size_t *BytesWritten);
 
 /* queue.c */
 NTSTATUS TtWindQueueInitialize(_In_ WDFDEVICE Device);
+EVT_WDF_IO_IN_CALLER_CONTEXT TtWindEvtIoInCallerContext;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL TtWindEvtIoDeviceControl;
 
 /* mapping.c */
@@ -421,13 +506,21 @@ NTSTATUS TtWindIoctlMapTlb(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
 VOID TtWindProgramTlb2M(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ UINT32 TlbId,
                         _In_ const TTWIND_NOC_TLB_CONFIG *Cfg);
 NTSTATUS TtWindKernelTlbSanityCheck(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+BOOLEAN TtWindConfigureTlbDirect(_In_ WDFDEVICE Device,
+                                 _In_ WDFREQUEST Request);
+VOID TtWindUpdateTlbGate(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 
 /* arc.c */
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT TtWindEvtDeviceSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART TtWindEvtDeviceSelfManagedIoRestart;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND TtWindEvtDeviceSelfManagedIoSuspend;
+EVT_WDF_TIMER TtWindEvtFirmwareTimer;
+VOID TtWindArcExpectFirmware(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+BOOLEAN TtWindArcBringUp(_In_ WDFDEVICE Device);
 NTSTATUS TtWindArcMsgSendSync(_In_ WDFDEVICE Device,
                               _Inout_ PTTWIND_ARC_MSG Msg);
+NTSTATUS TtWindArcFirmwareAnswers(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+NTSTATUS TtWindArcTriggerReset(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 NTSTATUS TtWindArcPowerUp(_In_ WDFDEVICE Device);
 VOID TtWindArcPowerDown(_In_ WDFDEVICE Device);
 NTSTATUS TtWindIoctlSmcMsg(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
@@ -444,6 +537,7 @@ VOID TtWindSysmemAllocate(_In_ WDFDEVICE Device);
 VOID TtWindSysmemFree(_In_ WDFDEVICE Device);
 NTSTATUS TtWindSysmemArm(_In_ WDFDEVICE Device);
 VOID TtWindSysmemInvalidate(_In_ WDFDEVICE Device);
+VOID TtWindSysmemDisarm(_In_ WDFDEVICE Device);
 NTSTATUS TtWindIoctlQuerySysmem(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                                 _Out_ size_t *BytesWritten);
 NTSTATUS TtWindIoctlMapSysmem(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,

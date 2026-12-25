@@ -53,6 +53,8 @@
  * TtWindRevokeAllMappings (ReleaseHardware) force-unmaps whatever is
  * left so no user mapping of BAR space ever outlives the device's
  * resources. No mapping survives its handle.
+ *
+ * Changed in the p150 fork, 2026-12-26: MAP_BAR takes PCI BAR numbers.
  */
 
 /*
@@ -399,7 +401,8 @@ TtWindIoctlMapBar(
         return status;
     }
 
-    if (in->BarIndex >= ctx->BarCount || in->BarIndex >= TTWIND_MAX_BARS) {
+    /* A BAR the card does not have has size 0 and fails further down. */
+    if (in->BarIndex >= TTWIND_MAX_BARS) {
         return STATUS_INVALID_PARAMETER;
     }
     if (in->CacheMode != TTWIND_CACHE_UC && in->CacheMode != TTWIND_CACHE_WC) {

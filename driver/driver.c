@@ -60,6 +60,7 @@ TtWindEvtDeviceAdd(
     WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
     WDF_FILEOBJECT_CONFIG fileConfig;
     WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_TIMER_CONFIG timerConfig;
     WDFDEVICE device;
     NTSTATUS status;
 
@@ -68,12 +69,14 @@ TtWindEvtDeviceAdd(
 
     /*
      * Hardware arrival/departure. Prepare/Release record the PCI BARs
-     * and device identity; D0 entry/exit callbacks come later, when
-     * there is hardware state to manage.
+     * and device identity; D0 entry/exit switch the card's access to
+     * host memory on and off (device.c).
      */
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
     pnpCallbacks.EvtDevicePrepareHardware = TtWindEvtDevicePrepareHardware;
     pnpCallbacks.EvtDeviceReleaseHardware = TtWindEvtDeviceReleaseHardware;
+    pnpCallbacks.EvtDeviceD0Entry = TtWindEvtDeviceD0Entry;
+    pnpCallbacks.EvtDeviceD0Exit = TtWindEvtDeviceD0Exit;
 
     /*
      * SelfManagedIo callbacks carry the ARC firmware power messages:
@@ -95,6 +98,13 @@ TtWindEvtDeviceAdd(
      * the right default.
      */
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    /*
+     * Sees every request on the caller's own thread before the queue
+     * does, so that CONFIGURE_TLB need not wait in line (queue.c).
+     */
+    WdfDeviceInitSetIoInCallerContextCallback(DeviceInit,
+                                              TtWindEvtIoInCallerContext);
 
     /*
      * Per-handle state: every user mapping and TLB window is owned by
@@ -127,6 +137,24 @@ TtWindEvtDeviceAdd(
      */
     status = TtWindMappingInitDevice(device);
     if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /*
+     * The timer that looks for the firmware after power-on (arc.c). Its
+     * callback takes wait locks, so it must run at PASSIVE_LEVEL; it
+     * does its own locking, so it must not be serialized with the
+     * device's other callbacks.
+     */
+    WDF_TIMER_CONFIG_INIT(&timerConfig, TtWindEvtFirmwareTimer);
+    timerConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfTimerCreate(&timerConfig, &attributes,
+                            &TtWindGetDeviceContext(device)->FirmwareTimer);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("ttwind: WdfTimerCreate failed 0x%08X\n", status));
         return status;
     }
 

@@ -3,8 +3,10 @@
  * arc.c - ARC (SMC) firmware messaging and power management for
  * Tenstorrent Blackhole.
  *
- * Changed in the p150 fork, 2026-12-25: route c below is used on p100
- * boards only.
+ * Changed in the p150 fork, 2026-12-25 and 2026-12-26: routes b and c
+ * below are used on p100 boards only, the driver waits for a firmware
+ * that is still starting, every reply is matched to its request, and
+ * short waits really are short.
  *
  * Protocol (all facts taken from tt-kmd; file:line refer to the
  * reference tree):
@@ -14,7 +16,12 @@
  *    at NOC address 0x80030400 + 4*N (blackhole.c:62 RESET_SCRATCH).
  *  - Scratch 2 is the boot status; bit 0 means the firmware is ready
  *    for mailbox messages (blackhole.c:77-78). tt-kmd polls it for up
- *    to 500 ms (blackhole.c:69, 573-584).
+ *    to 500 ms (blackhole.c:69, 573-584) before each message. When it
+ *    takes over a card it waits longer, up to 60 s, until bits 2:1 no
+ *    longer say 1 ("hardware init started") either: the firmware is
+ *    still training the GDDR memory until then, which can take 40 s.
+ *  - Scratch 4 is the error status; bit 1 reports a power plug that is
+ *    missing or not pushed in all the way.
  *  - Scratch 11 holds a pointer (an address inside the ARC CSM SRAM,
  *    0x10000000..+512 KiB, telemetry.h:82-83) to the Queue Control
  *    Block: u32[0] = queue base address, u32[1] & 0xFF = number of
@@ -34,6 +41,9 @@
  *    between polls (msgqueue.h:18, msgqueue.c:197-210). An all-1s read
  *    of any queue pointer means the device is gone or the NOC path is
  *    hung (msgqueue.c:27-38).
+ *  - The firmware takes requests in order and posts exactly one
+ *    response for each, so the response to the request at position p
+ *    of the request ring is at position p of the response ring.
  *
  * How the ARC's registers and memory are addressed (why there is a
  * route probe): the protocol touches two distinct ARC resources.
@@ -61,7 +71,9 @@
  *        test_cluster_wh.cpp:1060-1084); Blackhole declares the
  *        matching 0x8_00000000 XBAR map base as
  *        ARC_NOC_TO_ARC_XBAR_MAP_ADDRESS_START
- *        (blackhole_implementation.hpp:235).
+ *        (blackhole_implementation.hpp:235). Only tried on p100
+ *        boards, on which the original author tested it; tt-kmd does
+ *        not use it on any Blackhole board.
  *     c. BAR0 AXI aperture: BAR0 offset 0x1FF00000 + APB offset, no
  *        NOC at all. This is what tt-umd's read_from_arc_apb actually
  *        uses over PCIe where available (blackhole_tt_device.cpp:
@@ -71,19 +83,21 @@
  *        on p150 boards this part of BAR0 is reserved, so route c is
  *        skipped there, by the same PCIe tile check that tt-umd makes
  *        (blackhole_arc_apb.cpp, is_arc_available_over_axi). See
- *        TtWindArcAxiWired.
- * Discovery probes a->b->c with reads only and selects the first route
- * whose boot status answers with the ready bit; the choice is cached
- * in Ctx->ArcRoute and used for every APB access. APB writes (doorbell)
- * happen only through a route that already answered.
+ *        TtWindArcOnPcie1.
+ * p150 boards use route a. On p100 boards discovery probes a->b->c with
+ * reads only and selects the first route whose boot status answers with
+ * the ready bit. The choice is cached in Ctx->ArcRoute and used for
+ * every APB access. APB writes (doorbell) happen only through a route
+ * that already answered.
  *
  * All kernel NOC access goes through the reserved topmost 2 MiB TLB
  * window (tt-kmd reserves the same one, blackhole.c:43, 702-703),
  * reprogrammed for each access exactly like tt-kmd's
  * bh_configure_kernel_tlb (blackhole.c:238-251). ArcLock serializes the
  * window and the mailbox; everything here runs at PASSIVE_LEVEL and
- * every wait is a bounded KeDelayExecutionThread - the mailbox path can
- * never spin at elevated IRQL or wait unboundedly.
+ * every wait is bounded: a millisecond of short stalls, then
+ * KeDelayExecutionThread (TtWindArcWait) - the mailbox path can never
+ * spin at elevated IRQL or wait unboundedly.
  *
  * Power management (the reason this file exists): with no power
  * management, a NOC access to a powered-down tile (e.g. an ETH tile)
@@ -104,12 +118,6 @@
 #define TTWIND_ARC_Y 0u
 
 /*
- * NOC0 x-coordinate of PCIe 1, the tile that p100 boards connect to the
- * host. p150 boards connect PCIe 0 (x = 2) instead.
- */
-#define TTWIND_BH_PCIE1_NOC_X 11u
-
-/*
  * APB-relative register offsets (add a route base; see file header).
  * Scratch bank per tt-umd SCRATCH_RAM_N = 0x30400 + 4N
  * (blackhole_implementation.hpp:244,257-265), matching tt-kmd's
@@ -118,6 +126,9 @@
 #define TTWIND_ARC_APB_SCRATCH(n)       (0x30400u + ((n) * 4u))
 #define TTWIND_ARC_BOOT_STATUS          TTWIND_ARC_APB_SCRATCH(2)
 #define TTWIND_ARC_BOOT_STATUS_READY    0x1u
+#define TTWIND_ARC_BOOT_HW_INIT_MASK    0x6u  /* bits 2:1                */
+#define TTWIND_ARC_BOOT_HW_INIT_STARTED 0x2u  /* bits 2:1 == 1           */
+#define TTWIND_ARC_ERROR_STATUS         TTWIND_ARC_APB_SCRATCH(4)
 #define TTWIND_ARC_MSG_QCB_PTR          TTWIND_ARC_APB_SCRATCH(11)
 
 /*
@@ -161,10 +172,27 @@ C_ASSERT(ARRAYSIZE(TtWindArcRouteOrder) == 3);
 #define TTWIND_ARC_READY_TIMEOUT_MS     500u
 #define TTWIND_ARC_MSG_TIMEOUT_MS       1000u
 
+/*
+ * How long the start of the device itself waits for the firmware before
+ * it leaves the rest of the waiting to a timer.
+ */
+#define TTWIND_ARC_START_WAIT_MS        500u
+#define TTWIND_ARC_START_POLL_US        10000u
+
+/* TtWindArcWait: this many short stalls, then real sleeps. */
+#define TTWIND_ARC_SHORT_WAITS          100u
+#define TTWIND_ARC_SHORT_WAIT_US        10u
+#define TTWIND_ARC_LONG_WAIT_US         200u
+
 /* Message types used by the driver itself (blackhole.c:70-74). */
 #define TTWIND_ARC_MSG_ASIC_STATE0      0xA0u
 #define TTWIND_ARC_MSG_ASIC_STATE3     0xA3u
 #define TTWIND_ARC_MSG_POWER_SETTING    0x21u
+#define TTWIND_ARC_MSG_TEST             0x90u
+#define TTWIND_ARC_MSG_TRIGGER_RESET    0x56u
+
+/* TRIGGER_RESET argument: the chip and the board controller. */
+#define TTWIND_ARC_RESET_ASIC_AND_DMC   3u
 
 /*
  * POWER_SETTING header: type | validity << 8 | power_flags << 16
@@ -207,11 +235,36 @@ TtWindArcPastDeadline(
 }
 
 /*
+ * Wait a moment before looking again at something the firmware is about
+ * to do. *Waits starts at 0 and counts the calls.
+ *
+ * However short a sleep is meant to be, Windows ends it at a clock tick,
+ * which can be 15.6 ms away. So the first calls stall for a few
+ * microseconds instead, 1 ms in all, and only after that does this give
+ * the CPU away.
+ */
+static VOID
+TtWindArcWait(
+    _Inout_ ULONG *Waits
+    )
+{
+    if (*Waits < TTWIND_ARC_SHORT_WAITS) {
+        (*Waits)++;
+        KeStallExecutionProcessor(TTWIND_ARC_SHORT_WAIT_US);
+    } else {
+        TtWindArcStall(TTWIND_ARC_LONG_WAIT_US);
+    }
+}
+
+/*
  * Aim the kernel TLB window at the 2 MiB block of (TTWIND_ARC_X,
  * TTWIND_ARC_Y) NOC0 containing Addr and return a pointer to Addr
  * within the window. Caller holds ArcLock and has verified that
  * Ctx->KernelTlb and Ctx->TlbRegs are mapped. Mirrors tt-kmd's
  * bh_configure_kernel_tlb (strict ordering, unicast, NOC0).
+ *
+ * StaticVc must stay 0: this window carries reads and writes, and with
+ * both on one static virtual channel the card can hang the PC (tt-umd).
  */
 static volatile ULONG *
 TtWindArcNocPtr(
@@ -226,7 +279,7 @@ TtWindArcNocPtr(
     cfg.XEnd = TTWIND_ARC_X;
     cfg.YEnd = TTWIND_ARC_Y;
     cfg.Noc = 0;
-    cfg.Ordering = 1; /* strict */
+    cfg.Ordering = TTWIND_NOC_ORDERING_STRICT;
 
     TtWindProgramTlb2M(Ctx, TTWIND_BH_KERNEL_TLB_INDEX, &cfg);
 
@@ -368,46 +421,114 @@ TtWindArcCsmWrite32(
 }
 
 /*
- * TtWindArcAxiWired - TRUE when BAR0's ARC APB aperture leads to the ARC
- * tile on this board (route c in the file header).
+ * TtWindArcOnPcie1 - TRUE on boards that link the host to PCIe tile 1.
  *
  * Blackhole has two PCIe tiles, and only PCIe 1 connects directly to the
  * ARC tile. p100 boards link the host to PCIe 1. p150 boards link it to
  * PCIe 0, where BAR0 0x1FE00000..0x1FFFFFFF is reserved and must not be
  * accessed (tt-isa-documentation, BlackholeA0/PCIExpressTile/README.md).
  *
- * Reads the tile's x-coordinate from NOC_ID every time, because
- * Ctx->PcieTileX is still 0 at the first probe. Anything but PCIe 1,
- * including an unmapped NOC_ID page and an all-1s read, counts as not
- * wired. Caller holds ArcLock.
+ * The tile's x-coordinate comes from its NOC_ID register and is kept in
+ * Ctx->PcieTileX. Anything but PCIe 1, including an unmapped NOC_ID page
+ * and an all-1s read, counts as FALSE. Caller holds ArcLock.
  */
 static BOOLEAN
-TtWindArcAxiWired(
+TtWindArcOnPcie1(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx
     )
 {
-    ULONG nocId;
+    if (Ctx->PcieTileX == 0 && Ctx->NocIdRegs != NULL) {
+        const UINT32 x = READ_REGISTER_ULONG((volatile ULONG *)
+            (Ctx->NocIdRegs + (TTWIND_BH_NOC_ID_OFFSET & 0xFFFu))) & 0x3Fu;
 
-    if (Ctx->ArcApbAxi == NULL || Ctx->NocIdRegs == NULL) {
-        return FALSE;
+        if (x == TTWIND_BH_PCIE0_X || x == TTWIND_BH_PCIE1_X) {
+            Ctx->PcieTileX = x;
+        }
     }
 
-    nocId = READ_REGISTER_ULONG((volatile ULONG *)
-        (Ctx->NocIdRegs + (TTWIND_BH_NOC_ID_OFFSET & 0xFFFu)));
-    return (nocId & 0x3Fu) == TTWIND_BH_PCIE1_NOC_X;
+    return Ctx->PcieTileX == TTWIND_BH_PCIE1_X;
+}
+
+/*
+ * TtWindArcLookAtBoot - look once at the firmware's boot status, over
+ * every route this board has. Never waits.
+ *
+ *   STATUS_SUCCESS                the firmware takes messages, and
+ *                                 Ctx->ArcRoute is the route that said so
+ *   STATUS_DEVICE_NOT_READY       not yet
+ *   STATUS_DEVICE_DOES_NOT_EXIST  the card is off the bus, or its NOC is
+ *                                 hung: every route reads all-1s
+ *
+ * *BootStatus is the value that decided, on success. Report, when
+ * non-NULL, receives the raw value of each route for the ARC_STATUS
+ * ioctl; a route that was not tried reports all-1s.
+ *
+ * The route is a fixed property of the board, so with a fixed probe
+ * order Ctx->ArcRoute never flip-flops. Caller holds ArcLock.
+ */
+static NTSTATUS
+TtWindArcLookAtBoot(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _Out_ UINT32 *BootStatus,
+    _Inout_opt_ TTWIND_ARC_STATUS_OUT *Report
+    )
+{
+    UINT32 seen[ARRAYSIZE(TtWindArcRouteOrder)];
+    NTSTATUS status = STATUS_DEVICE_DOES_NOT_EXIST;
+    ULONG routes;
+    ULONG i;
+
+    *BootStatus = 0xFFFFFFFFu;
+
+    /*
+     * Ask config space first: a card that has fallen off the bus must
+     * not see a BAR access (reset.c, incident 2026-08-30).
+     */
+    if (!TtWindDevicePresent(Ctx)) {
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+
+    for (i = 0; i < ARRAYSIZE(TtWindArcRouteOrder); i++) {
+        seen[i] = 0xFFFFFFFFu;
+    }
+
+    routes = TtWindArcOnPcie1(Ctx) ? ARRAYSIZE(TtWindArcRouteOrder) : 1;
+    for (i = 0; i < routes; i++) {
+        const UINT32 route = TtWindArcRouteOrder[i];
+
+        if (route == TTWIND_ARC_ROUTE_AXI && Ctx->ArcApbAxi == NULL) {
+            continue;
+        }
+
+        seen[i] = TtWindArcApbRead32Via(Ctx, route, TTWIND_ARC_BOOT_STATUS);
+        if (seen[i] == 0xFFFFFFFFu) {
+            continue;
+        }
+        if (seen[i] & TTWIND_ARC_BOOT_STATUS_READY) {
+            Ctx->ArcRoute = route;
+            *BootStatus = seen[i];
+            status = STATUS_SUCCESS;
+            break;
+        }
+        status = STATUS_DEVICE_NOT_READY;
+    }
+
+    if (Report != NULL) {
+        Report->BootStatusLow = seen[0];
+        Report->BootStatusHigh = seen[1];
+        Report->BootStatusAxi = seen[2];
+        if (NT_SUCCESS(status)) {
+            Report->Route = Ctx->ArcRoute;
+        }
+    }
+
+    return status;
 }
 
 /*
  * Discover the firmware message queue. Mirrors
- * blackhole_arc_msg_locate_queue (blackhole.c:566-597) with one
- * addition: the route to the APB block is probed (see the file
- * header). Each candidate route's boot status is read each poll round
- * (one 32-bit read per route); the first route returning a live value
- * with the ready bit wins and is cached in Ctx->ArcRoute for all
- * subsequent APB traffic. A cached route is re-verified for free,
- * since the winning probe read IS the boot-status check; the route is
- * a fixed property of the silicon/firmware, so a fixed probe order is
- * deterministic and the cache never flip-flops.
+ * blackhole_arc_msg_locate_queue (blackhole.c:566-597), with the route
+ * to the APB block found by TtWindArcLookAtBoot.
  *
  * Report, when non-NULL, receives the raw observations for the
  * ARC_STATUS diagnostic ioctl (boot status per route, QCB pointer,
@@ -424,77 +545,28 @@ TtWindArcLocateQueue(
     _Inout_opt_ TTWIND_ARC_STATUS_OUT *Report
     )
 {
-    const BOOLEAN axiWired = TtWindArcAxiWired(Ctx);
-    UINT64 deadline = TtWindArcDeadline(TTWIND_ARC_READY_TIMEOUT_MS);
-    UINT32 bootStatus[ARRAYSIZE(TtWindArcRouteOrder)];
-    BOOLEAN found = FALSE;
-    BOOLEAN allDead;
+    const UINT64 deadline = TtWindArcDeadline(TTWIND_ARC_READY_TIMEOUT_MS);
+    UINT32 bootStatus;
     UINT32 qcbAddr;
     UINT32 base;
     UINT32 queueInfo;
-    ULONG i;
+    ULONG waits = 0;
     NTSTATUS status;
 
     *QueueBase = 0;
     *NumEntries = 0;
 
-    /* Unprobed slots (the AXI aperture on p150 boards) report as all-1s. */
-    for (i = 0; i < ARRAYSIZE(TtWindArcRouteOrder); i++) {
-        bootStatus[i] = 0xFFFFFFFFu;
-    }
-
     for (;;) {
-        allDead = TRUE;
-
-        for (i = 0; i < ARRAYSIZE(TtWindArcRouteOrder); i++) {
-            const UINT32 route = TtWindArcRouteOrder[i];
-
-            if (route == TTWIND_ARC_ROUTE_AXI && !axiWired) {
-                continue;
-            }
-
-            bootStatus[i] = TtWindArcApbRead32Via(Ctx, route,
-                                                  TTWIND_ARC_BOOT_STATUS);
-
-            if (bootStatus[i] != 0xFFFFFFFFu) {
-                allDead = FALSE;
-            }
-            if (bootStatus[i] != 0xFFFFFFFFu &&
-                (bootStatus[i] & TTWIND_ARC_BOOT_STATUS_READY)) {
-                if (Ctx->ArcRoute != route) {
-                    KdPrint(("ttwind: ARC APB route %u (boot status "
-                             "0x%08X)\n", route, bootStatus[i]));
-                }
-                Ctx->ArcRoute = route;
-                found = TRUE;
-                break;
-            }
-        }
-
-        if (Report != NULL) {
-            Report->BootStatusLow = bootStatus[0];
-            Report->BootStatusHigh = bootStatus[1];
-            Report->BootStatusAxi = bootStatus[2];
-        }
-
-        if (found) {
+        status = TtWindArcLookAtBoot(Ctx, &bootStatus, Report);
+        if (status != STATUS_DEVICE_NOT_READY ||
+            TtWindArcPastDeadline(deadline)) {
             break;
         }
-        if (allDead) {
-            /* Every route reads all-1s: NOC hung or device gone. */
-            return STATUS_DEVICE_DOES_NOT_EXIST;
-        }
-        if (TtWindArcPastDeadline(deadline)) {
-            KdPrint(("ttwind: ARC not ready for messages (boot status "
-                     "low 0x%08X high 0x%08X axi 0x%08X)\n",
-                     bootStatus[0], bootStatus[1], bootStatus[2]));
-            return STATUS_DEVICE_NOT_READY;
-        }
-        TtWindArcStall(200);
+        TtWindArcWait(&waits);
     }
-
-    if (Report != NULL) {
-        Report->Route = Ctx->ArcRoute;
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("ttwind: ARC does not take messages: 0x%08X\n", status));
+        return status;
     }
 
     qcbAddr = TtWindArcApbRead32(Ctx, TTWIND_ARC_MSG_QCB_PTR);
@@ -539,135 +611,306 @@ TtWindArcLocateQueue(
     return STATUS_SUCCESS;
 }
 
+/* Read one pointer of the message rings, which run from 0 to 2n - 1. */
+static NTSTATUS
+TtWindArcReadPointer(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ UINT32 Addr,
+    _In_ UINT32 NumEntries,
+    _Out_ UINT32 *Pointer
+    )
+{
+    NTSTATUS status = TtWindArcCsmRead32(Ctx, Addr, Pointer);
+
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (*Pointer == 0xFFFFFFFFu) {
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+    if (*Pointer >= 2 * NumEntries) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return STATUS_SUCCESS;
+}
+
 /*
- * Try to push a request. STATUS_SUCCESS, STATUS_DEVICE_BUSY when the
- * ring is full, or an error. Mirrors arc_msg_try_push (msgqueue.c:13).
- * Caller holds ArcLock.
+ * How far To is ahead of From on a ring. Adding 2n first keeps the
+ * difference from going below zero; (To - From) % 2n by itself is only
+ * right when 2n is a power of two.
+ */
+static UINT32
+TtWindArcRingDistance(
+    _In_ UINT32 From,
+    _In_ UINT32 To,
+    _In_ UINT32 NumEntries
+    )
+{
+    return (To + 2 * NumEntries - From) % (2 * NumEntries);
+}
+
+/*
+ * Try to put a request into the ring. STATUS_SUCCESS, STATUS_DEVICE_BUSY
+ * when the ring is full, or an error. *Position is where it went, which
+ * is also where its reply will be. Caller holds ArcLock.
  */
 static NTSTATUS
 TtWindArcTryPush(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx,
     _In_ const TTWIND_ARC_MSG *Msg,
     _In_ UINT32 QueueBase,
-    _In_ UINT32 NumEntries
+    _In_ UINT32 NumEntries,
+    _Out_ UINT32 *Position
     )
 {
-    UINT32 requestBase = QueueBase + TTWIND_ARC_QUEUE_HEADER_SIZE;
-    UINT32 wptr, rptr;
-    UINT32 slot, reqOffset;
+    UINT32 wptr, rptr, replyWptr;
+    UINT32 slotAddr;
     UINT32 i;
     NTSTATUS status;
 
-    status = TtWindArcCsmRead32(Ctx, TTWIND_ARC_REQ_WPTR(QueueBase), &wptr);
+    *Position = 0;
+
+    status = TtWindArcReadPointer(Ctx, TTWIND_ARC_REQ_WPTR(QueueBase),
+                                  NumEntries, &wptr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (wptr == 0xFFFFFFFFu) {
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
-    status = TtWindArcCsmRead32(Ctx, TTWIND_ARC_REQ_RPTR(QueueBase), &rptr);
+    status = TtWindArcReadPointer(Ctx, TTWIND_ARC_REQ_RPTR(QueueBase),
+                                  NumEntries, &rptr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (rptr == 0xFFFFFFFFu) {
-        return STATUS_DEVICE_DOES_NOT_EXIST;
+    status = TtWindArcReadPointer(Ctx, TTWIND_ARC_RES_WPTR(QueueBase),
+                                  NumEntries, &replyWptr);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
-    if (((wptr - rptr) % (2 * NumEntries)) >= NumEntries) {
+    if (TtWindArcRingDistance(rptr, wptr, NumEntries) >= NumEntries) {
         return STATUS_DEVICE_BUSY; /* ring full */
     }
 
-    slot = wptr % NumEntries;
-    reqOffset = slot * sizeof(TTWIND_ARC_MSG);
+    /*
+     * Waiting for a reply are at most the requests still in the ring and
+     * the one the firmware is working on. A larger distance means there
+     * were more replies than requests, and positions prove nothing.
+     */
+    if (TtWindArcRingDistance(replyWptr, wptr, NumEntries) > NumEntries) {
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    slotAddr = QueueBase + TTWIND_ARC_QUEUE_HEADER_SIZE +
+               ((wptr % NumEntries) * sizeof(TTWIND_ARC_MSG));
     for (i = 0; i < 8; i++) {
-        UINT32 addr = requestBase + reqOffset + (i * sizeof(UINT32));
         UINT32 value = (i == 0) ? Msg->Header : Msg->Payload[i - 1];
 
-        status = TtWindArcCsmWrite32(Ctx, addr, value);
+        status = TtWindArcCsmWrite32(Ctx, slotAddr + (i * sizeof(UINT32)),
+                                     value);
         if (!NT_SUCCESS(status)) {
             return status;
         }
     }
 
-    wptr = (wptr + 1) % (2 * NumEntries);
-    return TtWindArcCsmWrite32(Ctx, TTWIND_ARC_REQ_WPTR(QueueBase), wptr);
+    *Position = wptr;
+    return TtWindArcCsmWrite32(Ctx, TTWIND_ARC_REQ_WPTR(QueueBase),
+                               (wptr + 1) % (2 * NumEntries));
 }
 
 /*
- * Try to pop a response. STATUS_SUCCESS, STATUS_DEVICE_BUSY when no
- * response is ready, or an error. Mirrors arc_msg_try_pop
- * (msgqueue.c:61). Caller holds ArcLock.
+ * Try to take a reply out of the ring. STATUS_SUCCESS, STATUS_DEVICE_BUSY
+ * when there is none, or an error. *Position is where it was: the
+ * position of the request it answers. Caller holds ArcLock.
  */
 static NTSTATUS
 TtWindArcTryPop(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx,
     _Out_ PTTWIND_ARC_MSG Msg,
     _In_ UINT32 QueueBase,
-    _In_ UINT32 NumEntries
+    _In_ UINT32 NumEntries,
+    _Out_ UINT32 *Position
     )
 {
-    UINT32 responseBase = QueueBase + TTWIND_ARC_QUEUE_HEADER_SIZE +
-                          (NumEntries * sizeof(TTWIND_ARC_MSG));
     UINT32 wptr, rptr;
-    UINT32 slot, resOffset;
+    UINT32 slotAddr;
     UINT32 i;
     NTSTATUS status;
 
     RtlZeroMemory(Msg, sizeof(*Msg));
+    *Position = 0;
 
-    status = TtWindArcCsmRead32(Ctx, TTWIND_ARC_RES_RPTR(QueueBase), &rptr);
+    status = TtWindArcReadPointer(Ctx, TTWIND_ARC_RES_RPTR(QueueBase),
+                                  NumEntries, &rptr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (rptr == 0xFFFFFFFFu) {
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
-    status = TtWindArcCsmRead32(Ctx, TTWIND_ARC_RES_WPTR(QueueBase), &wptr);
+    status = TtWindArcReadPointer(Ctx, TTWIND_ARC_RES_WPTR(QueueBase),
+                                  NumEntries, &wptr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (wptr == 0xFFFFFFFFu) {
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    }
 
-    if (((wptr - rptr) % (2 * NumEntries)) == 0) {
+    if (wptr == rptr) {
         return STATUS_DEVICE_BUSY; /* nothing ready */
     }
 
-    slot = rptr % NumEntries;
-    resOffset = slot * sizeof(TTWIND_ARC_MSG);
-
-    status = TtWindArcCsmRead32(Ctx, responseBase + resOffset, &Msg->Header);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    for (i = 0; i < 7; i++) {
-        UINT32 addr = responseBase + resOffset + ((i + 1) * sizeof(UINT32));
-
-        status = TtWindArcCsmRead32(Ctx, addr, &Msg->Payload[i]);
+    slotAddr = QueueBase + TTWIND_ARC_QUEUE_HEADER_SIZE +
+               ((NumEntries + (rptr % NumEntries)) * sizeof(TTWIND_ARC_MSG));
+    for (i = 0; i < 8; i++) {
+        status = TtWindArcCsmRead32(Ctx, slotAddr + (i * sizeof(UINT32)),
+                                    (i == 0) ? &Msg->Header
+                                             : &Msg->Payload[i - 1]);
         if (!NT_SUCCESS(status)) {
             return status;
         }
     }
 
-    rptr = (rptr + 1) % (2 * NumEntries);
-    return TtWindArcCsmWrite32(Ctx, TTWIND_ARC_RES_RPTR(QueueBase), rptr);
+    *Position = rptr;
+    return TtWindArcCsmWrite32(Ctx, TTWIND_ARC_RES_RPTR(QueueBase),
+                               (rptr + 1) % (2 * NumEntries));
+}
+
+/*
+ * Ring the doorbell: the firmware's queue processor runs on this.
+ * Mechanism per route - see the doorbell comment at the top.
+ */
+static VOID
+TtWindArcRingDoorbell(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    if (Ctx->ArcRoute == TTWIND_ARC_ROUTE_AXI) {
+        TtWindArcApbWrite32Via(Ctx, Ctx->ArcRoute, TTWIND_ARC_MISC_CNTL,
+                               TTWIND_ARC_MISC_CNTL_IRQ0);
+    } else {
+        TtWindArcApbWrite32Via(Ctx, Ctx->ArcRoute, TTWIND_ARC_MSI_FIFO, 0);
+    }
+}
+
+/*
+ * TtWindArcSend - put one message into the firmware's queue and ring the
+ * doorbell. Nothing touches the card after the doorbell, so this can
+ * also send the message that resets it.
+ *
+ * On failure the message is not in the queue. Caller holds ArcLock and
+ * has made sure that the card may be touched.
+ */
+static NTSTATUS
+TtWindArcSend(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ const TTWIND_ARC_MSG *Msg,
+    _Out_ UINT32 *QueueBase,
+    _Out_ UINT32 *NumEntries,
+    _Out_ UINT32 *Position
+    )
+{
+    TTWIND_ARC_MSG stale;
+    UINT32 i;
+    NTSTATUS status;
+
+    *Position = 0;
+
+    status = TtWindArcLocateQueue(Ctx, QueueBase, NumEntries, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /*
+     * Throw away replies that nobody waits for any more. The ring can be
+     * full of them, and while it is being emptied the firmware can add
+     * one for every request it still has.
+     */
+    status = STATUS_SUCCESS;
+    for (i = 0; i < 2 * *NumEntries + 2 && NT_SUCCESS(status); i++) {
+        status = TtWindArcTryPop(Ctx, &stale, *QueueBase, *NumEntries,
+                                 Position);
+    }
+    if (status != STATUS_DEVICE_BUSY) {
+        /* A real error, or a ring that never runs empty. */
+        return NT_SUCCESS(status) ? STATUS_DEVICE_PROTOCOL_ERROR : status;
+    }
+
+    status = TtWindArcTryPush(Ctx, Msg, *QueueBase, *NumEntries, Position);
+    if (NT_SUCCESS(status)) {
+        TtWindArcRingDoorbell(Ctx);
+    }
+    return status;
+}
+
+/*
+ * TtWindArcExchange - send one message and wait, at most 1000 ms, for
+ * its own reply.
+ *
+ * "Its own" matters after a timeout. The firmware may still answer the
+ * old message later, and that must not be taken for the answer to the
+ * next one, or every exchange from then on would be off by one. The
+ * position in the ring tells them apart (see the file header).
+ *
+ * On success *Msg holds the raw reply; the firmware status in
+ * Msg->Header is NOT interpreted here. Caller holds ArcLock and has made
+ * sure that the card may be touched.
+ */
+static NTSTATUS
+TtWindArcExchange(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _Inout_ PTTWIND_ARC_MSG Msg
+    )
+{
+    TTWIND_ARC_MSG reply;
+    UINT32 queueBase;
+    UINT32 numEntries;
+    UINT32 position;
+    UINT32 replyPosition;
+    UINT32 late = 0;
+    ULONG waits = 0;
+    UINT64 deadline;
+    NTSTATUS status;
+
+    status = TtWindArcSend(Ctx, Msg, &queueBase, &numEntries, &position);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    deadline = TtWindArcDeadline(TTWIND_ARC_MSG_TIMEOUT_MS);
+    for (;;) {
+        status = TtWindArcTryPop(Ctx, &reply, queueBase, numEntries,
+                                 &replyPosition);
+        if (status == STATUS_DEVICE_BUSY) {
+            if (TtWindArcPastDeadline(deadline)) {
+                KdPrint(("ttwind: no answer to ARC message 0x%08X\n",
+                         Msg->Header));
+                return STATUS_IO_TIMEOUT;
+            }
+            TtWindArcWait(&waits);
+            continue;
+        }
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        if (replyPosition == position) {
+            *Msg = reply;
+            return STATUS_SUCCESS;
+        }
+
+        /*
+         * The late answer to an earlier message. The firmware takes no
+         * request while the reply ring is full and only looks again when
+         * the doorbell rings; there is room now, so ring.
+         */
+        if (++late > numEntries) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        TtWindArcRingDoorbell(Ctx);
+    }
 }
 
 /*
  * TtWindArcMsgSendSync - one synchronous request/response exchange.
  *
- * Mirrors arc_msg_send_sync (msgqueue.c:158): locate the queue, drain
- * any stale responses left by a prior exchange (bounded by the ring
- * size), push, trigger, poll for the response with a hard 1000 ms
- * timeout. On success *Msg holds the raw response; the firmware status
- * in Msg->Header is NOT interpreted here - kernel callers that require
- * success check it themselves, and the SMC_MSG ioctl passes it through
- * to userspace (matching tt-kmd's SMC_MSG POLL semantics, ioctl.h).
+ * The firmware status in Msg->Header is passed through: kernel callers
+ * that require success check it themselves, and the SMC_MSG ioctl hands
+ * it to userspace (matching tt-kmd's SMC_MSG POLL semantics, ioctl.h).
  *
- * Runs at PASSIVE_LEVEL. ArcLock serializes the mailbox; on timeout the
- * call fails gracefully - nothing is left in-flight that a later call
- * cannot drain.
+ * Runs at PASSIVE_LEVEL. ArcLock serializes the mailbox.
  */
 NTSTATUS
 TtWindArcMsgSendSync(
@@ -676,88 +919,76 @@ TtWindArcMsgSendSync(
     )
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-    TTWIND_ARC_MSG drain;
-    UINT32 queueBase = 0;
-    UINT32 numEntries = 0;
-    UINT64 deadline;
-    UINT32 i;
     NTSTATUS status;
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
     /*
      * Restricted state (armed reset not yet recovered, see reset.c):
-     * every access below is MMIO through BAR0 (kernel TLB window / TLB
-     * registers / APB aperture), and while the reset is in flight the
-     * device may be off the bus - on this platform such a read stalls
-     * the CPU uninterruptibly (incident 2026-08-30). Fail cleanly
-     * without touching the BARs. The ioctl dispatcher already blocks
-     * SMC_MSG etc.; this check is the guard for the paths that do NOT
-     * go through dispatch - the SelfManagedIo suspend/restart power
-     * callbacks and POST_RESET's own power-up (which clears NeedsHwInit
-     * before calling in).
+     * every access in an exchange is MMIO through BAR0 (kernel TLB
+     * window / TLB registers / APB aperture), and while the reset is in
+     * flight the device may be off the bus - on this platform such a
+     * read stalls the CPU uninterruptibly (incident 2026-08-30). Fail
+     * cleanly without touching the BARs. The ioctl dispatcher already
+     * blocks SMC_MSG etc.; this check is the guard for the paths that do
+     * NOT go through dispatch - power-up and power-down.
      */
     if (ctx->NeedsHwInit) {
         status = STATUS_REINITIALIZATION_NEEDED;
-        goto out;
-    }
-
-    if (ctx->KernelTlb == NULL || ctx->TlbRegs == NULL) {
+    } else if (ctx->KernelTlb == NULL || ctx->TlbRegs == NULL) {
         status = STATUS_DEVICE_NOT_READY;
-        goto out;
-    }
-
-    status = TtWindArcLocateQueue(ctx, &queueBase, &numEntries, NULL);
-    if (!NT_SUCCESS(status)) {
-        goto out;
-    }
-
-    /*
-     * Discard stale responses from a prior failed/timed-out exchange.
-     * The ring holds at most numEntries responses and nothing else is
-     * producing, so this drain is bounded.
-     */
-    for (i = 0; i < numEntries; i++) {
-        if (TtWindArcTryPop(ctx, &drain, queueBase, numEntries) !=
-            STATUS_SUCCESS) {
-            break;
-        }
-    }
-
-    status = TtWindArcTryPush(ctx, Msg, queueBase, numEntries);
-    if (!NT_SUCCESS(status)) {
-        goto out;
-    }
-
-    /*
-     * Ring the doorbell: the firmware's queue processor runs on this.
-     * Mechanism per route - see the doorbell comment at the top.
-     */
-    if (ctx->ArcRoute == TTWIND_ARC_ROUTE_AXI) {
-        TtWindArcApbWrite32Via(ctx, ctx->ArcRoute, TTWIND_ARC_MISC_CNTL,
-                               TTWIND_ARC_MISC_CNTL_IRQ0);
     } else {
-        TtWindArcApbWrite32Via(ctx, ctx->ArcRoute, TTWIND_ARC_MSI_FIFO, 0);
+        status = TtWindArcExchange(ctx, Msg);
     }
 
-    deadline = TtWindArcDeadline(TTWIND_ARC_MSG_TIMEOUT_MS);
-    for (;;) {
-        status = TtWindArcTryPop(ctx, Msg, queueBase, numEntries);
-        if (status != STATUS_DEVICE_BUSY) {
-            break; /* success or hard error */
-        }
-        if (TtWindArcPastDeadline(deadline)) {
-            KdPrint(("ttwind: timeout waiting for ARC response "
-                     "(header 0x%08X)\n", Msg->Header));
-            status = STATUS_IO_TIMEOUT;
-            break;
-        }
-        TtWindArcStall(200);
-    }
-
-out:
     WdfWaitLockRelease(ctx->ArcLock);
     return status;
+}
+
+/*
+ * TtWindArcFirmwareAnswers - STATUS_SUCCESS if the firmware answers its
+ * TEST message. tt-kmd asks the same before it lets the firmware reset
+ * the card. Caller holds ArcLock and has checked NeedsHwInit.
+ */
+NTSTATUS
+TtWindArcFirmwareAnswers(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    TTWIND_ARC_MSG msg;
+    NTSTATUS status;
+
+    RtlZeroMemory(&msg, sizeof(msg));
+    msg.Header = TTWIND_ARC_MSG_TEST;
+
+    status = TtWindArcExchange(Ctx, &msg);
+    if (NT_SUCCESS(status) && msg.Header != 0) {
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    return status;
+}
+
+/*
+ * TtWindArcTriggerReset - tell the firmware to reset the chip and the
+ * board controller, and do not wait for an answer: after the doorbell
+ * the card can leave the bus at any moment, so nothing may touch it.
+ * On failure no reset is coming. Caller holds ArcLock.
+ */
+NTSTATUS
+TtWindArcTriggerReset(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    TTWIND_ARC_MSG msg;
+    UINT32 queueBase;
+    UINT32 numEntries;
+    UINT32 position;
+
+    RtlZeroMemory(&msg, sizeof(msg));
+    msg.Header = TTWIND_ARC_MSG_TRIGGER_RESET;
+    msg.Payload[0] = TTWIND_ARC_RESET_ASIC_AND_DMC;
+
+    return TtWindArcSend(Ctx, &msg, &queueBase, &numEntries, &position);
 }
 
 /*
@@ -804,9 +1035,10 @@ TtWindArcSendChecked(
  * sleeping tiles (e.g. ETH) respond to NOC reads instead of hanging
  * the NOC<->PCIe path.
  *
- * tt-kmd also sets a firmware watchdog at probe (SET_WDT_TIMEOUT,
- * blackhole.c:738-742); deliberately NOT sent here - an unfed watchdog
- * auto-resets the chip, and this driver has no feeding mechanism.
+ * tt-kmd also sends SET_WDT_TIMEOUT at probe (blackhole.c:738-742): if
+ * the firmware hangs for that long (10 s by default), the board resets
+ * the card by itself. Deliberately NOT sent here: such a reset would
+ * take the card off the bus while Windows is using it.
  */
 NTSTATUS
 TtWindArcPowerUp(
@@ -853,41 +1085,154 @@ TtWindArcPowerDown(
 }
 
 /*
- * Power-up runs from EvtDeviceSelfManagedIoInit (not PrepareHardware):
- * SelfManagedIo callbacks are the KMDF stage that (a) runs strictly
- * after D0Entry with the device fully powered and started, (b) runs at
- * PASSIVE_LEVEL exactly once per start, and (c) has symmetric Suspend/
- * Restart counterparts that bracket every later stop, rebalance, and
- * system sleep - giving the A3/A0 messages a matching hook on each
- * side. PrepareHardware would also work for this interrupt-less driver,
- * but it has no paired "hardware still reachable" stop-side callback
- * (ReleaseHardware can run after the device is already gone), and a
- * failure there would fail device start - whereas firmware messaging
- * failures are deliberately non-fatal (log and continue, like tt-kmd's
- * dev_err in blackhole_init_hardware).
+ * TtWindArcExpectFirmware - the card has just got power or come out of a
+ * reset: give its firmware TTWIND_ARC_BOOT_TIMEOUT_MS from now to come
+ * up. Whoever calls this also sees to it that TtWindArcBringUp runs until
+ * it returns TRUE. Caller holds ArcLock.
+ */
+VOID
+TtWindArcExpectFirmware(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    Ctx->NeedsHwInit = FALSE;
+    Ctx->FirmwarePending = TRUE;
+    Ctx->FirmwareDeadline = TtWindArcDeadline(TTWIND_ARC_BOOT_TIMEOUT_MS);
+    TtWindUpdateTlbGate(Ctx);
+}
+
+/*
+ * TtWindArcBringUp - look once whether the firmware has come up, and if
+ * so do everything that has to wait for it: raise the power, open the
+ * card's window to host memory, let requests through. Returns TRUE when
+ * there is nothing left to wait for.
+ *
+ * Used in turn by the start of the device, by its timer, and by
+ * POST_RESET; never by two of them at the same time.
+ *
+ * Failures are deliberately non-fatal (log and continue, like tt-kmd's
+ * dev_err in blackhole_init_hardware):
+ *  - Not ready at the deadline: go on without the firmware.
+ *  - All-1s, so the NOC is hung or the card is gone: every further
+ *    access could stall the CPU. Restrict the device, as tt-kmd does, to
+ *    identification and reset.
+ */
+BOOLEAN
+TtWindArcBringUp(
+    _In_ WDFDEVICE Device
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    UINT32 bootStatus;
+    NTSTATUS status;
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+
+    if (!ctx->FirmwarePending || ctx->Stopping) {
+        /* A reset has taken over, or the device is on its way down. */
+        WdfWaitLockRelease(ctx->ArcLock);
+        return TRUE;
+    }
+
+    status = TtWindArcLookAtBoot(ctx, &bootStatus, NULL);
+    if (NT_SUCCESS(status) &&
+        (bootStatus & TTWIND_ARC_BOOT_HW_INIT_MASK) ==
+            TTWIND_ARC_BOOT_HW_INIT_STARTED) {
+        status = STATUS_DEVICE_NOT_READY; /* still training the GDDR */
+    }
+
+    if (status == STATUS_DEVICE_NOT_READY &&
+        !TtWindArcPastDeadline(ctx->FirmwareDeadline)) {
+        WdfWaitLockRelease(ctx->ArcLock);
+        return FALSE;
+    }
+
+    if (status == STATUS_DEVICE_DOES_NOT_EXIST) {
+        KdPrint(("ttwind: the NOC is hung or the card is gone; only "
+                 "identification and reset are available\n"));
+        ctx->NeedsHwInit = TRUE;
+        ctx->FirmwarePending = FALSE;
+        TtWindUpdateTlbGate(ctx);
+        WdfWaitLockRelease(ctx->ArcLock);
+        return TRUE;
+    }
+
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    if (NT_SUCCESS(status)) {
+        status = TtWindArcPowerUp(Device);
+    }
+    KdPrint(("ttwind: firmware start: 0x%08X%s\n", status,
+             NT_SUCCESS(status) ? ""
+                 : " (continuing; sleeping tiles may hang NOC accesses)"));
+
+    /*
+     * Arm sysmem (program outbound iATU region 0 + loopback
+     * verification, sysmem.c) only now - after the power-up raised
+     * tile power, so the driver's first NOC data traffic runs against
+     * a fully powered chip.
+     */
+    (VOID)TtWindSysmemArm(Device);
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    ctx->FirmwarePending = FALSE;
+    TtWindUpdateTlbGate(ctx);
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    return TRUE;
+}
+
+/* Look again in a moment. */
+static VOID
+TtWindArcStartTimer(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    (VOID)WdfTimerStart(Ctx->FirmwareTimer,
+                        WDF_REL_TIMEOUT_IN_MS(TTWIND_ARC_BOOT_POLL_MS));
+}
+
+VOID
+TtWindEvtFirmwareTimer(
+    _In_ WDFTIMER Timer
+    )
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+
+    if (!TtWindArcBringUp(device)) {
+        TtWindArcStartTimer(TtWindGetDeviceContext(device));
+    }
+}
+
+/*
+ * Waiting for the firmware starts in EvtDeviceSelfManagedIoInit (not
+ * PrepareHardware): SelfManagedIo callbacks are the KMDF stage that (a)
+ * runs strictly after D0Entry with the device fully powered and started,
+ * (b) runs at PASSIVE_LEVEL exactly once per start, and (c) has
+ * symmetric Suspend/Restart counterparts that bracket every later stop,
+ * rebalance, and system sleep - giving the A3/A0 messages a matching
+ * hook on each side. PrepareHardware has no paired "hardware still
+ * reachable" stop-side callback (ReleaseHardware can run after the
+ * device is already gone), and a failure there would fail device start.
+ *
+ * Usually the PC's own start-up has taken long enough and the firmware
+ * is ready at the first look. When it is not, the timer goes on looking,
+ * because a callback that waits here for a minute holds up Windows.
  */
 NTSTATUS
 TtWindEvtDeviceSelfManagedIoInit(
     _In_ WDFDEVICE Device
     )
 {
-    NTSTATUS status = TtWindArcPowerUp(Device);
+    const UINT64 deadline = TtWindArcDeadline(TTWIND_ARC_START_WAIT_MS);
 
-    if (!NT_SUCCESS(status)) {
-        KdPrint(("ttwind: initial power-up failed 0x%08X (continuing; "
-                 "sleeping tiles may hang NOC accesses)\n", status));
-    } else {
-        KdPrint(("ttwind: ARC power-up complete\n"));
+    while (!TtWindArcBringUp(Device)) {
+        if (TtWindArcPastDeadline(deadline)) {
+            TtWindArcStartTimer(TtWindGetDeviceContext(Device));
+            break;
+        }
+        TtWindArcStall(TTWIND_ARC_START_POLL_US);
     }
-
-    /*
-     * Arm sysmem (program outbound iATU region 0 + loopback
-     * verification, sysmem.c) only now - after the power-up raised
-     * tile power, so the driver's first NOC data traffic runs against
-     * a fully powered chip - and non-fatally: a failure leaves sysmem
-     * unavailable, never a failed start.
-     */
-    (VOID)TtWindSysmemArm(Device);
 
     return STATUS_SUCCESS;
 }
@@ -897,7 +1242,7 @@ TtWindEvtDeviceSelfManagedIoRestart(
     _In_ WDFDEVICE Device
     )
 {
-    /* Same as Init: re-raise power after resume/restart. */
+    /* Same as Init: after a sleep the card starts from nothing. */
     return TtWindEvtDeviceSelfManagedIoInit(Device);
 }
 
@@ -906,9 +1251,19 @@ TtWindEvtDeviceSelfManagedIoSuspend(
     _In_ WDFDEVICE Device
     )
 {
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    ctx->Stopping = TRUE;
+    TtWindUpdateTlbGate(ctx);
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    /* Waits for a callback that is running; Stopping makes it end. */
+    (VOID)WdfTimerStop(ctx->FirmwareTimer, TRUE);
+
     /*
-     * Sysmem first (flag only, no MMIO): a Dx transition may clear the
-     * iATU, so stop advertising sysmem until Restart re-arms it.
+     * Sysmem first (flag only, no MMIO): stop advertising it until
+     * Restart re-arms it. D0Exit closes the card's window to it.
      */
     TtWindSysmemInvalidate(Device);
 
@@ -998,16 +1353,18 @@ TtWindIoctlArcStatus(
 
     RtlZeroMemory(&report, sizeof(report));
     report.Route = TTWIND_ARC_ROUTE_NONE;
+    report.BootStatusLow = 0xFFFFFFFFu;
+    report.BootStatusHigh = 0xFFFFFFFFu;
+    report.BootStatusAxi = 0xFFFFFFFFu;
+    report.ErrorStatus = 0xFFFFFFFFu;
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
     if (ctx->NeedsHwInit) {
         /*
-         * Restricted state: the dispatcher normally blocks ARC_STATUS
-         * while a reset is in flight; this is defense in depth for the
-         * window where dispatch raced the arm. The discovery probe is
-         * MMIO and the device may be off the bus - report without
-         * touching the BARs (incident 2026-08-30, reset.c).
+         * Restricted state: the discovery probe is MMIO and the device
+         * may be off the bus - report without touching the BARs
+         * (incident 2026-08-30, reset.c).
          */
         report.Stage = TTWIND_ARC_STAGE_NOT_STARTED;
         report.LastStatus = (unsigned int)STATUS_REINITIALIZATION_NEEDED;
@@ -1025,6 +1382,10 @@ TtWindIoctlArcStatus(
             report.Stage = TTWIND_ARC_STAGE_BAD_QUEUE;
         } else {
             report.Stage = TTWIND_ARC_STAGE_NO_BOOT_READY;
+        }
+        if (report.Route != TTWIND_ARC_ROUTE_NONE) {
+            report.ErrorStatus =
+                TtWindArcApbRead32(ctx, TTWIND_ARC_ERROR_STATUS);
         }
     }
 

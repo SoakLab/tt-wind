@@ -9,6 +9,13 @@
  *
  * The IOCTL wire format is private to tt-wind and tt-umd's tt-kmd-lib
  * backend; the stable cross-project contract is the tt_kmd_lib.h API.
+ *
+ * Changed in the p150 fork, 2026-12-26: LINK_STATUS is new, ARC_STATUS
+ * reports the firmware's error register, Bars[] and BarIndex are PCI BAR
+ * numbers (as this header always said), RESET_DEVICE uses the firmware's
+ * own reset on p150 boards, and a TLB window can be declared for reads or
+ * for writes (Direction, a reserved byte before). No structure changed
+ * its size.
  */
 
 #pragma once
@@ -67,6 +74,8 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x80C, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_TTWIND_SYSMEM_STATUS \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x80D, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_TTWIND_LINK_STATUS \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x80E, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* A PCI device decodes at most six 32-bit BARs. */
 #define TTWIND_MAX_BARS 6u
@@ -101,9 +110,10 @@ typedef struct _TTWIND_DEVICE_INFO_OUT {
     unsigned char  Reserved0;           /* explicit pad, zero            */
     unsigned short PciDomain;           /* PCI segment/domain            */
     unsigned short Reserved1;           /* explicit pad, zero            */
-    unsigned int   BarCount;            /* implemented BARs (Phys != 0)  */
+    unsigned int   BarCount;            /* number of BARs with Size != 0 */
     unsigned int   Reserved2;           /* explicit pad, zero            */
-    TTWIND_BAR_DESC Bars[TTWIND_MAX_BARS]; /* indexed by BAR number      */
+    TTWIND_BAR_DESC Bars[TTWIND_MAX_BARS]; /* indexed by BAR number:
+                                            * 0, 2 and 4 on Blackhole    */
 } TTWIND_DEVICE_INFO_OUT;
 
 /* --- BAR / TLB window mapping ---------------------------------------- */
@@ -138,7 +148,7 @@ typedef struct _TTWIND_DEVICE_INFO_OUT {
  * at most TTWIND_MAX_MAP_BYTES. CacheMode is TTWIND_CACHE_*.
  */
 typedef struct _TTWIND_MAP_BAR_IN {
-    unsigned int     BarIndex;   /* index into the GET_DEVICE_INFO BAR table */
+    unsigned int     BarIndex;   /* PCI BAR number: 0, 2 or 4 on Blackhole   */
     unsigned int     CacheMode;  /* TTWIND_CACHE_UC / TTWIND_CACHE_WC        */
     unsigned __int64 Offset;     /* byte offset into the BAR, page aligned   */
     unsigned __int64 Length;     /* bytes to map, page aligned, nonzero      */
@@ -191,15 +201,44 @@ typedef struct _TTWIND_FREE_TLB_IN {
     unsigned int Reserved;       /* zero */
 } TTWIND_FREE_TLB_IN;
 
+/* TTWIND_NOC_TLB_CONFIG.Ordering, named as in tt_kmd_lib.h. */
+#define TTWIND_NOC_ORDERING_RELAXED       0u
+#define TTWIND_NOC_ORDERING_STRICT        1u
+#define TTWIND_NOC_ORDERING_POSTED        2u
+#define TTWIND_NOC_ORDERING_POSTED_STRICT 3u /* unicast only */
+
+/* What a window will be used for (TTWIND_NOC_TLB_CONFIG.Direction). */
+#define TTWIND_TLB_BOTH  0u /* reads and writes, or not known */
+#define TTWIND_TLB_WRITE 1u
+#define TTWIND_TLB_READ  2u
+
 /*
  * NOC addressing configuration for a TLB window. Semantics mirror the
  * Linux driver's struct tenstorrent_noc_tlb_config.
  *
  * Addr must be aligned to the window size. For unicast, (XEnd, YEnd) is
  * the target core and XStart/YStart are 0; for multicast, the Start/End
- * pairs bound the target rectangle and Mcast is 1. Ordering is 0..3
- * (0 = default/relaxed, 1 = strict, 2 = posted); StaticVc enables the
- * static virtual channel selection. Reserved fields must be zero.
+ * pairs bound the target rectangle and Mcast is 1. Reserved fields must
+ * be zero.
+ *
+ * Three settings can stop the card or the whole PC. On Linux the driver
+ * writes them as they are, and the libraries above it avoid them. Here
+ * every program has to go through the driver, so the driver applies the
+ * libraries' rules. It refuses none of them, but programs the nearest
+ * setting that is safe:
+ *
+ * - POSTED_STRICT with Mcast (luwen asserts against it) becomes STRICT,
+ *   which keeps at least as much order. After such a multicast write the
+ *   card answers every read with 0 until it is reset (hardware bug BH-13
+ *   in tt-isa-documentation).
+ * - Linked (tt_kmd_lib.h has no way to ask for it) counts as 0. It would
+ *   tie the driver's own accesses, to other tiles, to the caller's;
+ *   tt-isa-documentation calls it never safe.
+ * - StaticVc needs a window with one direction: Mcast, or a Direction.
+ *   Reads and writes then get the separate channels that tt-umd gives
+ *   them on Linux. Without a direction it counts as 0, and the card
+ *   chooses the channel of each access. Reads and writes that share one
+ *   static channel can crash the PC (hardware bug, tt-umd issue 2735).
  */
 typedef struct _TTWIND_NOC_TLB_CONFIG {
     unsigned __int64 Addr;
@@ -209,10 +248,11 @@ typedef struct _TTWIND_NOC_TLB_CONFIG {
     unsigned short   YStart;
     unsigned char    Noc;        /* 0 or 1        */
     unsigned char    Mcast;      /* 0 or 1        */
-    unsigned char    Ordering;   /* 0..3          */
+    unsigned char    Ordering;   /* TTWIND_NOC_ORDERING_* */
     unsigned char    Linked;     /* 0 or 1        */
     unsigned char    StaticVc;   /* 0 or 1        */
-    unsigned char    Reserved0[3];
+    unsigned char    Direction;  /* TTWIND_TLB_*  */
+    unsigned char    Reserved0[2];
     unsigned int     Reserved1[2];
 } TTWIND_NOC_TLB_CONFIG;
 
@@ -398,6 +438,8 @@ typedef struct _TTWIND_SYSMEM_STATUS_OUT {
  *   STATUS_IO_TIMEOUT            firmware never produced a response
  *   STATUS_DEVICE_DOES_NOT_EXIST all-1s reads; device is gone/hung
  *   STATUS_DEVICE_NOT_READY      device not started / firmware not ready
+ *   STATUS_DEVICE_PROTOCOL_ERROR the message queue holds impossible
+ *                                values; only a reset cures that
  */
 typedef struct _TTWIND_SMC_MSG_INOUT {
     unsigned int Message[8];
@@ -418,28 +460,43 @@ typedef struct _TTWIND_SMC_MSG_INOUT {
  * generation (invalidating every OTHER open handle; the resetting
  * handle carries forward) -> reclaim all TLB window allocations ->
  * save config space -> set the reset marker (PCI COMMAND parity bit,
- * config write) -> arm the DBI interface-timer (two config writes that
- * make the chip reset itself; tt-kmd's Blackhole "ASIC reset") ->
- * enter the RESTRICTED state -> return. The PCIe link and the parent
- * bridge are never touched, and no MMIO/ARC liveness is probed first -
- * this reset must be available precisely when MMIO is wedged; only the
- * config-space vendor ID is checked (all-1s => device already off the
- * bus => STATUS_DEVICE_DOES_NOT_EXIST, nothing armed).
+ * config write) -> enter the RESTRICTED state -> tell the chip to reset
+ * -> return. The parent bridge is never touched. If the config-space
+ * vendor ID reads all-1s the device is already off the bus:
+ * STATUS_DEVICE_DOES_NOT_EXIST, nothing armed.
+ *
+ * How the chip is told depends on the board:
+ *  - p100: the DBI interface timer (two config writes that make the chip
+ *    reset itself; tt-kmd's "ASIC reset"). Nothing is probed first, so
+ *    it also works when MMIO is wedged.
+ *  - p150: the firmware's own reset message (tt-kmd's "ASIC + DMC
+ *    reset"). On a real p150a under Windows the interface timer took the
+ *    PCIe link down for good, until the PC was switched off; the
+ *    firmware message worked. It needs a firmware that answers. If it
+ *    does not, the call fails with STATUS_DEVICE_HARDWARE_ERROR and has
+ *    changed nothing: switch the PC off and on again.
  *
  * It is refused with STATUS_DEVICE_BUSY while ANY user mapping of
  * device memory exists on any handle (no user-PTE revocation on
  * Windows yet, and a user read of BAR space during the link-down
  * window would stall the machine exactly like a kernel one). Unmap
  * everything first. Re-arming while already restricted is permitted
- * and idempotent (the original config save is kept).
+ * and idempotent on a p100 (the original config save is kept); a p150
+ * refuses it, because its firmware cannot be asked in that state.
  *
- * RESTRICTED state: until POST_RESET succeeds, only GET_DEVICE_INFO,
- * QUERY_SYSMEM (which then reports sysmem unavailable without touching
- * hardware), RESET_DEVICE, and POST_RESET are accepted; every other
- * ioctl fails
- * with STATUS_REINITIALIZATION_NEEDED before touching hardware. Stale
- * handles (opened before the reset) fail everything with
- * STATUS_DEVICE_REMOVED.
+ * RESTRICTED state: until POST_RESET succeeds, only the ioctls that do
+ * not need the hardware are accepted: GET_DEVICE_INFO, LINK_STATUS,
+ * UNMAP_BAR, RESET_DEVICE, POST_RESET, and QUERY_SYSMEM, ARC_STATUS and
+ * SYSMEM_STATUS (which then report without touching the card). Every
+ * other ioctl fails with STATUS_REINITIALIZATION_NEEDED before touching
+ * hardware. Stale handles (opened before the reset) fail everything with
+ * STATUS_DEVICE_REMOVED. A card whose NOC is already hung when the
+ * driver starts is put in the same state, as tt-kmd does.
+ *
+ * STARTING state: after power-on the firmware can need up to a minute.
+ * Until it is ready (or 60 s have passed) the same short list is
+ * accepted and everything else fails with STATUS_DEVICE_NOT_READY; try
+ * again.
  *
  * Flags and Reserved must be 0.
  */
@@ -460,9 +517,12 @@ typedef struct _TTWIND_RESET_DEVICE_IN {
  * reset-marker check -> full config-space restore (BARs, MSI, PCIe
  * DevCtl incl. MaxPayload/MaxReadRequest; COMMAND register last) ->
  * re-save of the restored config -> ONE bounded MMIO sanity readback
- * (the first MMIO touch since the arm) -> leave the RESTRICTED state
- * -> best-effort ARC firmware power-up (failures logged, not fatal -
- * diagnose with ARC_STATUS / retry via SMC_MSG).
+ * (the first MMIO touch since the arm) -> wait for the firmware, up to
+ * 60 s (training the GDDR memory can take 40 s), so this call can block
+ * for that long; CancelIoEx ends the wait -> leave the RESTRICTED state
+ * -> ARC firmware power-up (failures logged, not fatal - diagnose with
+ * ARC_STATUS). A firmware that is still not ready after 60 s is not an
+ * error: the device then works without it, as with tt-kmd.
  *
  * Statuses:
  *  - STATUS_SUCCESS: recovered (or nothing was pending).
@@ -480,8 +540,12 @@ typedef struct _TTWIND_RESET_DEVICE_IN {
  *  - STATUS_DEVICE_DATA_ERROR: config restore failed/incomplete;
  *    still restricted - retry.
  *  - STATUS_IO_DEVICE_ERROR: the device answers config cycles but the
- *    MMIO sanity readback failed; still restricted - retry, or re-arm
- *    RESET_DEVICE.
+ *    MMIO sanity readback failed or the NOC is hung; still restricted -
+ *    retry, or re-arm RESET_DEVICE.
+ *  - STATUS_CANCELLED / STATUS_DEVICE_NOT_READY: the wait for the
+ *    firmware was cancelled by the caller / cut short because the PC is
+ *    going to sleep or the driver is stopping. The device is in the
+ *    STARTING state then, and the driver goes on waiting by itself.
  * The restricted state is never permanent: POST_RESET can always be
  * retried, RESET_DEVICE can always re-arm, and only PnP removal makes
  * the device dead.
@@ -524,7 +588,16 @@ typedef struct _TTWIND_POST_RESET_IN {
  *      through the selected route; 0 if none selected.
  * @QueueBase / @NumEntries: decoded firmware queue, when Stage is
  *      TTWIND_ARC_STAGE_QUEUE_OK.
+ * @ErrorStatus: the firmware's error register (SCRATCH_RAM_4), a set of
+ *      TTWIND_ARC_ERROR_* bits; 0xFFFFFFFF when it could not be read.
+ *
+ * Routes 2 and 3 are only tried on boards that use PCIe tile 1 (p100).
+ * On p150 boards the BAR0 range behind route 3 is reserved, and both
+ * boot-status fields read 0xFFFFFFFF.
  */
+/* The 12V-2x6 power plug is missing or not pushed in all the way. */
+#define TTWIND_ARC_ERROR_CABLE_FAULT (1u << 1)
+
 #define TTWIND_ARC_STAGE_NOT_STARTED   0u /* device/hw not ready       */
 #define TTWIND_ARC_STAGE_NO_BOOT_READY 1u /* no route showed ready     */
 #define TTWIND_ARC_STAGE_BAD_QUEUE     2u /* ready, but QCB/queue bad  */
@@ -545,8 +618,25 @@ typedef struct _TTWIND_ARC_STATUS_OUT {
     unsigned int QcbPtr;         /* SCRATCH_RAM_11 via selection       */
     unsigned int QueueBase;
     unsigned int NumEntries;
-    unsigned int Reserved;       /* zero */
+    unsigned int ErrorStatus;    /* SCRATCH_RAM_4 via selection        */
 } TTWIND_ARC_STATUS_OUT;
+
+/*
+ * Output of IOCTL_TTWIND_LINK_STATUS. No input buffer.
+ *
+ * The PCIe settings that decide how fast the card can move data, read
+ * live from the card's config space. No BAR is touched, so this works in
+ * every state of the device. The fields are the raw registers of the PCI
+ * Express capability; ttwind-info shows how to decode them.
+ */
+typedef struct _TTWIND_LINK_STATUS_OUT {
+    unsigned int   DeviceCapabilities; /* + 0x04: what the card can do   */
+    unsigned int   LinkCapabilities;   /* + 0x0C: its top speed, width   */
+    unsigned short DeviceControl;      /* + 0x08: payload, read request  */
+    unsigned short LinkStatus;         /* + 0x12: speed, width in use    */
+    unsigned short Command;            /* PCI COMMAND register           */
+    unsigned short CapabilityOffset;   /* where the capability starts    */
+} TTWIND_LINK_STATUS_OUT;
 
 #ifdef __cplusplus
 static_assert(sizeof(TTWIND_DEVICE_INFO_OUT) == 120,
@@ -570,6 +660,7 @@ static_assert(sizeof(TTWIND_SMC_MSG_INOUT) == 32, "wire size");
 static_assert(sizeof(TTWIND_RESET_DEVICE_IN) == 8, "wire size");
 static_assert(sizeof(TTWIND_POST_RESET_IN) == 8, "wire size");
 static_assert(sizeof(TTWIND_ARC_STATUS_OUT) == 40, "wire size");
+static_assert(sizeof(TTWIND_LINK_STATUS_OUT) == 16, "wire size");
 #else
 C_ASSERT(sizeof(TTWIND_DEVICE_INFO_OUT) == 120);
 C_ASSERT(sizeof(TTWIND_MAP_BAR_IN) == 24);
@@ -591,4 +682,5 @@ C_ASSERT(sizeof(TTWIND_SMC_MSG_INOUT) == 32);
 C_ASSERT(sizeof(TTWIND_RESET_DEVICE_IN) == 8);
 C_ASSERT(sizeof(TTWIND_POST_RESET_IN) == 8);
 C_ASSERT(sizeof(TTWIND_ARC_STATUS_OUT) == 40);
+C_ASSERT(sizeof(TTWIND_LINK_STATUS_OUT) == 16);
 #endif

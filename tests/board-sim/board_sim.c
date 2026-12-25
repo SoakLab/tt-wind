@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * board_sim.c - runs the driver's device start and stop path against a
- * simulated Blackhole card, wired once like a p100 and once like a p150.
+ * board_sim.c - runs the whole driver against a simulated Blackhole card,
+ * wired like a p100 or like a p150.
  *
  * The card model follows Tenstorrent's public sources and not the driver's
  * own constants, so a wrong offset, a wrong register layout or an access to
@@ -14,27 +14,42 @@
  *   tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md
  *       NOC_NODE_ID
  *   tt-system-firmware, soc/tenstorrent/tt_blackhole/include/status_reg.h
- *       boot status
+ *       boot status, error status
+ *   tt-kmd
+ *       what the firmware's message queue does, how a reset is triggered,
+ *       how long the firmware may take
  *
- * This checks which addresses the driver uses, and in which order. It says
- * nothing about how the real chip reacts to them.
+ * It also checks rules that hold at every moment, whatever is being tested:
+ * no BAR access while the card is off the bus or on its way there, no host
+ * memory freed while the card can still write to it, no TLB window set in a
+ * way the documents warn about, no lock taken in the wrong order or left
+ * behind, nothing leaked.
+ *
+ * Time is virtual. Register accesses, stalls and sleeps move it on, and a
+ * sleep lasts until a clock tick, as in Windows.
+ *
+ * This checks which addresses the driver uses, in which order and when. It
+ * says nothing about how the real chip reacts to them.
  *
  * setup\build.ps1 runs this before it builds the driver. By hand, from an x64
- * Native Tools prompt in this directory:
+ * Native Tools prompt in this directory (board_sim -v shows the driver's
+ * debug output):
  *
  *   mkdir build
  *   cl /nologo /W4 /WX /wd4201 /wd4324 /Istubs /I..\..\driver /Fobuild\
- *      /Febuild\board_sim.exe board_sim.c ..\..\driver\device.c
- *      ..\..\driver\arc.c ..\..\driver\tlb.c ..\..\driver\sysmem.c
+ *      /Febuild\board_sim.exe board_sim.c ..\..\driver\*.c
  *   build\board_sim.exe
  */
 
 #include "ttwind.h"
-#include <stdio.h>
 
 const GUID GUID_BUS_INTERFACE_STANDARD = { 0 };
+int SimVerbose;
 
-/* --- Card ---------------------------------------------------------------- */
+#define MS   10000ull   /* a millisecond, in the driver's 100 ns units */
+#define TICK 156250ull  /* 15.625 ms, the clock tick that ends a sleep */
+
+/* --- Boards ---------------------------------------------------------------- */
 
 #define P150_X 2u  /* host on PCIe 0 */
 #define P100_X 11u /* host on PCIe 1 */
@@ -45,6 +60,7 @@ const GUID GUID_BUS_INTERFACE_STANDARD = { 0 };
 #define BAR2_SIZE 0x100000ull    /* 1 MiB */
 #define BAR4_PHYS 0xE800000000ull
 #define BAR4_SIZE 0x800000000ull /* 32 GiB */
+#define BUS(phys) ((phys) - 0x8000000000ull) /* bus address of a BAR */
 
 #define HOST_PHYS 0x300000000ull /* where the host buffer sits */
 #define HOST_SIZE 0x10000000ull  /* 256 MiB, the driver's last fallback */
@@ -53,53 +69,68 @@ const GUID GUID_BUS_INTERFACE_STANDARD = { 0 };
 #define CSM_SIZE      0x80000u
 #define QUEUE_CONTROL 0x1002EE20u
 #define QUEUE         0x1002F000u
-#define QUEUE_ENTRIES 4u
+#define STRIDED       (210 * 3) /* words before the strided registers */
 
 typedef struct {
-    const char *Name;
-    UINT32 PcieX;
-    UINT32 SubsystemId;
-    UINT32 ReadyAtMs;    /* when the firmware finishes booting           */
-    BOOLEAN ApbNotOnNoc; /* ARC registers read as zero over the NOC      */
-    BOOLEAN Gone;        /* every read returns all ones                  */
-    BOOLEAN NoNocIdPage; /* the driver cannot map the NOC_ID page        */
-    UINT32 Route;        /* expected route to the ARC registers          */
-    BOOLEAN SysmemOk;    /* expected: host memory reachable from the NOC */
-} TEST_CASE;
+    UINT32  X;           /* NOC x of the PCIe tile the host is linked to  */
+    UINT32  SubsystemId;
+    UINT32  Entries;     /* slots in each ring of the message queue       */
+    UINT32  QueueAtMs;   /* after power-on: the firmware takes messages   */
+    UINT32  ReadyAtMs;   /* ... and is done with its own start            */
+    UINT32  AnswerUs;    /* how long it works on one message              */
+    BOOLEAN ApbNotOnNoc; /* ARC registers read as zero over the NOC       */
+    BOOLEAN NoNocIdPage; /* the driver cannot map the NOC_ID page         */
+    BOOLEAN CableFault;
+    BOOLEAN OtherOrder;  /* Windows lists the BARs in another order       */
+} BOARD;
 
-static const TEST_CASE Cases[] = {
-    /* name                              x       subsys ready  apb    gone   nopage route                     sysmem */
-    { "p150a, firmware ready",           P150_X, 0x40,  0,     FALSE, FALSE, FALSE, TTWIND_ARC_ROUTE_NOC_LOW, TRUE  },
-    { "p150a, firmware still booting",   P150_X, 0x40,  20000, FALSE, FALSE, FALSE, TTWIND_ARC_ROUTE_NONE,    TRUE  },
-    { "p150a, ARC registers not on NOC", P150_X, 0x40,  0,     TRUE,  FALSE, FALSE, TTWIND_ARC_ROUTE_NONE,    TRUE  },
-    { "p150a, card not answering",       P150_X, 0x40,  0,     FALSE, TRUE,  FALSE, TTWIND_ARC_ROUTE_NONE,    FALSE },
-    { "p100a, firmware ready",           P100_X, 0x43,  0,     FALSE, FALSE, FALSE, TTWIND_ARC_ROUTE_NOC_LOW, TRUE  },
-    { "p100a, ARC registers not on NOC", P100_X, 0x43,  0,     TRUE,  FALSE, FALSE, TTWIND_ARC_ROUTE_AXI,     TRUE  },
-    { "board unknown, not on NOC",       P100_X, 0x43,  0,     TRUE,  FALSE, TRUE,  TTWIND_ARC_ROUTE_NONE,    FALSE },
-};
+/*                          x       subsys n  queue  ready  answer                        */
+static const BOARD P150 = { P150_X, 0x40,  4, 0,     0,     50 };
+static const BOARD P100 = { P100_X, 0x43,  4, 0,     0,     50 };
+
+/* --- Card ------------------------------------------------------------------ */
 
 static struct {
-    const TEST_CASE *Case;
-    UINT64 Now;               /* 100 ns units                            */
-    UINT32 Tlb[0xA58 / 4];    /* BAR0 0x1FC00000: window configuration   */
-    UINT32 Iatu[0x2000 / 4];  /* BAR2 0x1000: 16 regions, out and in     */
-    UINT32 Csm[CSM_SIZE / 4];
-    UINT32 Messages[16];      /* headers the firmware received, in order */
-    UINT32 MessageCount;
-    UINT32 ReservedHits;      /* p150: BAR0 0x1FE00000..0x1FFFFFFF       */
+    BOARD   Board;
+    UINT64  Now;
+    UINT64  PowerOnAt;
+    BOOLEAN Hung;             /* every BAR read returns all ones           */
+    BOOLEAN Gone;             /* pulled out: off the bus for good          */
+    UINT64  ResetAt;          /* a triggered reset takes effect; 0 = none  */
+    UINT32  Resets;
+    BOOLEAN HungAfterReset;
+
+    UINT8   Config[256];
+    UINT32  TimerTarget;      /* config 0x934 */
+    UINT32  Tlb[0xA58 / 4];   /* BAR0 0x1FC00000: window configuration     */
+    UINT32  TlbWrites;
+    UINT32  StridedWrites;
+    BOOLEAN Unfenced;         /* a write whose arrival nothing guarantees  */
+    UINT32  Iatu[0x2000 / 4]; /* BAR2 0x1000: 16 regions, out and in       */
+    UINT32  Csm[CSM_SIZE / 4];
+
+    BOOLEAN Working;          /* firmware: on this message, until DoneAt   */
+    UINT64  DoneAt;
+    UINT32  Request[8];
+    UINT32  Messages[64];     /* headers it received, in order             */
+    UINT32  MessageCount;
+
+    UINT32  Reads;            /* BAR accesses                              */
+    UINT32  Accesses;
+    UINT32  ReservedHits;     /* p150: BAR0 0x1FE00000..0x1FFFFFFF         */
 } Card;
 
-static PUCHAR HostVa;
-static struct { PUCHAR Va; UINT64 Phys; SIZE_T Length; } Maps[8];
 static int Failures;
 
 void SimFail(const char *What, const char *File, int Line)
 {
-    printf("    FAIL %s (%s:%d)\n", What, File, Line);
+    const char *name = strrchr(File, '\\');
+
+    printf("    FAIL %s (%s:%d)\n", What, name ? name + 1 : File, Line);
     Failures++;
 }
 
-#define CHECK(e) ((e) ? (void)0 : SimFail(#e, "board_sim.c", __LINE__))
+#define CHECK(e) ((e) ? (void)0 : SimFail(#e, __FILE__, __LINE__))
 
 static void Undocumented(const char *Where, UINT64 Address, BOOLEAN Write)
 {
@@ -108,31 +139,210 @@ static void Undocumented(const char *Where, UINT64 Address, BOOLEAN Write)
     Failures++;
 }
 
+/* --- Card: config space ----------------------------------------------------- */
+
+#define COMMAND        0x04u
+#define PCIE_CAP       0x70u
+#define DEVICE_CONTROL (PCIE_CAP + 0x08u)
+
+static UINT32 Config32(UINT32 Offset)
+{
+    return *(UINT32 *)&Card.Config[Offset];
+}
+
+static UINT16 Config16(UINT32 Offset)
+{
+    return *(UINT16 *)&Card.Config[Offset];
+}
+
+/* What the card holds after power-on, before anybody has set it up. */
+static void ConfigDefaults(void)
+{
+    static const struct { UINT8 Offset, Bytes; UINT32 Value; } defaults[] = {
+        { 0x00, 4, 0xB1401E52 }, { 0x04, 4, 0x00100000 },
+        { 0x08, 4, 0x12000000 }, { 0x0C, 4, 0 },
+        { 0x10, 4, 0xC }, { 0x18, 4, 0xC }, { 0x20, 4, 0xC },
+        { 0x34, 1, 0x40 },
+        { 0x40, 4, 0x00035001 },             /* power management */
+        { 0x50, 4, 0x01807005 },             /* MSI              */
+        { PCIE_CAP + 0x00, 4, 0x00020010 },  /* PCI Express      */
+        { PCIE_CAP + 0x04, 4, 0x10008FE3 },
+        { DEVICE_CONTROL,  4, 0x00002810 },
+        { PCIE_CAP + 0x0C, 4, 0x00400105 },  /* can do Gen5 x16  */
+        { PCIE_CAP + 0x10, 4, 0x10440000 },  /* runs at Gen4 x4  */
+    };
+    UINT32 i;
+
+    memset(Card.Config, 0, sizeof(Card.Config));
+    for (i = 0; i < ARRAYSIZE(defaults); i++) {
+        memcpy(&Card.Config[defaults[i].Offset], &defaults[i].Value,
+               defaults[i].Bytes);
+    }
+    *(UINT32 *)&Card.Config[0x2C] = 0x1E52u | (Card.Board.SubsystemId << 16);
+}
+
+/* What the PCI driver sets before a device gets power, and after a sleep. */
+static void ConfigByWindows(void)
+{
+    static const UINT64 bars[3] = { BUS(BAR0_PHYS), BUS(BAR2_PHYS),
+                                    BUS(BAR4_PHYS) };
+    UINT32 i;
+
+    for (i = 0; i < 3; i++) {
+        *(UINT64 *)&Card.Config[0x10 + i * 8] = bars[i] | 0xC;
+    }
+    *(UINT16 *)&Card.Config[COMMAND] = 0x0002;        /* memory decode */
+    *(UINT16 *)&Card.Config[DEVICE_CONTROL] = 0x215F; /* reads of 512  */
+}
+
+/* Everything on the chip is lost: power-on, or a reset. */
+static void ChipReset(void)
+{
+    ConfigDefaults();
+    memset(Card.Tlb, 0x5A, sizeof(Card.Tlb)); /* unknown contents */
+    memset(Card.Iatu, 0, sizeof(Card.Iatu));
+    memset(Card.Csm, 0, sizeof(Card.Csm));
+    Card.Csm[(QUEUE_CONTROL - CSM) / 4] = QUEUE;
+    Card.Csm[(QUEUE_CONTROL - CSM) / 4 + 1] = Card.Board.Entries;
+    Card.Working = FALSE;
+    Card.TimerTarget = 0;
+}
+
+static BOOLEAN OffBus(void)
+{
+    if (Card.ResetAt != 0 && Card.Now >= Card.ResetAt) {
+        Card.ResetAt = 0;
+        Card.Resets++;
+        Card.Hung = Card.HungAfterReset;
+        ChipReset();
+    }
+    return Card.Gone || (Card.ResetAt == 0 && Card.Now < Card.PowerOnAt);
+}
+
+/* The chip leaves the bus 150 ms after the trigger, for 400 ms. */
+static void TriggerReset(void)
+{
+    CHECK(Card.ResetAt == 0);
+    Card.ResetAt = Card.Now + 150 * MS;
+    Card.PowerOnAt = Card.ResetAt + 400 * MS;
+}
+
+static void ConfigWrite(UINT32 Offset, UINT8 Value)
+{
+    static const struct { UINT8 First, Last; } writable[] = {
+        { 0x04, 0x05 }, { 0x0C, 0x0C }, { 0x10, 0x27 }, { 0x3C, 0x3C },
+        { 0x44, 0x45 }, { 0x52, 0x5F }, { DEVICE_CONTROL, DEVICE_CONTROL + 1 },
+        { PCIE_CAP + 0x10, PCIE_CAP + 0x11 },
+    };
+    UINT32 i;
+
+    for (i = 0; i < ARRAYSIZE(writable); i++) {
+        if (Offset >= writable[i].First && Offset <= writable[i].Last) {
+            Card.Config[Offset] = Value;
+        }
+    }
+    Card.Config[0x10] = Card.Config[0x18] = Card.Config[0x20] = 0xC;
+}
+
+static ULONG GetBusData(PVOID Context, ULONG Space, PVOID Buffer,
+                        ULONG Offset, ULONG Length)
+{
+    CHECK(Context == &Card && Space == 0);
+    CHECK(Offset + Length <= sizeof(Card.Config));
+    Card.Now += 10;
+    if (OffBus()) {
+        memset(Buffer, 0xFF, Length);
+    } else {
+        memcpy(Buffer, &Card.Config[Offset], Length);
+    }
+    return Length;
+}
+
+static ULONG SetBusData(PVOID Context, ULONG Space, PVOID Buffer,
+                        ULONG Offset, ULONG Length)
+{
+    ULONG i;
+
+    CHECK(Context == &Card && Space == 0);
+    Card.Now += 10;
+    if (OffBus()) {
+        return Length;
+    }
+    if (Offset == 0x934 && Length == 4) {
+        Card.TimerTarget = *(UINT32 *)Buffer;
+    } else if (Offset == 0x930 && Length == 4) {
+        CHECK(Card.TimerTarget == 1 && *(UINT32 *)Buffer == 0x11);
+        /* On a p150 this way loses the link until the PC is switched off. */
+        CHECK(Card.Board.X == P100_X);
+        TriggerReset();
+    } else {
+        CHECK(Offset + Length <= sizeof(Card.Config));
+        for (i = 0; i < Length; i++) {
+            ConfigWrite(Offset + i, ((PUCHAR)Buffer)[i]);
+        }
+    }
+    return Length;
+}
+
+/* --- Card: firmware ----------------------------------------------------------- */
+
 /* msg_queue_ready:1, hw_init_status:2 (1 = started, 2 = done) */
 static UINT32 BootStatus(void)
 {
-    return Card.Now >= Card.Case->ReadyAtMs * 10000ull ? 0x5u : 0x2u;
+    UINT64 up = Card.Now - Card.PowerOnAt;
+
+    if (Card.ResetAt != 0) {
+        return 5; /* on its way down, but still running */
+    }
+    return (up >= Card.Board.QueueAtMs * MS ? 1u : 0u) |
+           (up >= Card.Board.ReadyAtMs * MS ? 4u : 2u);
 }
 
 /*
  * The firmware's side of the message queue. Header words: request write 0,
  * response read 1, request read 4, response write 5; then the request
- * slots, then the response slots, eight words each.
+ * slots, then the response slots, eight words each. It takes the requests in
+ * order, answers each one, and takes none while the response ring is full.
+ * The doorbell sets it going.
  */
-static void RunFirmware(void)
+static void RunFirmware(BOOLEAN Doorbell)
 {
+    const UINT32 n = Card.Board.Entries;
     UINT32 *q = &Card.Csm[(QUEUE - CSM) / 4];
+    UINT64 start = Card.Now;
+    UINT32 *response;
 
-    while ((BootStatus() & 1) && q[4] != q[0]) {
-        UINT32 *request = q + 8 + (q[4] % QUEUE_ENTRIES) * 8;
-        UINT32 *response = q + 8 + (QUEUE_ENTRIES + q[5] % QUEUE_ENTRIES) * 8;
-
-        if (Card.MessageCount < ARRAYSIZE(Card.Messages)) {
-            Card.Messages[Card.MessageCount++] = request[0];
+    for (;;) {
+        if (Card.Working) {
+            if (Card.Now < Card.DoneAt) {
+                return;
+            }
+            start = Card.DoneAt;
+            Card.Working = FALSE;
+            response = q + 8 + (n + q[5] % n) * 8;
+            memset(response, 0, 32);           /* header 0 = success     */
+            response[1] = Card.Request[1] + 1;
+            response[7] = Card.Request[0];     /* which one this answers */
+            q[5] = (q[5] + 1) % (2 * n);
+            Doorbell = TRUE;                   /* and on to the next one */
         }
-        memset(response, 0, 32); /* header 0 = success */
-        q[4] = (q[4] + 1) % (2 * QUEUE_ENTRIES);
-        q[5] = (q[5] + 1) % (2 * QUEUE_ENTRIES);
+        if (!Doorbell || !(BootStatus() & 1) || q[4] == q[0] ||
+            (q[5] + 2 * n - q[1]) % (2 * n) == n) {
+            return;
+        }
+        memcpy(Card.Request, q + 8 + (q[4] % n) * 8, 32);
+        q[4] = (q[4] + 1) % (2 * n);
+        if (Card.MessageCount < ARRAYSIZE(Card.Messages)) {
+            Card.Messages[Card.MessageCount++] = Card.Request[0];
+        }
+        if (Card.Request[0] == 0x56) {
+            /* TRIGGER_RESET; 3 = the chip and the board controller. */
+            CHECK(Card.Request[1] == 3 && Card.Board.X == P150_X);
+            TriggerReset();
+            return;
+        }
+        Card.Working = TRUE;
+        Card.DoneAt = start + Card.Board.AnswerUs * 10ull;
     }
 }
 
@@ -140,22 +350,30 @@ static void ArcRegister(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
 {
     if (!Write && Offset == 0x30408) {
         *Value = BootStatus();
+    } else if (!Write && Offset == 0x30410) {
+        *Value = Card.Board.CableFault ? 2u : 0u;
     } else if (!Write && Offset == 0x3042C) {
         *Value = QUEUE_CONTROL;
     } else if (Write && Offset == 0xB0000) {
-        RunFirmware(); /* MSI FIFO */
+        RunFirmware(TRUE); /* MSI FIFO */
     } else if (Write && Offset == 0x30100 && *Value == 1u << 16) {
-        RunFirmware(); /* ARC_MISC_CNTL, IRQ0 */
+        RunFirmware(TRUE); /* ARC_MISC_CNTL, IRQ0 */
     } else {
         Undocumented("ARC register", Offset, Write);
     }
 }
+
+/* --- Card: memory ---------------------------------------------------------------- */
+
+static PUCHAR HostVa;
+static struct { PUCHAR Va; UINT64 Phys; SIZE_T Length; } Maps[8];
 
 /* A device access to host memory, through the outbound iATU. */
 static void HostAccess(UINT64 Address, BOOLEAN Write, UINT32 *Value)
 {
     UINT32 n;
 
+    CHECK(Config16(COMMAND) & 4); /* bus master */
     for (n = 0; n < 16; n++) {
         const UINT32 *r = &Card.Iatu[n * 0x200 / 4]; /* outbound half */
         UINT64 base = r[2] | ((UINT64)r[3] << 32);
@@ -183,6 +401,8 @@ static void WindowAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
     UINT32 x = (UINT32)(low >> 43) & 0x3F;
     UINT32 y = (UINT32)(low >> 49) & 0x3F;
 
+    CHECK(!Card.Unfenced);
+
     /* Strict ordering (bits 70-71 = 1); NOC 0, unicast, not linked. */
     if (r[2] != 1u << 6) {
         Undocumented("window setting", r[2], Write);
@@ -197,13 +417,15 @@ static void WindowAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
             *Value = *word;
         }
     } else if (x == 8 && y == 0 &&
-               ((address >> 20) == 0x800 || (address >> 20) == 0x8800)) {
-        if (!Card.Case->ApbNotOnNoc) {
+               ((address >> 20) == 0x800 ||
+                /* the high alias: tested by its author on a p100a only */
+                ((address >> 20) == 0x8800 && Card.Board.X == P100_X))) {
+        if (!Card.Board.ApbNotOnNoc) {
             ArcRegister((UINT32)address & 0xFFFFF, Write, Value);
         } else if (!Write) {
             *Value = 0;
         }
-    } else if (x == Card.Case->PcieX && y == 0 && (address >> 58) == 4) {
+    } else if (x == Card.Board.X && y == 0 && (address >> 58) == 4) {
         HostAccess(address & ((1ull << 58) - 1), Write, Value);
     } else {
         printf("    tile (%u, %u): ", x, y);
@@ -211,14 +433,71 @@ static void WindowAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
     }
 }
 
+/*
+ * Window settings that stop the card, whoever asked for them. The rules are
+ * those of Tenstorrent's own Linux libraries: luwen asserts the first one
+ * (crates/luwen-kmd/src/tlb/blackhole.rs), tt_kmd_lib.h cannot ask for a
+ * linked window, and tt-umd picks the static channels like this
+ * (architecture_tlbs.cpp, get_static_vc).
+ */
+static void CheckWindowSetting(UINT32 High)
+{
+    BOOLEAN multicast = (High >> 5) & 1;
+    BOOLEAN staticChannel = (High >> 9) & 1;
+    UINT32 class = (High >> 12) & 3;
+
+    CHECK(!multicast ||
+          ((High >> 6) & 3) != TTWIND_NOC_ORDERING_POSTED_STRICT);
+    CHECK(((High >> 8) & 1) == 0); /* linked */
+    CHECK(!staticChannel || (multicast ? class == 2 : class < 2));
+}
+
+static void Bar0Access(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
+{
+    if (Offset >= 0x1FE00000 && Card.Board.X == P150_X) {
+        Card.ReservedHits++;
+    } else if (Offset >= 0x19200000 && Offset < 0x19400000) {
+        WindowAccess(Offset - 0x19200000, Write, Value);
+    } else if (Offset >= 0x1FC00000 && Offset < 0x1FC00A58) {
+        Offset -= 0x1FC00000;
+        if (Write) {
+            Card.Tlb[Offset / 4] = *Value;
+            Card.TlbWrites++;
+            Card.StridedWrites += Offset >= STRIDED * 4;
+            if (Offset < STRIDED * 4 && Offset % 12 == 8) {
+                CheckWindowSetting(*Value);
+            }
+        } else {
+            *Value = Card.Tlb[Offset / 4];
+        }
+    } else if (Offset == 0x1FD04044 && !Write) {
+        /* NOC_NODE_ID: x, y = 0, then the NOC's size, 17 by 12 */
+        *Value = Card.Board.X | (17u << 12) | (12u << 19);
+    } else if (Offset >= 0x1FF00000) {
+        ArcRegister(Offset - 0x1FF00000, Write, Value);
+    } else {
+        Undocumented("BAR0 offset", Offset, Write);
+    }
+}
+
 static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
 {
     PUCHAR va = (PUCHAR)Register;
     UINT64 phys = 0;
-    UINT32 offset;
     UINT32 i;
 
-    Card.Now += 10; /* 1 us */
+    Card.Now += Write ? 1 : 10; /* a write is posted, a read takes 1 us */
+    Card.Accesses++;
+    Card.Reads += !Write;
+    RunFirmware(FALSE);
+
+    /* On a real PC each of these can stall a CPU for good. */
+    if (OffBus() || Card.ResetAt != 0 || !(Config16(COMMAND) & 2) ||
+        Config32(0x14) == 0) {
+        CHECK(!"BAR access while the card cannot answer");
+        *Value = 0xFFFFFFFFu;
+        return;
+    }
 
     for (i = 0; i < ARRAYSIZE(Maps); i++) {
         if (Maps[i].Va != NULL && va >= Maps[i].Va &&
@@ -227,48 +506,38 @@ static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
         }
     }
 
-    if (phys >= BAR0_PHYS && phys < BAR0_PHYS + BAR0_SIZE) {
-        offset = (UINT32)(phys - BAR0_PHYS);
-
-        if (offset >= 0x1FE00000 && Card.Case->PcieX == P150_X) {
-            Card.ReservedHits++;
-            if (!Write) {
-                *Value = 0xFFFFFFFFu;
-            }
-        } else if (Card.Case->Gone) {
-            if (!Write) {
-                *Value = 0xFFFFFFFFu;
-            }
-        } else if (offset >= 0x19200000 && offset < 0x19400000) {
-            WindowAccess(offset - 0x19200000, Write, Value);
-        } else if (offset >= 0x1FC00000 && offset < 0x1FC00A58) {
-            if (Write) {
-                Card.Tlb[(offset - 0x1FC00000) / 4] = *Value;
-            } else {
-                *Value = Card.Tlb[(offset - 0x1FC00000) / 4];
-            }
-        } else if (offset == 0x1FD04044 && !Write) {
-            /* NOC_NODE_ID: x, y = 0, then the NOC's size, 17 by 12 */
-            *Value = Card.Case->PcieX | (17u << 12) | (12u << 19);
-        } else if (offset >= 0x1FF00000) {
-            ArcRegister(offset - 0x1FF00000, Write, Value);
-        } else {
-            Undocumented("BAR0 offset", offset, Write);
+    if (Card.Hung) {
+        if (!Write) {
+            *Value = 0xFFFFFFFFu;
+            Card.Now += 200 * MS; /* the completion timeout */
         }
+    } else if (phys >= BAR0_PHYS && phys < BAR0_PHYS + BAR0_SIZE) {
+        Bar0Access((UINT32)(phys - BAR0_PHYS), Write, Value);
     } else if (phys >= BAR2_PHYS + 0x1000 && phys < BAR2_PHYS + 0x3000) {
-        offset = (UINT32)(phys - BAR2_PHYS - 0x1000);
-
+        i = (UINT32)(phys - BAR2_PHYS - 0x1000) / 4;
         if (Write) {
-            Card.Iatu[offset / 4] = *Value;
+            Card.Iatu[i] = *Value;
         } else {
-            *Value = Card.Iatu[offset / 4];
+            *Value = Card.Iatu[i];
         }
     } else {
         Undocumented("address", phys, Write);
     }
 }
 
-/* --- Kernel and KMDF ------------------------------------------------------ */
+/* --- Kernel -------------------------------------------------------------------------- */
+
+static WDFDEVICE Device;
+static PTTWIND_DEVICE_CONTEXT Ctx;
+static struct SIM_LOCK Locks[2];
+static struct SIM_TIMER Timer;
+static struct SIM_QUEUE Queue;
+static BOOLEAN QueueRunning;
+static WDFREQUEST Waiting; /* arrived while the queue was stopped */
+static int PoolBlocks, Mdls, UserViews;
+static UINT64 LastUserPhys;
+static MEMORY_CACHING_TYPE LastUserCache;
+static void (*SleepHook)(void); /* what another thread does meanwhile */
 
 ULONG READ_REGISTER_ULONG(volatile ULONG *Register)
 {
@@ -282,7 +551,16 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Register, ULONG Value)
 {
     UINT32 value = Value;
 
+    Card.Unfenced = FALSE; /* the fence is behind the store */
     BarAccess(Register, TRUE, &value);
+}
+
+VOID SimWriteInOrder(volatile ULONG *Register, ULONG Value)
+{
+    UINT32 value = Value;
+
+    BarAccess(Register, TRUE, &value);
+    Card.Unfenced = TRUE;
 }
 
 /* Reserved but not accessible, so a direct access would crash the test. */
@@ -291,7 +569,7 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Phys, SIZE_T Length, ULONG Protect)
     UINT32 i;
 
     CHECK(Protect == (PAGE_READWRITE | PAGE_NOCACHE));
-    if (Card.Case->NoNocIdPage && Phys.QuadPart == BAR0_PHYS + 0x1FD04000) {
+    if (Card.Board.NoNocIdPage && Phys.QuadPart == BAR0_PHYS + 0x1FD04000) {
         return NULL;
     }
     for (i = 0; i < ARRAYSIZE(Maps); i++) {
@@ -325,32 +603,58 @@ ULONG64 KeQueryInterruptTime(VOID)
     return Card.Now;
 }
 
-NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable,
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable,
                                 PLARGE_INTEGER Interval)
 {
+    void (*hook)(void) = SleepHook;
+
     CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart < 0);
-    Card.Now += (UINT64)-Interval->QuadPart;
+    Card.Now = (Card.Now - Interval->QuadPart + TICK - 1) / TICK * TICK;
+    if (hook != NULL && !Locks[0].Held && !Locks[1].Held) {
+        SleepHook = NULL;
+        hook();
+    }
     return STATUS_SUCCESS;
+}
+
+VOID KeStallExecutionProcessor(ULONG Microseconds)
+{
+    CHECK(Microseconds <= 50);
+    Card.Now += Microseconds * 10;
 }
 
 /* The larger sizes fail, as they can on a PC with fragmented memory. */
 PVOID MmAllocateContiguousMemorySpecifyCacheNode(
     SIZE_T Bytes, PHYSICAL_ADDRESS Lowest, PHYSICAL_ADDRESS Highest,
-    PHYSICAL_ADDRESS Boundary, int CacheType, NODE_REQUIREMENT Node)
+    PHYSICAL_ADDRESS Boundary, MEMORY_CACHING_TYPE CacheType,
+    NODE_REQUIREMENT Node)
 {
     CHECK(Lowest.QuadPart == 0 && Boundary.QuadPart == 0 && Node == 0);
     CHECK(Highest.QuadPart == (1ll << 58) - 1 && CacheType == MmCached);
     if (Bytes != HOST_SIZE) {
         return NULL;
     }
+    CHECK(HostVa == NULL);
     HostVa = VirtualAlloc(NULL, Bytes, MEM_RESERVE | MEM_COMMIT,
                           PAGE_READWRITE);
     return HostVa;
 }
 
-VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes, int CacheType)
+VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes,
+                                        MEMORY_CACHING_TYPE CacheType)
 {
+    UINT32 n;
+
     CHECK(Va == HostVa && Bytes == HOST_SIZE && CacheType == MmCached);
+
+    /* From here on this memory belongs to somebody else. */
+    if (!OffBus()) {
+        CHECK((Config16(COMMAND) & 4) == 0);
+        for (n = 0; n < 16 && Card.ResetAt == 0; n++) {
+            CHECK((Card.Iatu[n * 0x200 / 4 + 1] >> 31) == 0);
+        }
+    }
+    CHECK(UserViews == 0);
     VirtualFree(Va, 0, MEM_RELEASE);
     HostVa = NULL;
 }
@@ -370,9 +674,189 @@ NTSTATUS IoGetDeviceNumaNode(PVOID Pdo, PUSHORT Node)
     return STATUS_SUCCESS;
 }
 
+PVOID ExAllocatePool2(ULONG64 Flags, SIZE_T Bytes, ULONG Tag)
+{
+    CHECK(Flags == POOL_FLAG_NON_PAGED && Tag != 0);
+    PoolBlocks++;
+    return calloc(1, Bytes);
+}
+
+VOID ExFreePoolWithTag(PVOID Block, ULONG Tag)
+{
+    CHECK(Block != NULL && Tag != 0);
+    PoolBlocks--;
+    free(Block);
+}
+
+PMDL IoAllocateMdl(PVOID Va, ULONG Length, BOOLEAN Secondary, BOOLEAN Quota,
+                   PIRP Irp)
+{
+    PMDL mdl = calloc(1, sizeof(MDL) + (Length / PAGE_SIZE) * sizeof(PFN_NUMBER));
+
+    CHECK(((ULONG_PTR)Va & 0xFFF) == 0 && !Secondary && !Quota && Irp == NULL);
+    mdl->ByteCount = Length;
+    Mdls++;
+    return mdl;
+}
+
+VOID IoFreeMdl(PMDL Mdl)
+{
+    CHECK((Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0);
+    Mdls--;
+    free(Mdl);
+}
+
+PVOID MmMapLockedPagesSpecifyCache(PMDL Mdl, KPROCESSOR_MODE Mode,
+                                   MEMORY_CACHING_TYPE CacheType, PVOID Va,
+                                   ULONG BugCheck, ULONG Priority)
+{
+    static ULONG_PTR next = 0x10000000;
+
+    CHECK(Mode == UserMode && Va == NULL && !BugCheck);
+    CHECK(Priority & MdlMappingNoExecute);
+    LastUserPhys = (UINT64)Mdl->Pfns[0] << PAGE_SHIFT;
+    LastUserCache = CacheType;
+    UserViews++;
+    next += 0x1000000;
+    return (PVOID)next;
+}
+
+VOID MmUnmapLockedPages(PVOID Va, PMDL Mdl)
+{
+    CHECK(Va != NULL && Mdl != NULL);
+    UserViews--;
+}
+
+NTSTATUS ZwOpenSection(PHANDLE Section, ACCESS_MASK Access,
+                       POBJECT_ATTRIBUTES Attributes)
+{
+    CHECK(Access != 0 && Attributes->Attributes & OBJ_KERNEL_HANDLE);
+    *Section = (HANDLE)(ULONG_PTR)0x44;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwMapViewOfSection(HANDLE Section, HANDLE Process, PVOID *Base,
+                            ULONG_PTR ZeroBits, SIZE_T Commit,
+                            PLARGE_INTEGER Offset, PSIZE_T Size, int Inherit,
+                            ULONG Type, ULONG Protect)
+{
+    UNREFERENCED_PARAMETER(Commit);
+    CHECK(Section == (HANDLE)(ULONG_PTR)0x44 && Process == ZwCurrentProcess());
+    CHECK(ZeroBits == 0 && Inherit == ViewUnmap && Type == 0);
+    CHECK(Protect == PAGE_READWRITE && (Offset->QuadPart & 0xFFFF) == 0);
+    CHECK((UINT64)Offset->QuadPart >= HOST_PHYS);
+    CHECK((UINT64)Offset->QuadPart + *Size <= HOST_PHYS + HOST_SIZE);
+    LastUserPhys = (UINT64)Offset->QuadPart;
+    LastUserCache = MmCached;
+    UserViews++;
+    *Base = (PVOID)(ULONG_PTR)0x7000000000;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwUnmapViewOfSection(HANDLE Process, PVOID Base)
+{
+    CHECK(Process == ZwCurrentProcess());
+    CHECK(Base == (PVOID)(ULONG_PTR)0x7000000000);
+    UserViews--;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwClose(HANDLE Handle)
+{
+    CHECK(Handle == (HANDLE)(ULONG_PTR)0x44);
+    return STATUS_SUCCESS;
+}
+
+/* --- KMDF ------------------------------------------------------------------------------ */
+
+static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+static WDF_FILEOBJECT_CONFIG FileConfig;
+static EVT_WDF_IO_IN_CALLER_CONTEXT *InCallerContext;
+static EVT_WDF_DRIVER_DEVICE_ADD *DeviceAdd;
+static UINT32 LocksCreated;
+
+NTSTATUS WdfDriverCreate(PDRIVER_OBJECT Object, PUNICODE_STRING Path,
+                         WDF_OBJECT_ATTRIBUTES *Attributes,
+                         WDF_DRIVER_CONFIG *Config, WDFDRIVER *Driver)
+{
+    CHECK(Object == NULL && Path == NULL && Attributes == NULL && Driver == NULL);
+    DeviceAdd = Config->EvtDriverDeviceAdd;
+    return STATUS_SUCCESS;
+}
+
+VOID WdfDeviceInitSetPnpPowerEventCallbacks(
+    PWDFDEVICE_INIT Init, WDF_PNPPOWER_EVENT_CALLBACKS *Callbacks)
+{
+    UNREFERENCED_PARAMETER(Init);
+    Pnp = *Callbacks;
+}
+
+VOID WdfDeviceInitSetIoInCallerContextCallback(
+    PWDFDEVICE_INIT Init, EVT_WDF_IO_IN_CALLER_CONTEXT *Callback)
+{
+    UNREFERENCED_PARAMETER(Init);
+    InCallerContext = Callback;
+}
+
+VOID WdfDeviceInitSetFileObjectConfig(PWDFDEVICE_INIT Init,
+                                      WDF_FILEOBJECT_CONFIG *Config,
+                                      WDF_OBJECT_ATTRIBUTES *Attributes)
+{
+    UNREFERENCED_PARAMETER(Init);
+    CHECK(Attributes->ContextSize == sizeof(TTWIND_FILE_CONTEXT));
+    FileConfig = *Config;
+}
+
+NTSTATUS WdfDeviceCreate(PWDFDEVICE_INIT *Init, WDF_OBJECT_ATTRIBUTES *Attributes,
+                         WDFDEVICE *NewDevice)
+{
+    UNREFERENCED_PARAMETER(Init);
+    CHECK(Attributes->ContextSize == sizeof(TTWIND_DEVICE_CONTEXT));
+    Ctx = calloc(1, Attributes->ContextSize);
+    *NewDevice = Device = (WDFDEVICE)Ctx;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE d, const GUID *Class,
+                                        PUNICODE_STRING Reference)
+{
+    CHECK(d == Device && Class->Data1 == 0x1f26945f && Reference == NULL);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *Attributes, WDFWAITLOCK *Lock)
+{
+    CHECK(Attributes->ParentObject == Device);
+    CHECK(LocksCreated < ARRAYSIZE(Locks));
+    *Lock = &Locks[LocksCreated++];
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoQueueCreate(WDFDEVICE d, WDF_IO_QUEUE_CONFIG *Config,
+                          WDF_OBJECT_ATTRIBUTES *Attributes, WDFQUEUE *NewQueue)
+{
+    CHECK(d == Device && Attributes == NULL && NewQueue == NULL);
+    CHECK(Config->DispatchType == WdfIoQueueDispatchSequential);
+    Queue.EvtIoDeviceControl = Config->EvtIoDeviceControl;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *Config,
+                        WDF_OBJECT_ATTRIBUTES *Attributes, WDFTIMER *NewTimer)
+{
+    /* The callback takes wait locks, and must not wait for the queue. */
+    CHECK(Attributes->ExecutionLevel == WdfExecutionLevelPassive);
+    CHECK(!Config->AutomaticSerialization && Config->Period == 0);
+    Timer.Callback = Config->EvtTimerFunc;
+    Timer.Parent = Attributes->ParentObject;
+    *NewTimer = &Timer;
+    return STATUS_SUCCESS;
+}
+
 VOID WdfWaitLockAcquire(WDFWAITLOCK Lock, PLONGLONG Timeout)
 {
     CHECK(Timeout == NULL && !Lock->Held);
+    CHECK(Lock != Ctx->ArcLock || !Ctx->StateLock->Held); /* the order */
     Lock->Held = 1;
 }
 
@@ -380,6 +864,24 @@ VOID WdfWaitLockRelease(WDFWAITLOCK Lock)
 {
     CHECK(Lock->Held);
     Lock->Held = 0;
+}
+
+BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG DueTime)
+{
+    CHECK(DueTime < 0);
+    t->Armed = TRUE;
+    t->Due = Card.Now - DueTime;
+    return FALSE;
+}
+
+BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN Wait)
+{
+    BOOLEAN was = t->Armed;
+
+    /* Waiting for a callback that waits for this lock never ends. */
+    CHECK(!Wait || (!Locks[0].Held && !Locks[1].Held));
+    t->Armed = FALSE;
+    return was;
 }
 
 ULONG WdfCmResourceListGetCount(WDFCMRESLIST List)
@@ -390,88 +892,144 @@ ULONG WdfCmResourceListGetCount(WDFCMRESLIST List)
 PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(
     WDFCMRESLIST List, ULONG Index)
 {
-    return &List->Items[Index];
+    return Index < List->Count ? &List->Items[Index] : NULL;
 }
 
 static VOID InterfaceDereference(PVOID Context)
 {
-    UNREFERENCED_PARAMETER(Context);
+    CHECK(Context == &Card);
 }
 
-static ULONG GetBusData(PVOID Context, ULONG Space, PVOID Buffer,
-                        ULONG Offset, ULONG Length)
-{
-    PCI_COMMON_HEADER *header = Buffer;
-
-    UNREFERENCED_PARAMETER(Context);
-    CHECK(Space == 0 && Offset == 0 && Length == sizeof(*header));
-    memset(header, 0, sizeof(*header));
-    header->VendorID = 0x1E52;
-    header->DeviceID = 0xB140;
-    header->u.type0.SubVendorID = 0x1E52;
-    header->u.type0.SubSystemID = (USHORT)Card.Case->SubsystemId;
-    return Length;
-}
-
-NTSTATUS WdfFdoQueryForInterface(WDFDEVICE Device, const GUID *Type,
+NTSTATUS WdfFdoQueryForInterface(WDFDEVICE d, const GUID *Type,
                                  PINTERFACE Interface, USHORT Size,
                                  USHORT Version, PVOID Data)
 {
     BUS_INTERFACE_STANDARD *bus = (BUS_INTERFACE_STANDARD *)Interface;
 
-    UNREFERENCED_PARAMETER(Device);
-    CHECK(Type == &GUID_BUS_INTERFACE_STANDARD && Size == sizeof(*bus));
-    CHECK(Version == 1 && Data == NULL);
+    CHECK(d == Device && Type == &GUID_BUS_INTERFACE_STANDARD);
+    CHECK(Size == sizeof(*bus) && Version == 1 && Data == NULL);
     memset(bus, 0, sizeof(*bus));
+    bus->Context = &Card;
     bus->InterfaceDereference = InterfaceDereference;
     bus->GetBusData = GetBusData;
+    bus->SetBusData = SetBusData;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfDeviceQueryProperty(WDFDEVICE Device, int Property, ULONG Length,
+NTSTATUS WdfDeviceQueryProperty(WDFDEVICE d, int Property, ULONG Length,
                                 PVOID Buffer, PULONG ResultLength)
 {
-    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(d);
     UNREFERENCED_PARAMETER(Property);
     memset(Buffer, 0, Length);
     *ResultLength = Length;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST Request, size_t Minimum,
-                                        PVOID *Buffer, size_t *Length)
+WDFDEVICE WdfFileObjectGetDevice(WDFFILEOBJECT File)
 {
-    CHECK(Length == NULL && Request->OutLength >= Minimum);
-    *Buffer = Request->Out;
+    UNREFERENCED_PARAMETER(File);
+    return Device;
+}
+
+WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE q)
+{
+    CHECK(q == &Queue);
+    return Device;
+}
+
+NTSTATUS WdfDeviceEnqueueRequest(WDFDEVICE d, WDFREQUEST Request)
+{
+    CHECK(d == Device);
+    Request->Queued = TRUE;
+    if (!QueueRunning) {
+        CHECK(Waiting == NULL);
+        Waiting = Request;
+        return STATUS_SUCCESS;
+    }
+    Queue.EvtIoDeviceControl(&Queue, Request, Request->OutLength,
+                             Request->InLength, Request->Code);
     return STATUS_SUCCESS;
 }
 
-/* Used only by user mappings and messages, which this test does not make. */
-#define NOT_REACHED CHECK(!"reached code outside the start path")
-PVOID WdfDeviceWdmGetPhysicalDevice(WDFDEVICE d) { return d; }
-NTSTATUS WdfRequestRetrieveInputBuffer(WDFREQUEST r, size_t m, PVOID *b, size_t *l) { (void)r; (void)m; (void)l; *b = NULL; NOT_REACHED; return STATUS_NOT_IMPLEMENTED; }
-WDFFILEOBJECT WdfRequestGetFileObject(WDFREQUEST r) { (void)r; NOT_REACHED; return NULL; }
-NTSTATUS ZwOpenSection(PHANDLE s, ACCESS_MASK a, POBJECT_ATTRIBUTES o) { (void)s; (void)a; (void)o; NOT_REACHED; return STATUS_NOT_IMPLEMENTED; }
-NTSTATUS ZwMapViewOfSection(HANDLE s, HANDLE p, PVOID *b, ULONG_PTR z, SIZE_T c, PLARGE_INTEGER o, PSIZE_T v, int i, ULONG t, ULONG w) { (void)s; (void)p; (void)b; (void)z; (void)c; (void)o; (void)v; (void)i; (void)t; (void)w; NOT_REACHED; return STATUS_NOT_IMPLEMENTED; }
-NTSTATUS ZwClose(HANDLE h) { (void)h; NOT_REACHED; return STATUS_NOT_IMPLEMENTED; }
-VOID KeStackAttachProcess(PRKPROCESS p, KAPC_STATE *s) { (void)p; (void)s; NOT_REACHED; }
-VOID KeUnstackDetachProcess(KAPC_STATE *s) { (void)s; NOT_REACHED; }
-PEPROCESS PsGetCurrentProcess(VOID) { NOT_REACHED; return NULL; }
-PEPROCESS IoGetRequestorProcess(PIRP i) { (void)i; NOT_REACHED; return NULL; }
-PIRP WdfRequestWdmGetIrp(WDFREQUEST r) { (void)r; NOT_REACHED; return NULL; }
-PVOID ExAllocatePool2(ULONG64 f, SIZE_T b, ULONG t) { (void)f; (void)b; (void)t; NOT_REACHED; return NULL; }
-VOID ExFreePoolWithTag(PVOID p, ULONG t) { (void)p; (void)t; NOT_REACHED; }
-ULONG RtlFindClearBitsAndSet(PRTL_BITMAP b, ULONG c, ULONG h) { (void)b; (void)c; (void)h; NOT_REACHED; return 0xFFFFFFFFu; }
-VOID RtlClearBit(PRTL_BITMAP b, ULONG n) { (void)b; (void)n; NOT_REACHED; }
-BOOLEAN TtWindTlbHasMappings(PTTWIND_DEVICE_CONTEXT c, INT32 i) { (void)c; (void)i; NOT_REACHED; return FALSE; }
-NTSTATUS TtWindCreateUserMapping(WDFDEVICE d, WDFREQUEST r, PHYSICAL_ADDRESS p, SIZE_T l, UINT32 c, INT32 t, PVOID *v) { (void)d; (void)r; (void)p; (void)l; (void)c; (void)t; *v = NULL; NOT_REACHED; return STATUS_NOT_IMPLEMENTED; }
-VOID TtWindRevokeAllMappings(WDFDEVICE d) { (void)d; }
-
-/* --- Test ------------------------------------------------------------------ */
-
-static void AddMemory(struct SIM_RESOURCES *List, UINT64 Start, UINT64 Size)
+VOID WdfRequestGetParameters(WDFREQUEST Request, WDF_REQUEST_PARAMETERS *Params)
 {
-    CM_PARTIAL_RESOURCE_DESCRIPTOR *item = &List->Items[List->Count++];
+    Params->Type = WdfRequestTypeDeviceControl;
+    Params->Parameters.DeviceIoControl.IoControlCode = Request->Code;
+}
+
+NTSTATUS WdfRequestRetrieveInputBuffer(WDFREQUEST Request, size_t Minimum,
+                                       PVOID *Buffer, size_t *Length)
+{
+    CHECK(Length == NULL);
+    *Buffer = Request->Buffer;
+    return Request->InLength < Minimum ? STATUS_BUFFER_TOO_SMALL
+                                       : STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST Request, size_t Minimum,
+                                        PVOID *Buffer, size_t *Length)
+{
+    CHECK(Length == NULL);
+    *Buffer = Request->Buffer;
+    return Request->OutLength < Minimum ? STATUS_BUFFER_TOO_SMALL
+                                        : STATUS_SUCCESS;
+}
+
+BOOLEAN WdfRequestIsCanceled(WDFREQUEST Request)
+{
+    return Request->CancelAt != 0 && Card.Now >= Request->CancelAt;
+}
+
+VOID WdfRequestComplete(WDFREQUEST Request, NTSTATUS Status)
+{
+    WdfRequestCompleteWithInformation(Request, Status, 0);
+}
+
+VOID WdfRequestCompleteWithInformation(WDFREQUEST Request, NTSTATUS Status,
+                                       ULONG_PTR Information)
+{
+    CHECK(Information <= Request->OutLength);
+    Request->Completed++;
+    Request->Status = Status;
+    Request->Information = Information;
+}
+
+/* --- PnP, programs and time, as Windows drives them ---------------------------- */
+
+static struct SIM_RESOURCES Raw, Translated;
+static TTWIND_FILE_CONTEXT Files[2];
+#define A ((WDFFILEOBJECT)&Files[0]) /* two programs that have it open */
+#define B ((WDFFILEOBJECT)&Files[1])
+static BOOLEAN LastQueued;
+static UINT64 LastTook;
+static UINT64 CancelNextAfter;
+
+static void Quiet(void) /* true whenever the driver has returned */
+{
+    CHECK(!Locks[0].Held && !Locks[1].Held);
+    CHECK(!Card.Unfenced);
+}
+
+static void Advance(UINT64 Milliseconds)
+{
+    UINT64 end = Card.Now + Milliseconds * MS;
+
+    while (Timer.Armed && Timer.Due <= end) {
+        Card.Now = max(Card.Now, Timer.Due);
+        Timer.Armed = FALSE;
+        Timer.Callback(&Timer);
+        Quiet();
+    }
+    Card.Now = max(Card.Now, end);
+    if (!OffBus()) {
+        RunFirmware(FALSE);
+    }
+}
+
+static void AddMemory(UINT64 Start, UINT64 Size)
+{
+    CM_PARTIAL_RESOURCE_DESCRIPTOR *item = &Translated.Items[Translated.Count];
 
     item->u.Memory.Start.QuadPart = (LONGLONG)Start;
     if (Size <= 0xFFFFFFFFull) {
@@ -482,96 +1040,891 @@ static void AddMemory(struct SIM_RESOURCES *List, UINT64 Start, UINT64 Size)
         item->Flags = CM_RESOURCE_MEMORY_LARGE_40;
         item->u.Memory40.Length40 = (ULONG)(Size >> 8);
     }
+    Raw.Items[Translated.Count] = *item;
+    Raw.Items[Translated.Count].u.Memory.Start.QuadPart = (LONGLONG)BUS(Start);
+    Raw.Count = ++Translated.Count;
 }
 
-static void RunCase(const TEST_CASE *Case)
+/* A PC with this card in it, and the driver loaded but not started. */
+static void Install(const BOARD *Board)
 {
-    static TTWIND_DEVICE_CONTEXT ctx;
-    struct SIM_LOCK arcLock = { 0 }, stateLock = { 0 };
-    struct SIM_RESOURCES resources = { 0 };
-    struct SIM_REQUEST request;
-    TTWIND_ARC_STATUS_OUT arc;
-    TTWIND_SYSMEM_STATUS_OUT sysmem;
-    WDFDEVICE device = (WDFDEVICE)&ctx;
-    BOOLEAN talks = Case->Route != TTWIND_ARC_ROUTE_NONE;
-    size_t written;
-    int before = Failures;
+    memset(&Card, 0, sizeof(Card));
+    memset(Locks, 0, sizeof(Locks));
+    memset(&Timer, 0, sizeof(Timer));
+    memset(&Raw, 0, sizeof(Raw));
+    memset(&Translated, 0, sizeof(Translated));
+    LocksCreated = 0;
+    Card.Board = *Board;
+    Card.Now = Card.PowerOnAt = 1000 * MS;
+    ChipReset();
+    ConfigByWindows();
+    if (Board->OtherOrder) {
+        AddMemory(BAR4_PHYS, BAR4_SIZE);
+        AddMemory(BAR0_PHYS, BAR0_SIZE);
+        AddMemory(BAR2_PHYS, BAR2_SIZE);
+    } else {
+        AddMemory(BAR0_PHYS, BAR0_SIZE);
+        AddMemory(BAR2_PHYS, BAR2_SIZE);
+        AddMemory(BAR4_PHYS, BAR4_SIZE);
+    }
+    Raw.Items[Raw.Count++].Type = CmResourceTypeInterrupt;
+    Translated.Items[Translated.Count++].Type = CmResourceTypeInterrupt;
+
+    CHECK(NT_SUCCESS(DriverEntry(NULL, NULL)));
+    CHECK(NT_SUCCESS(DeviceAdd(NULL, NULL)));
+}
+
+static void PowerUp(BOOLEAN FirstTime)
+{
+    UINT64 before = Card.Now;
+
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Entry(Device, WdfPowerDeviceD3Final)));
+    Quiet();
+    QueueRunning = TRUE;
+    if (Waiting != NULL) {
+        WDFREQUEST request = Waiting;
+
+        Waiting = NULL;
+        CHECK(WdfDeviceEnqueueRequest(Device, request) == STATUS_SUCCESS);
+        Quiet();
+    }
+    CHECK(NT_SUCCESS(FirstTime ? Pnp.EvtDeviceSelfManagedIoInit(Device)
+                               : Pnp.EvtDeviceSelfManagedIoRestart(Device)));
+    Quiet();
+    CHECK(Card.Now - before < 1000 * MS); /* Windows waits for this */
+}
+
+static void PowerDown(void)
+{
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoSuspend(Device)));
+    Quiet();
+    CHECK(!Timer.Armed);
+    QueueRunning = FALSE;
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Exit(Device, WdfPowerDeviceD3)));
+    Quiet();
+}
+
+static void Open(WDFFILEOBJECT File)
+{
+    struct SIM_REQUEST request = { 0 };
+
+    FileConfig.EvtDeviceFileCreate(Device, &request, File);
+    CHECK(request.Completed == 1 && request.Status == STATUS_SUCCESS);
+}
+
+static void Close(WDFFILEOBJECT File)
+{
+    FileConfig.EvtFileCleanup(File);
+    Quiet();
+}
+
+static void Start(const BOARD *Board)
+{
+    Install(Board);
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(TRUE);
+    Open(A);
+    Open(B);
+}
+
+/* Remove the driver, and see that nothing of it is left. */
+static void Stop(void)
+{
     UINT32 i;
 
-    memset(&Card, 0, sizeof(Card));
-    Card.Case = Case;
-    Card.Csm[(QUEUE_CONTROL - CSM) / 4] = QUEUE;
-    Card.Csm[(QUEUE_CONTROL - CSM) / 4 + 1] = QUEUE_ENTRIES;
-
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.ArcLock = &arcLock;
-    ctx.StateLock = &stateLock;
-    AddMemory(&resources, BAR0_PHYS, BAR0_SIZE);
-    AddMemory(&resources, BAR2_PHYS, BAR2_SIZE);
-    AddMemory(&resources, BAR4_PHYS, BAR4_SIZE);
-    resources.Items[resources.Count++].Type = CmResourceTypeInterrupt;
-
-    /* Start, as PnP does when the driver is installed. */
-    CHECK(NT_SUCCESS(TtWindEvtDevicePrepareHardware(device, &resources,
-                                                    &resources)));
-    CHECK(ctx.BarCount == 3 && ctx.Bars[2].Size == BAR4_SIZE);
-    CHECK(ctx.SubsystemId == Case->SubsystemId);
-    CHECK(NT_SUCCESS(TtWindEvtDeviceSelfManagedIoInit(device)));
-    CHECK(ctx.ArcRoute == Case->Route);
-    CHECK(Card.MessageCount == (talks ? 2u : 0u));
-    if (talks) {
-        CHECK(Card.Messages[0] == 0xA0);       /* ASIC state 0            */
-        CHECK(Card.Messages[1] == 0x7FFE0F21); /* power on, 15 flags valid */
-    }
-    CHECK(Card.Now < 3 * 10000000ull); /* never holds PnP for long */
-
-    /* What "ttwind-info arcstatus" and "ttwind-info sysmem" report. */
-    request.Out = &arc;
-    request.OutLength = sizeof(arc);
-    CHECK(TtWindIoctlArcStatus(device, &request, &written) == STATUS_SUCCESS);
-    CHECK(arc.Route == Case->Route);
-    CHECK((arc.Stage == TTWIND_ARC_STAGE_QUEUE_OK) == talks);
-    if (Case->PcieX == P150_X) {
-        CHECK(arc.BootStatusAxi == 0xFFFFFFFFu);
-    }
-    request.Out = &sysmem;
-    request.OutLength = sizeof(sysmem);
-    CHECK(TtWindIoctlSysmemStatus(device, &request, &written) ==
-          STATUS_SUCCESS);
-    CHECK((sysmem.Verified != 0) == Case->SysmemOk);
-    if (Case->SysmemOk) {
-        CHECK(sysmem.PcieTileX == Case->PcieX);
-    }
-
-    /* Stop, as at shutdown or when the driver is removed. */
-    Card.MessageCount = 0;
-    CHECK(NT_SUCCESS(TtWindEvtDeviceSelfManagedIoSuspend(device)));
-    if (talks) {
-        CHECK(Card.MessageCount == 2);
-        CHECK(Card.Messages[0] == 0x00000F21); /* power off    */
-        CHECK(Card.Messages[1] == 0xA3);       /* ASIC state 3 */
-    }
-    CHECK(NT_SUCCESS(TtWindEvtDeviceReleaseHardware(device, &resources)));
+    PowerDown();
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(Device, &Translated)));
+    Quiet();
+    Close(A);
+    Close(B);
     for (i = 0; i < ARRAYSIZE(Maps); i++) {
         CHECK(Maps[i].Va == NULL);
     }
-    CHECK(HostVa == NULL && !arcLock.Held && !stateLock.Held);
-
-    /* The point of the test. */
+    CHECK(HostVa == NULL && !Timer.Armed);
+    CHECK(PoolBlocks == 0 && Mdls == 0 && UserViews == 0);
     CHECK(Card.ReservedHits == 0);
-
-    printf("%-4s %-34s route %u, reserved range touched %u times\n",
-           Failures == before ? "ok" : "FAIL", Case->Name, arc.Route,
-           Card.ReservedHits);
+    free(Ctx);
 }
 
-int main(void)
+static NTSTATUS Ioctl(WDFFILEOBJECT File, ULONG Code, const void *In,
+                      size_t InLength, void *Out, size_t OutLength)
+{
+    struct SIM_REQUEST request = { 0 };
+    UINT64 before = Card.Now;
+
+    request.Code = Code;
+    request.File = File;
+    request.InLength = InLength;
+    request.OutLength = OutLength;
+    request.CancelAt = CancelNextAfter ? Card.Now + CancelNextAfter * MS : 0;
+    CancelNextAfter = 0;
+    memset(request.Buffer, 0xCC, sizeof(request.Buffer));
+    memcpy(request.Buffer, In, InLength);
+    InCallerContext(Device, &request);
+    Quiet();
+    CHECK(request.Completed == 1);
+    CHECK(NT_SUCCESS(request.Status) ? request.Information == OutLength
+                                     : request.Information == 0);
+    if (OutLength != 0) {
+        memcpy(Out, request.Buffer, OutLength);
+    }
+    LastQueued = request.Queued;
+    LastTook = Card.Now - before;
+    return request.Status;
+}
+
+static NTSTATUS Message(UINT32 Header, UINT32 Argument, UINT32 *AnswerTo)
+{
+    TTWIND_SMC_MSG_INOUT message = { 0 };
+    NTSTATUS status;
+
+    message.Message[0] = Header;
+    message.Message[1] = Argument;
+    status = Ioctl(A, IOCTL_TTWIND_SMC_MSG, &message, sizeof(message),
+                   &message, sizeof(message));
+    *AnswerTo = message.Message[7];
+    if (NT_SUCCESS(status)) {
+        CHECK(message.Message[0] == 0 && message.Message[1] == Argument + 1);
+    }
+    return status;
+}
+
+static NTSTATUS AllocateTlb(WDFFILEOBJECT File, UINT32 *TlbId)
+{
+    TTWIND_ALLOCATE_TLB_IN in = { 0x200000 };
+    TTWIND_ALLOCATE_TLB_OUT out;
+    NTSTATUS status = Ioctl(File, IOCTL_TTWIND_ALLOCATE_TLB, &in, sizeof(in),
+                            &out, sizeof(out));
+
+    *TlbId = out.TlbId;
+    return status;
+}
+
+static NTSTATUS FreeTlb(WDFFILEOBJECT File, UINT32 TlbId)
+{
+    TTWIND_FREE_TLB_IN in = { TlbId };
+
+    return Ioctl(File, IOCTL_TTWIND_FREE_TLB, &in, sizeof(in), NULL, 0);
+}
+
+static NTSTATUS ConfigureTlb(WDFFILEOBJECT File, UINT32 TlbId, UINT64 Address)
+{
+    TTWIND_CONFIGURE_TLB_IN in = { TlbId };
+
+    in.Config.Addr = Address;
+    in.Config.XEnd = 17; /* the first GDDR tile */
+    in.Config.YEnd = 12;
+    in.Config.Ordering = 2;
+    return Ioctl(File, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in), NULL, 0);
+}
+
+static NTSTATUS MapBar(WDFFILEOBJECT File, UINT32 Bar, UINT64 Offset,
+                       UINT64 *UserVa)
+{
+    TTWIND_MAP_BAR_IN in = { Bar, TTWIND_CACHE_WC, Offset, 0x10000 };
+    TTWIND_MAP_BAR_OUT out;
+    NTSTATUS status = Ioctl(File, IOCTL_TTWIND_MAP_BAR, &in, sizeof(in), &out,
+                            sizeof(out));
+
+    *UserVa = out.UserVa;
+    return status;
+}
+
+static NTSTATUS Unmap(WDFFILEOBJECT File, UINT64 UserVa)
+{
+    return Ioctl(File, IOCTL_TTWIND_UNMAP_BAR, &UserVa, sizeof(UserVa), NULL, 0);
+}
+
+static NTSTATUS ResetDevice(WDFFILEOBJECT File)
+{
+    TTWIND_RESET_DEVICE_IN in = { 0 };
+
+    return Ioctl(File, IOCTL_TTWIND_RESET_DEVICE, &in, sizeof(in), NULL, 0);
+}
+
+static NTSTATUS PostReset(WDFFILEOBJECT File)
+{
+    TTWIND_POST_RESET_IN in = { 0 };
+
+    return Ioctl(File, IOCTL_TTWIND_POST_RESET, &in, sizeof(in), NULL, 0);
+}
+
+static TTWIND_ARC_STATUS_OUT ArcStatus(void)
+{
+    TTWIND_ARC_STATUS_OUT out;
+
+    CHECK(Ioctl(A, IOCTL_TTWIND_ARC_STATUS, NULL, 0, &out, sizeof(out)) ==
+          STATUS_SUCCESS);
+    return out;
+}
+
+static TTWIND_QUERY_SYSMEM_OUT QuerySysmem(void)
+{
+    TTWIND_QUERY_SYSMEM_OUT out;
+
+    CHECK(Ioctl(A, IOCTL_TTWIND_QUERY_SYSMEM, NULL, 0, &out, sizeof(out)) ==
+          STATUS_SUCCESS);
+    return out;
+}
+
+/* The card is set up and usable, with its power on. */
+static void CheckUp(BOOLEAN FirmwareTalks)
+{
+    TTWIND_QUERY_SYSMEM_OUT sysmem = QuerySysmem();
+    TTWIND_ARC_STATUS_OUT arc;
+    UINT32 id;
+
+    CHECK((Config16(COMMAND) & 6) == 6);
+    CHECK(Config16(DEVICE_CONTROL) == 0x515F); /* reads of 4096 */
+    CHECK(sysmem.TotalSize == HOST_SIZE && sysmem.PcieTileX == Card.Board.X);
+    CHECK(sysmem.NocAddress == 4ull << 58);
+    arc = ArcStatus();
+    CHECK((arc.Stage == TTWIND_ARC_STAGE_QUEUE_OK) == FirmwareTalks);
+    if (Card.Board.X == P150_X) {
+        CHECK(arc.BootStatusHigh == 0xFFFFFFFFu);
+        CHECK(arc.BootStatusAxi == 0xFFFFFFFFu);
+    }
+    if (FirmwareTalks) {
+        CHECK(Card.MessageCount >= 2);
+        CHECK(Card.Messages[Card.MessageCount - 2] == 0xA0); /* ASIC state 0 */
+        /* power on, 15 flags valid */
+        CHECK(Card.Messages[Card.MessageCount - 1] == 0x7FFE0F21);
+    }
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS && !LastQueued);
+    CHECK(FreeTlb(A, id) == STATUS_SUCCESS);
+}
+
+/* Only the requests that do not need the card, and no access to it. */
+static void CheckRefused(NTSTATUS Expected)
+{
+    TTWIND_DEVICE_INFO_OUT info;
+    TTWIND_LINK_STATUS_OUT link;
+    UINT32 accesses = Card.Accesses;
+    UINT64 va;
+    UINT32 id;
+
+    CHECK(AllocateTlb(A, &id) == Expected);
+    CHECK(ConfigureTlb(A, 0, 0) == Expected && LastQueued);
+    CHECK(MapBar(A, 0, 0, &va) == Expected);
+    CHECK(Message(0x90, 0, &id) == Expected);
+    CHECK(QuerySysmem().TotalSize == 0);
+    CHECK(Ioctl(A, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                sizeof(info)) == STATUS_SUCCESS);
+    CHECK(Unmap(A, 0x1234000) == STATUS_NOT_FOUND);
+    if (!OffBus()) {
+        CHECK(Ioctl(A, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link,
+                    sizeof(link)) == STATUS_SUCCESS);
+    }
+    CHECK(Card.Accesses == accesses);
+}
+
+/* --- Tests ----------------------------------------------------------------------- */
+
+static void StartAndStop(const BOARD *Board, UINT32 Route)
+{
+    Start(Board);
+    CHECK(Card.Now - Card.PowerOnAt < 100 * MS);
+    CHECK(Ctx->SubsystemId == Board->SubsystemId);
+    CHECK(ArcStatus().Route == Route);
+    CheckUp(TRUE);
+    Card.MessageCount = 0;
+    Stop();
+    CHECK(Card.MessageCount == 2);
+    CHECK(Card.Messages[0] == 0x00000F21); /* power off    */
+    CHECK(Card.Messages[1] == 0xA3);       /* ASIC state 3 */
+}
+
+static void TestStart150(void) { StartAndStop(&P150, TTWIND_ARC_ROUTE_NOC_LOW); }
+static void TestStart100(void) { StartAndStop(&P100, TTWIND_ARC_ROUTE_NOC_LOW); }
+
+static void TestStart100Axi(void)
+{
+    BOARD board = P100;
+
+    board.ApbNotOnNoc = TRUE;
+    StartAndStop(&board, TTWIND_ARC_ROUTE_AXI);
+}
+
+/* ARC registers cannot be reached: go on without the firmware. */
+static void NoFirmware(const BOARD *Board)
+{
+    Start(Board);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    Advance(59000);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    CHECK(PostReset(A) == STATUS_DEVICE_NOT_READY);
+    Advance(2000);
+    CHECK(!Timer.Armed && Card.MessageCount == 0);
+}
+
+static void TestNoRoute150(void)
+{
+    BOARD board = P150;
+    UINT32 answer;
+
+    board.ApbNotOnNoc = TRUE;
+    NoFirmware(&board);
+    CheckUp(FALSE);
+    CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_NOT_READY);
+    CHECK(LastTook < 700 * MS);
+    Stop();
+}
+
+static void TestUnknownTile(void)
+{
+    BOARD board = P100;
+
+    board.ApbNotOnNoc = TRUE;
+    board.NoNocIdPage = TRUE;
+    NoFirmware(&board);
+    CHECK(ArcStatus().Route == TTWIND_ARC_ROUTE_NONE);
+    CHECK(QuerySysmem().TotalSize == 0);
+    Stop();
+}
+
+static void TestSlowFirmware(void)
+{
+    BOARD board = P150;
+
+    /* It takes messages after 5 s, but trains the GDDR until 20 s. */
+    board.QueueAtMs = 5000;
+    board.ReadyAtMs = 20000;
+    Start(&board);
+    CHECK(ArcStatus().Stage == TTWIND_ARC_STAGE_NO_BOOT_READY);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_NOT_READY);
+    Advance(10000);
+    CHECK(ArcStatus().BootStatusLow == 3);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    CHECK(Card.MessageCount == 0);
+    Advance(10000);
+    CheckUp(TRUE);
+    CHECK(!Timer.Armed);
+    Stop();
+}
+
+static void TestStopWhileWaiting(void)
+{
+    BOARD board = P150;
+    UINT32 accesses;
+
+    board.QueueAtMs = board.ReadyAtMs = 20000;
+    Start(&board);
+    Advance(3000);
+    CHECK(Timer.Armed);
+    Stop();
+    accesses = Card.Accesses;
+    Advance(100000);
+    CHECK(Card.Accesses == accesses && Card.MessageCount == 0);
+}
+
+static void TestHungAtStart(const BOARD *Board)
+{
+    Install(Board);
+    Card.Hung = TRUE;
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(TRUE);
+    Open(A);
+    Open(B);
+    CHECK(!Timer.Armed && Card.Reads <= 4);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    CHECK(ArcStatus().LastStatus == (UINT32)STATUS_REINITIALIZATION_NEEDED);
+}
+
+static void TestHung150(void)
+{
+    TestHungAtStart(&P150);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK((Config16(COMMAND) & 0x40) == 0); /* nothing was changed */
+    CHECK(PostReset(A) == STATUS_IO_DEVICE_ERROR);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    Stop();
+}
+
+static void TestHung100(void)
+{
+    TestHungAtStart(&P100);
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    Advance(2000);
+    CHECK(Card.Resets == 1);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* Answers that come after the driver has given up on them. */
+static void LateAnswers(UINT32 Entries)
+{
+    BOARD board = P150;
+    UINT32 answer;
+    UINT32 i;
+
+    board.Entries = Entries;
+    Start(&board);
+    for (i = 0; i < 5 * Entries; i++) { /* a few times around the rings */
+        CHECK(Message(0x90 | (i << 8), i, &answer) == STATUS_SUCCESS);
+        CHECK(answer == (0x90 | (i << 8)));
+        CHECK(LastTook < 200 * 10); /* 200 us; the firmware needs 50 */
+
+        /* One that takes 1.5 s, and another one while it still runs. */
+        Card.Board.AnswerUs = 1500000;
+        CHECK(Message(0xAA0011, 0, &answer) == STATUS_IO_TIMEOUT);
+        CHECK(LastTook >= 1000 * MS && LastTook < 1100 * MS);
+        Card.Board.AnswerUs = 50;
+        CHECK(Message(0xBB0011, 7, &answer) == STATUS_SUCCESS);
+        CHECK(answer == 0xBB0011);
+    }
+
+    /*
+     * n late answers within one sleep of the driver. They fill the ring,
+     * so the firmware stops, with the driver's last message still waiting
+     * for it, until the doorbell rings again.
+     */
+    Card.Board.AnswerUs = Entries * 1000000 + 500000;
+    CHECK(Message(0xAB0011, 0, &answer) == STATUS_IO_TIMEOUT);
+    Card.Board.AnswerUs = 50;
+    for (i = 1; i < Entries; i++) {
+        CHECK(Message(0xAB0011 + (i << 8), 0, &answer) == STATUS_IO_TIMEOUT);
+    }
+    CHECK(Message(0xBC0011, 8, &answer) == STATUS_SUCCESS);
+    CHECK(answer == 0xBC0011);
+
+    /* It works on one, the ring is full, and then all answers come. */
+    Card.Board.AnswerUs = 10000000;
+    for (i = 0; i < Entries + 1; i++) {
+        CHECK(Message(0xCC0011 + (i << 8), 0, &answer) == STATUS_IO_TIMEOUT);
+    }
+    CHECK(Message(0xDD0011, 0, &answer) == STATUS_DEVICE_BUSY);
+    Card.Board.AnswerUs = 50;
+    Advance(20000);
+    CHECK(Message(0xEE0011, 9, &answer) == STATUS_SUCCESS);
+    CHECK(answer == 0xEE0011);
+    Stop();
+}
+
+static void TestLateAnswers4(void) { LateAnswers(4); }
+static void TestLateAnswers3(void) { LateAnswers(3); }
+
+static void TestBrokenQueue(void)
+{
+    UINT32 *q = &Card.Csm[(QUEUE - CSM) / 4];
+    UINT32 answer;
+
+    Start(&P150);
+    q[5] = (q[5] + 1) % 8; /* a reply that no request asked for */
+    q[1] = q[5];
+    CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_PROTOCOL_ERROR);
+    q[0] = 1000;           /* not a position in the ring */
+    CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_PROTOCOL_ERROR);
+    q[0] = 0xFFFFFFFF;
+    CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_DOES_NOT_EXIST);
+    Stop();
+}
+
+static void TestPulledOut(void)
+{
+    TTWIND_LINK_STATUS_OUT link;
+    TTWIND_SYSMEM_STATUS_OUT sysmem;
+    UINT32 accesses, answer;
+    UINT64 va;
+
+    Start(&P150);
+    CHECK(MapBar(A, 4, 0, &va) == STATUS_SUCCESS);
+    Card.Gone = TRUE;
+    accesses = Card.Accesses;
+    CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(ArcStatus().LastStatus == (UINT32)STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(Ioctl(A, IOCTL_TTWIND_SYSMEM_STATUS, NULL, 0, &sysmem,
+                sizeof(sysmem)) == STATUS_SUCCESS && !sysmem.IatuValid);
+    CHECK(Ioctl(A, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link, sizeof(link)) ==
+          STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(ResetDevice(B) == STATUS_DEVICE_BUSY); /* A still has a view */
+    Stop();
+    CHECK(Card.Accesses == accesses);
+}
+
+static void TestSleep(void)
+{
+    struct SIM_REQUEST late = { IOCTL_TTWIND_CONFIGURE_TLB, A };
+    UINT32 accesses, id;
+
+    Start(&P150);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    PowerDown();
+    CHECK((Config16(COMMAND) & 4) == 0);
+
+    /* Its own window, but the card has no power. */
+    accesses = Card.Accesses;
+    ((TTWIND_CONFIGURE_TLB_IN *)late.Buffer)->TlbId = id;
+    late.InLength = sizeof(TTWIND_CONFIGURE_TLB_IN);
+    InCallerContext(Device, &late);
+    CHECK(!late.Completed && Card.Accesses == accesses);
+    Advance(3600000);
+
+    /* The card starts from nothing, and this time it needs 2 s. */
+    ChipReset();
+    ConfigByWindows();
+    Card.PowerOnAt = Card.Now;
+    Card.Board.QueueAtMs = Card.Board.ReadyAtMs = 2000;
+    PowerUp(FALSE);
+    CHECK(late.Completed == 1 && late.Status == STATUS_DEVICE_NOT_READY);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    Advance(2000);
+    CheckUp(TRUE);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS); /* A kept its window */
+
+    /* Stopped and started again by PnP, with new resources. */
+    PowerDown();
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(Device, &Translated)));
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(FALSE);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void TestBars(void)
+{
+    static const struct { UINT64 Phys, Size; } bars[6] = {
+        { BAR0_PHYS, BAR0_SIZE }, { 0 }, { BAR2_PHYS, BAR2_SIZE }, { 0 },
+        { BAR4_PHYS, BAR4_SIZE }, { 0 },
+    };
+    BOARD board = P150;
+    TTWIND_DEVICE_INFO_OUT info;
+    TTWIND_MAP_SYSMEM_IN in = { 0x12000, 0x3000 };
+    TTWIND_MAP_SYSMEM_OUT out;
+    UINT64 va;
+    UINT32 i;
+
+    for (board.OtherOrder = 0; board.OtherOrder < 2; board.OtherOrder++) {
+        Start(&board);
+        CHECK(Ioctl(B, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                    sizeof(info)) == STATUS_SUCCESS);
+        CHECK(info.VendorId == 0x1E52 && info.DeviceId == 0xB140);
+        CHECK(info.SubsystemId == 0x40 && info.BarCount == 3);
+        for (i = 0; i < 6; i++) {
+            CHECK(info.Bars[i].Phys == bars[i].Phys);
+            CHECK(info.Bars[i].Size == bars[i].Size);
+            if (bars[i].Size != 0) {
+                CHECK(MapBar(A, i, 0x20000, &va) == STATUS_SUCCESS);
+                CHECK(LastUserPhys == bars[i].Phys + 0x20000);
+                CHECK(LastUserCache == MmWriteCombined);
+                CHECK(Unmap(B, va) == STATUS_NOT_FOUND);
+                CHECK(Unmap(A, va) == STATUS_SUCCESS);
+            } else {
+                CHECK(MapBar(A, i, 0, &va) == STATUS_INVALID_PARAMETER);
+            }
+        }
+        CHECK(MapBar(A, 6, 0, &va) == STATUS_INVALID_PARAMETER);
+        CHECK(MapBar(A, 2, BAR2_SIZE - 0x1000, &va) == STATUS_INVALID_PARAMETER);
+
+        CHECK(Ioctl(A, IOCTL_TTWIND_MAP_SYSMEM, &in, sizeof(in), &out,
+                    sizeof(out)) == STATUS_SUCCESS);
+        CHECK(LastUserPhys == HOST_PHYS + 0x10000);
+        CHECK((out.UserVa & 0xFFFF) == 0x2000);
+        CHECK(UserViews == 1); /* left for Stop to take away */
+        Stop();
+    }
+}
+
+static void TestWindows(void)
+{
+    TTWIND_CONFIGURE_TLB_IN in = { 0 };
+    const UINT32 *r;
+    UINT32 id, other, i, reads, writes, strided;
+
+    Start(&P150);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS && id < 32);
+    CHECK(AllocateTlb(B, &other) == STATUS_SUCCESS && other != id);
+
+    /* 1 GiB into GDDR: straight to the card, no queue, no reads. */
+    r = &Card.Tlb[id * 3];
+    reads = Card.Reads;
+    writes = Card.TlbWrites;
+    strided = Card.StridedWrites;
+    CHECK(ConfigureTlb(A, id, 0x40000000) == STATUS_SUCCESS && !LastQueued);
+    CHECK(r[0] == 0x200 && r[1] == ((17u << 11) | (12u << 17)));
+    CHECK(r[2] == 2u << 6);
+    CHECK(Card.Tlb[STRIDED + id] == 0);
+    CHECK(Card.StridedWrites == strided + 1 && Card.TlbWrites == writes + 4);
+    CHECK(ConfigureTlb(A, id, 0x40200000) == STATUS_SUCCESS && !LastQueued);
+    CHECK(r[0] == 0x201);
+    CHECK(Card.StridedWrites == strided + 1 && Card.TlbWrites == writes + 7);
+    CHECK(Card.Reads == reads);
+
+    /* Multicast to a rectangle on NOC 1, strictly ordered. */
+    in.TlbId = id;
+    in.Config.Addr = 0x7FFFFFFFFFFull << 21;
+    in.Config.XStart = 1;
+    in.Config.YStart = 10;
+    in.Config.XEnd = 16;
+    in.Config.YEnd = 11;
+    in.Config.Noc = 1;
+    in.Config.Mcast = 1;
+    in.Config.Ordering = 1;
+    CHECK(Ioctl(A, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in), NULL, 0) ==
+          STATUS_SUCCESS);
+    CHECK(r[0] == 0xFFFFFFFF);
+    CHECK(r[1] == (0x7FFu | (16u << 11) | (11u << 17) | (1u << 23) | (2u << 29)));
+    CHECK(r[2] == ((10u >> 3) | (1u << 3) | (1u << 5) | (1u << 6)));
+
+    /* What would stop the card is replaced, not refused. */
+    in.Config.Ordering = TTWIND_NOC_ORDERING_POSTED_STRICT;
+    in.Config.Linked = 1;
+    in.Config.StaticVc = 1;
+    CHECK(Ioctl(A, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in), NULL, 0) ==
+          STATUS_SUCCESS && !LastQueued);
+    CHECK(r[2] == ((10u >> 3) | (1u << 3) | (1u << 5) | (1u << 6) |
+                   (1u << 9) | (2u << 12)));
+
+    /* POSTED_STRICT is fine for one tile. A static channel is used only for
+     * a known direction, and reads get another one than writes. */
+    in.Config.Mcast = 0;
+    in.Config.XStart = in.Config.YStart = 0;
+    for (i = TTWIND_TLB_BOTH; i <= TTWIND_TLB_READ; i++) {
+        static const UINT32 channel[] = { 0, 1u << 9, (1u << 9) | (1u << 11) };
+
+        in.Config.Direction = (UCHAR)i;
+        CHECK(Ioctl(A, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in), NULL, 0) ==
+              STATUS_SUCCESS && !LastQueued);
+        CHECK(r[2] == ((1u << 3) | (3u << 6) | channel[i]));
+    }
+
+    /* What is wrong takes the long way and gets its error there. */
+    writes = Card.TlbWrites;
+    CHECK(ConfigureTlb(B, id, 0) == STATUS_ACCESS_DENIED && LastQueued);
+    CHECK(ConfigureTlb(A, id, 0x1000) == STATUS_INVALID_PARAMETER);
+    CHECK(ConfigureTlb(A, 201, 0) == STATUS_ACCESS_DENIED);
+    CHECK(ConfigureTlb(A, 202, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(ConfigureTlb(A, 0xFFFFFFFF, 0) == STATUS_INVALID_PARAMETER);
+    in.Config.Direction = 3;
+    CHECK(Ioctl(A, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in), NULL, 0) ==
+          STATUS_INVALID_PARAMETER);
+    in.Config.Direction = 0;
+    in.Config.XEnd = 64;
+    CHECK(Ioctl(A, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in), NULL, 0) ==
+          STATUS_INVALID_PARAMETER);
+    CHECK(Ioctl(A, IOCTL_TTWIND_CONFIGURE_TLB, &in, 8, NULL, 0) ==
+          STATUS_BUFFER_TOO_SMALL);
+    CHECK(Card.TlbWrites == writes);
+
+    /* A new owner gets a clean strided register again. */
+    CHECK(FreeTlb(A, id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_ACCESS_DENIED);
+    Card.Tlb[STRIDED + id] = 0x1234;
+    CHECK(AllocateTlb(B, &i) == STATUS_SUCCESS && i == id);
+    CHECK(ConfigureTlb(B, id, 0) == STATUS_SUCCESS && !LastQueued);
+    CHECK(Card.Tlb[STRIDED + id] == 0);
+
+    /* 202 windows, of which the last one is the driver's own. */
+    for (i = 2; i < 201; i++) {
+        CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS && id < 201);
+    }
+    CHECK(!NT_SUCCESS(AllocateTlb(A, &id)));
+    Close(A);
+    CHECK(AllocateTlb(B, &id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(B, other, 0) == STATUS_SUCCESS);
+    Stop();
+}
+
+/* A reset, up to the point where the card is back on the bus. */
+static void ResetUntilBack(const BOARD *Board)
+{
+    UINT32 id;
+    UINT64 va;
+
+    Start(Board);
+    CHECK(AllocateTlb(B, &id) == STATUS_SUCCESS);
+    CHECK(MapBar(B, 4, 0, &va) == STATUS_SUCCESS);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_BUSY);
+    CHECK(Unmap(B, va) == STATUS_SUCCESS);
+
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    CHECK(LastTook < 5 * MS);
+    Card.Board.QueueAtMs = 3000; /* what the next start will take */
+    Card.Board.ReadyAtMs = 8000;
+    CHECK(Card.Messages[Card.MessageCount - 1] ==
+          (Board->X == P150_X ? 0x56u : 0x7FFE0F21u));
+    CHECK(PostReset(A) == STATUS_DEVICE_BUSY); /* has not happened yet */
+    CHECK(ConfigureTlb(B, id, 0) == STATUS_DEVICE_REMOVED);
+    Advance(200);
+    CHECK(OffBus());
+    CHECK(PostReset(A) == STATUS_DEVICE_DOES_NOT_EXIST);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    Advance(400);
+    CHECK(!OffBus() && Card.Resets == 1);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+}
+
+static void ResetAndBack(const BOARD *Board)
+{
+    UINT32 id;
+
+    ResetUntilBack(Board);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    CHECK(LastTook > 7000 * MS && LastTook < 9000 * MS);
+    CHECK(PostReset(A) == STATUS_SUCCESS); /* once more does no harm */
+    CHECK(LastTook < MS);
+    CHECK(AllocateTlb(B, &id) == STATUS_DEVICE_REMOVED); /* opened before */
+    Open(B);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void TestReset150(void) { ResetAndBack(&P150); }
+static void TestReset100(void) { ResetAndBack(&P100); }
+
+static void TestResetEarly(void)
+{
+    BOARD board = P100;
+
+    board.QueueAtMs = board.ReadyAtMs = 30000;
+    Start(&board);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    CHECK(!Timer.Armed); /* only POST_RESET waits now */
+    Advance(2000);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    CHECK(LastTook > 28000 * MS && LastTook < 30000 * MS);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void TestResetNoAnswer(void)
+{
+    UINT32 id;
+
+    Start(&P150);
+    CHECK(AllocateTlb(B, &id) == STATUS_SUCCESS);
+    Card.Board.AnswerUs = 5000000;
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK((Config16(COMMAND) & 0x40) == 0 && Card.ResetAt == 0);
+    CHECK(ConfigureTlb(B, id, 0) == STATUS_SUCCESS); /* nothing has changed */
+    CHECK(QuerySysmem().TotalSize == HOST_SIZE);
+    Card.Board.AnswerUs = 50;
+    Advance(10000);
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    Advance(2000);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    Open(B);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void TestResetCanceled(void)
+{
+    ResetUntilBack(&P150);
+    Open(B);
+    CancelNextAfter = 1000;
+    CHECK(PostReset(A) == STATUS_CANCELLED);
+    CHECK(LastTook < 1500 * MS && Timer.Armed);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    CHECK(PostReset(A) == STATUS_DEVICE_NOT_READY);
+    Advance(8000); /* the driver goes on by itself */
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void SuspendMeanwhile(void)
+{
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoSuspend(Device)));
+}
+
+static void TestResetThenSleep(void)
+{
+    ResetUntilBack(&P150);
+    Open(B);
+    SleepHook = SuspendMeanwhile;
+    CHECK(PostReset(A) == STATUS_DEVICE_NOT_READY);
+    CHECK(LastTook < 2000 * MS);
+    QueueRunning = FALSE;
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Exit(Device, WdfPowerDeviceD3)));
+    Advance(1000);
+    ChipReset();
+    ConfigByWindows();
+    Card.PowerOnAt = Card.Now;
+    PowerUp(FALSE);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    Advance(9000);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void TestResetHangs(void)
+{
+    ResetUntilBack(&P100);
+    Card.Hung = TRUE;
+    CHECK(PostReset(A) == STATUS_IO_DEVICE_ERROR);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    Card.Hung = FALSE;
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    Open(B);
+    CheckUp(TRUE);
+    Stop();
+}
+
+static void TestReports(void)
+{
+    BOARD board = P150;
+    TTWIND_LINK_STATUS_OUT link;
+    TTWIND_SYSMEM_STATUS_OUT sysmem;
+
+    board.CableFault = TRUE;
+    Start(&board);
+    CHECK(ArcStatus().ErrorStatus == TTWIND_ARC_ERROR_CABLE_FAULT);
+    CHECK(Ioctl(A, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link, sizeof(link)) ==
+          STATUS_SUCCESS);
+    CHECK(link.LinkCapabilities == 0x00400105 && link.LinkStatus == 0x1044);
+    CHECK(link.DeviceCapabilities == 0x10008FE3 && link.DeviceControl == 0x515F);
+    CHECK(link.CapabilityOffset == PCIE_CAP && link.Command == 6);
+    CHECK(Ioctl(A, IOCTL_TTWIND_SYSMEM_STATUS, NULL, 0, &sysmem,
+                sizeof(sysmem)) == STATUS_SUCCESS);
+    CHECK(sysmem.Stage == TTWIND_SYSMEM_STAGE_VERIFIED && sysmem.IatuValid);
+    CHECK(sysmem.Iatu[2] == (HOST_PHYS & 0xFFFFFFFF));
+    CHECK(sysmem.Iatu[3] == HOST_PHYS >> 32);
+    CHECK(Ioctl(A, 0x12345678, NULL, 0, NULL, 0) != STATUS_SUCCESS);
+    Stop();
+}
+
+static const struct { const char *Name; void (*Run)(void); } Tests[] = {
+    { "p150a: start and stop",                          TestStart150 },
+    { "p100a: start and stop",                          TestStart100 },
+    { "p100a: ARC registers only behind BAR0",          TestStart100Axi },
+    { "p150a: ARC registers out of reach",              TestNoRoute150 },
+    { "board unknown, ARC registers out of reach",      TestUnknownTile },
+    { "firmware needs 20 s",                            TestSlowFirmware },
+    { "stop while the firmware still starts",           TestStopWhileWaiting },
+    { "p150a: hung from the start",                     TestHung150 },
+    { "p100a: hung from the start, then reset",         TestHung100 },
+    { "answers that come too late, ring of 4",          TestLateAnswers4 },
+    { "answers that come too late, ring of 3",          TestLateAnswers3 },
+    { "message queue with impossible contents",         TestBrokenQueue },
+    { "card pulled out",                                TestPulledOut },
+    { "sleep, and a restart by Windows",                TestSleep },
+    { "BAR numbers and mappings",                       TestBars },
+    { "TLB windows",                                    TestWindows },
+    { "p150a: reset by the firmware",                   TestReset150 },
+    { "p100a: reset by the interface timer",            TestReset100 },
+    { "p100a: reset while the firmware still starts",   TestResetEarly },
+    { "p150a: reset, but the firmware is silent",       TestResetNoAnswer },
+    { "reset, and the caller gives up waiting",         TestResetCanceled },
+    { "reset, and the PC goes to sleep",                TestResetThenSleep },
+    { "reset, and the card comes back hung",            TestResetHangs },
+    { "power cable, link and host memory reports",      TestReports },
+};
+
+int main(int argc, char **argv)
 {
     UINT32 i;
 
-    for (i = 0; i < ARRAYSIZE(Cases); i++) {
-        RunCase(&Cases[i]);
+    SimVerbose = argc > 1 && strcmp(argv[1], "-v") == 0;
+    for (i = 0; i < ARRAYSIZE(Tests); i++) {
+        int before = Failures;
+
+        Tests[i].Run();
+        printf("%-4s %s\n", Failures == before ? "ok" : "FAIL", Tests[i].Name);
     }
-    printf("%d failure(s)\n", Failures);
+    printf("%u tests, %d failure(s)\n", i, Failures);
     return Failures != 0;
 }

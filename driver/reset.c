@@ -3,17 +3,35 @@
  * reset.c - IOCTL_TTWIND_RESET_DEVICE / IOCTL_TTWIND_POST_RESET for
  * Tenstorrent Blackhole.
  *
- * Reset mechanism: the device's OWN config space, not the parent bridge
- * ------------------------------------------------------------------
- * tt-kmd's standard Blackhole reset (TENSTORRENT_RESET_DEVICE_ASIC_RESET,
- * chardev.c:322-328) is pcie_timer_interrupt (pcie.c:133-138): two
- * writes to the DEVICE'S own config space - DBI "interface timer"
- * registers at 0x934 (target = 1) and 0x930 (enable | force pending) -
- * which make the chip reset itself. Afterwards tt-kmd restores the
- * endpoint's saved config space and re-runs the hardware init messages
- * (POST_RESET, chardev.c:336-354).
+ * Changed in the p150 fork, 2026-12-26: p150 boards are reset by their
+ * firmware instead of the interface timer, and POST_RESET waits until
+ * the firmware is back. The config-space helpers moved to pci.c.
  *
- * That mechanism was chosen here over the alternatives:
+ * Reset mechanism: the device resets itself, not the parent bridge
+ * ------------------------------------------------------------------
+ * tt-kmd knows two ways to make the chip reset itself. Afterwards it
+ * restores the endpoint's saved config space and re-runs the hardware
+ * init messages (POST_RESET, chardev.c:336-354). Which way is used here
+ * depends on the board (TtWindResetByTimer):
+ *
+ *  - p100: TENSTORRENT_RESET_DEVICE_ASIC_RESET (chardev.c:322-328),
+ *    which is pcie_timer_interrupt (pcie.c:133-138): two writes to the
+ *    DEVICE'S own config space - DBI "interface timer" registers at
+ *    0x934 (target = 1) and 0x930 (enable | force pending). It works
+ *    regardless of the firmware, and the main reason to reset is a
+ *    wedged NOC/firmware. The original author tested it on a p100a.
+ *
+ *  - p150: TENSTORRENT_RESET_DEVICE_ASIC_DMC_RESET, the firmware message
+ *    TRIGGER_RESET for the chip and the board controller. The tt-win-kmd
+ *    project (Enigma-Labs-Technology on GitHub) tried both ways on a
+ *    real p150a under Windows. After the interface timer the PCIe link
+ *    stayed down until the PC was switched off, and the PC crashed with
+ *    bug check 0x124. The firmware message brought the card back. It
+ *    needs a firmware that answers, so it is no cure for a wedged card:
+ *    RESET_DEVICE then changes nothing and says so, and only switching
+ *    the PC off and on again helps.
+ *
+ * Not used, and why:
  *  - Secondary-bus hot reset (tt-kmd pcie.c:61-90) needs the PARENT
  *    bridge's Bridge Control register. A KMDF function driver has no
  *    supported way to reach the parent's config space; hacking there
@@ -22,11 +40,8 @@
  *    a wrong bus reset can hang the root port. Rejected.
  *  - FLR: not used anywhere by tt-kmd for these devices, so it is not
  *    the vendor-validated path even if advertised. Rejected.
- *  - ARC TRIGGER_RESET message (tt-kmd's ASIC_DMC_RESET): requires the
- *    firmware mailbox to be alive, but the main reason to reset is a
- *    wedged NOC/firmware. The config-write mechanism works regardless.
- * The chosen path touches only this function's config space, which the
- * PCI driver tolerates from its FDO, and never the link or the bridge.
+ * Both ways touch only this function, which the PCI driver tolerates
+ * from its FDO, and never the bridge.
  *
  * Split arm / recover model (v2) - incident 2026-08-30
  * ----------------------------------------------------
@@ -49,18 +64,18 @@
  * polls (bounded, ~10 s at 100 ms) until the device answers config
  * cycles again. Between arm and successful recovery the device context
  * is in the RESTRICTED state (Ctx->NeedsHwInit): the dispatcher
- * (queue.c) allows only GET_DEVICE_INFO / RESET_DEVICE / POST_RESET,
- * and the ARC mailbox path (arc.c, which also serves the SelfManagedIo
- * power callbacks) refuses under ArcLock - so NOTHING in the driver can
- * touch MMIO while the link may be down. The state is always
- * recoverable (POST_RESET is retryable; a failed recovery leaves it
- * restricted, never permanently dead - only PnP removal is dead).
+ * (queue.c) allows only the ioctls that do not need the hardware, the
+ * direct path of CONFIGURE_TLB is closed (tlb.c), and the ARC mailbox
+ * path (arc.c, which also serves the SelfManagedIo power callbacks)
+ * refuses under ArcLock - so NOTHING in the driver can touch MMIO while
+ * the link may be down. POST_RESET is retryable; a failed recovery
+ * leaves the device restricted.
  *
- * Deliberately NOT probed before arming: any MMIO/ARC liveness. The
- * reset must be available precisely when MMIO is wedged, so triage is
- * config-space-only (vendor ID all-1s => device already off the bus =>
- * refuse; nothing we arm via config space can reach it). tt-kmd
- * likewise probes nothing before a plain ASIC reset.
+ * Deliberately NOT probed before arming the timer on a p100: any
+ * MMIO/ARC liveness. The reset must be available precisely when MMIO is
+ * wedged, so triage is config-space-only (vendor ID all-1s => device
+ * already off the bus => refuse; nothing we arm via config space can
+ * reach it). tt-kmd likewise probes nothing before a plain ASIC reset.
  *
  * Reset generation: each armed reset bumps Ctx->ResetGeneration (every
  * other open handle becomes stale and gets STATUS_DEVICE_REMOVED from
@@ -85,19 +100,15 @@
  *    defaults.
  *  - If the platform reports the momentary link-down as a surprise
  *    removal, PnP may tear the device down mid-reset; tt-kmd suppresses
- *    hotplug for the bridge, we cannot. On the target machine the link
- *    stays up through this reset (it is the mechanism tt-smi uses).
+ *    hotplug for the bridge, we cannot. On the original author's PC the
+ *    link of the p100a stays up through this reset.
+ *  - On a p150 the link does go down. In the test mentioned above,
+ *    Windows' own PCIe error handling had been turned off (bcdedit /set
+ *    pciexpress forcedisable). What a Windows that handles the link loss
+ *    itself does has not been tested.
  */
 
 #include "ttwind.h"
-
-/* WhichSpace selector for PCI config space (see device.c). */
-#define TTWIND_PCI_WHICH_SPACE_CONFIG 0x0u
-
-/* Standard config-space offsets/bits used below. */
-#define TTWIND_PCI_CFG_VENDOR_ID  0x00u
-#define TTWIND_PCI_CFG_COMMAND    0x04u
-#define TTWIND_PCI_CMD_PARITY     0x0040u  /* PCI_ENABLE_PARITY */
 
 /*
  * Blackhole DBI interface-timer registers, exposed in config space
@@ -109,9 +120,8 @@
 #define TTWIND_BH_IFC_TIMER_EN          0x1u
 #define TTWIND_BH_IFC_FORCE_PENDING     0x10u
 
-/* Bounded ARC power-up retry (POST_RESET only; the device is up). */
-#define TTWIND_RESET_POWERUP_TRIES    5u
-#define TTWIND_RESET_POWERUP_RETRY_MS 1000u
+/* PCI subsystem ID of the p100a. */
+#define TTWIND_SUBSYSTEM_P100A 0x0043u
 
 static VOID
 TtWindResetStallMs(
@@ -124,44 +134,23 @@ TtWindResetStallMs(
     KeDelayExecutionThread(KernelMode, FALSE, &interval);
 }
 
-/* Config space accessors over the cached BUS_INTERFACE_STANDARD. */
+/*
+ * TRUE on boards that are reset by the interface timer, FALSE on those
+ * whose firmware has to do it (see the file header). The PCIe tile in
+ * use tells p100 from p150; it is not known yet if the card was hung
+ * from the start, and then the subsystem ID has to do. Every board that
+ * is not known to be a p100 gets the way that cannot lose the link for
+ * good. Caller holds ArcLock.
+ */
 static BOOLEAN
-TtWindCfgRead(
-    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
-    _In_ ULONG Offset,
-    _Out_writes_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length
-    )
-{
-    return Ctx->BusIf.GetBusData(Ctx->BusIf.Context,
-                                 TTWIND_PCI_WHICH_SPACE_CONFIG,
-                                 Buffer, Offset, Length) == Length;
-}
-
-static BOOLEAN
-TtWindCfgWrite(
-    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
-    _In_ ULONG Offset,
-    _In_reads_bytes_(Length) PVOID Buffer,
-    _In_ ULONG Length
-    )
-{
-    return Ctx->BusIf.SetBusData(Ctx->BusIf.Context,
-                                 TTWIND_PCI_WHICH_SPACE_CONFIG,
-                                 Buffer, Offset, Length) == Length;
-}
-
-/* One live config-space vendor-ID probe. TRUE when the device answers. */
-static BOOLEAN
-TtWindDevicePresent(
+TtWindResetByTimer(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx
     )
 {
-    UINT16 vendor = 0xFFFF;
-
-    return TtWindCfgRead(Ctx, TTWIND_PCI_CFG_VENDOR_ID, &vendor,
-                         sizeof(vendor)) &&
-           vendor == Ctx->VendorId;
+    if (Ctx->PcieTileX != 0) {
+        return Ctx->PcieTileX == TTWIND_BH_PCIE1_X;
+    }
+    return Ctx->SubsystemId == TTWIND_SUBSYSTEM_P100A;
 }
 
 /*
@@ -205,19 +194,22 @@ TtWindResetRestoreConfig(
 /*
  * Handler for IOCTL_TTWIND_RESET_DEVICE - ARM ONLY.
  *
- * Sequence (config space only; no sleep, no poll, NO MMIO anywhere):
+ * Sequence:
  *
- *   checks     input, device started, no user mappings, live vendor ID
+ *   checks     input, device started, no user mappings, live vendor ID;
+ *      |       on a p150 also a firmware that answers
  *      |
- *   fence      bump reset generation (stale-ify other handles; carry
- *      |       this one forward), reclaim all TLB allocations, save
- *      |       config space (skipped on a re-arm - the original save
- *      |       is the good one), set the reset marker
+ *   fence      save config space (skipped on a re-arm - the original
+ *      |       save is the good one), set the reset marker, bump reset
+ *      |       generation (stale-ify other handles; carry this one
+ *      |       forward), reclaim all TLB allocations
  *      |
  *   RESTRICT   NeedsHwInit = TRUE (dispatcher + ARC path now refuse
  *      |       everything MMIO-shaped BEFORE touching hardware)
  *      |
- *   ARM        DBI interface-timer config writes; return SUCCESS
+ *   ARM        p100: DBI interface-timer config writes (no MMIO in the
+ *              whole sequence); p150: the reset message to the firmware.
+ *              Return SUCCESS at once: no sleep, no poll, NO MMIO.
  *
  * Ordering matters: the RESTRICT flag goes up BEFORE the arm writes,
  * so from the instant the chip can drop off the bus, no driver path
@@ -237,6 +229,8 @@ TtWindIoctlResetDevice(
     UINT16 command;
     UINT32 dword;
     BOOLEAN busy;
+    BOOLEAN byTimer;
+    BOOLEAN sysmemWasVerified;
     ULONG i;
     NTSTATUS status;
 
@@ -277,11 +271,7 @@ TtWindIoctlResetDevice(
      */
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
-    /*
-     * Config-space-ONLY triage. Deliberately no MMIO/ARC liveness probe
-     * of any kind (see file header): a wedged-MMIO chip with live
-     * config space is exactly what this reset exists to recover.
-     */
+    /* Config-space-only triage. */
     if (!TtWindDevicePresent(ctx)) {
         /*
          * Vendor ID all-1s/wrong: the device is already off the bus.
@@ -291,6 +281,25 @@ TtWindIoctlResetDevice(
          */
         status = STATUS_DEVICE_DOES_NOT_EXIST;
         goto out;
+    }
+
+    /*
+     * On a p100 deliberately no MMIO/ARC liveness probe of any kind (see
+     * file header): a wedged-MMIO chip with live config space is exactly
+     * what the timer reset exists to recover. On a p150 the firmware
+     * has to do the reset, so ask it first, before anything is changed.
+     */
+    byTimer = TtWindResetByTimer(ctx);
+    if (!byTimer) {
+        if (ctx->FirmwarePending) {
+            status = STATUS_DEVICE_NOT_READY; /* still starting */
+            goto out;
+        }
+        if (ctx->NeedsHwInit ||
+            !NT_SUCCESS(TtWindArcFirmwareAnswers(ctx))) {
+            status = STATUS_DEVICE_HARDWARE_ERROR;
+            goto out;
+        }
     }
 
     /*
@@ -306,7 +315,11 @@ TtWindIoctlResetDevice(
         }
         ctx->SavedConfigValid = TRUE;
     }
-    NT_ASSERT(ctx->SavedConfigValid);
+    if (!ctx->SavedConfigValid) {
+        /* POST_RESET would have nothing to restore. */
+        status = STATUS_DEVICE_NOT_READY;
+        goto out;
+    }
 
     /*
      * Reset marker (tt-kmd set_reset_marker, pcie.c:140-149): set the
@@ -359,22 +372,43 @@ TtWindIoctlResetDevice(
      * untouched; there are no user views here anyway (mapping check
      * above).
      */
+    sysmemWasVerified = ctx->SysmemVerified;
     ctx->NeedsHwInit = TRUE;
+    ctx->FirmwarePending = FALSE;
     ctx->SysmemVerified = FALSE;
+    TtWindUpdateTlbGate(ctx);
 
     /*
-     * ARM: the interface-timer config writes (pcie.c:133-138). Written
-     * blind like tt-kmd does - there is no meaningful failure check,
-     * and POST_RESET's marker test detects a trigger that never took.
-     * NOTHING may follow these writes except the return: no sleep, no
-     * poll, no MMIO - the chip will drop off the bus any moment now.
+     * ARM. NOTHING that touches the card may follow a trigger that was
+     * sent: no sleep, no poll, no MMIO - the chip will drop off the bus
+     * any moment now.
      */
-    dword = TTWIND_BH_IFC_TIMER_TARGET;
-    (VOID)TtWindCfgWrite(ctx, TTWIND_BH_IFC_TIMER_TARGET_OFF, &dword,
-                         sizeof(dword));
-    dword = TTWIND_BH_IFC_TIMER_EN | TTWIND_BH_IFC_FORCE_PENDING;
-    (VOID)TtWindCfgWrite(ctx, TTWIND_BH_IFC_TIMER_CONTROL_OFF, &dword,
-                         sizeof(dword));
+    if (byTimer) {
+        /*
+         * The interface-timer config writes (pcie.c:133-138). Written
+         * blind like tt-kmd does - there is no meaningful failure check,
+         * and POST_RESET's marker test detects a trigger that never took.
+         */
+        dword = TTWIND_BH_IFC_TIMER_TARGET;
+        (VOID)TtWindCfgWrite(ctx, TTWIND_BH_IFC_TIMER_TARGET_OFF, &dword,
+                             sizeof(dword));
+        dword = TTWIND_BH_IFC_TIMER_EN | TTWIND_BH_IFC_FORCE_PENDING;
+        (VOID)TtWindCfgWrite(ctx, TTWIND_BH_IFC_TIMER_CONTROL_OFF, &dword,
+                             sizeof(dword));
+    } else if (!NT_SUCCESS(TtWindArcTriggerReset(ctx))) {
+        /*
+         * The message did not get into the queue, so no reset is coming.
+         * Take the marker and the restriction back.
+         */
+        command = (UINT16)(command & ~TTWIND_PCI_CMD_PARITY);
+        (VOID)TtWindCfgWrite(ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                             sizeof(command));
+        ctx->NeedsHwInit = FALSE;
+        ctx->SysmemVerified = sysmemWasVerified;
+        TtWindUpdateTlbGate(ctx);
+        status = STATUS_IO_DEVICE_ERROR;
+        goto out;
+    }
 
     KdPrint(("ttwind: reset armed (generation %I64u); poll POST_RESET\n",
              ctx->ResetGeneration));
@@ -382,19 +416,31 @@ TtWindIoctlResetDevice(
 
 out:
     WdfWaitLockRelease(ctx->ArcLock);
+
+    if (NT_SUCCESS(status)) {
+        /*
+         * A p100 can be reset while its firmware is still starting, and
+         * then the timer still waits for it. From here on that is the
+         * job of POST_RESET alone. A callback that is under way finds
+         * FirmwarePending cleared and leaves the card alone.
+         */
+        (VOID)WdfTimerStop(ctx->FirmwareTimer, TRUE);
+    }
     return status;
 }
 
 /*
  * Handler for IOCTL_TTWIND_POST_RESET - the recovery half.
  *
- * Cheap, idempotent, retryable; user mode polls it (~100 ms period)
- * after RESET_DEVICE until it stops answering "not back yet".
+ * Idempotent and retryable; user mode polls it (~100 ms period) after
+ * RESET_DEVICE until it stops answering "not back yet". It answers at
+ * once until the card is back on the bus, and then waits for the
+ * firmware, up to TTWIND_ARC_BOOT_TIMEOUT_MS.
  *
  *   PROBE      config vendor ID; not back -> DOES_NOT_EXIST (retry)
  *      |
- *   MARKER     COMMAND parity bit still set -> the DBI timer has not
- *      |       fired yet (or never will): stay restricted, return
+ *   MARKER     COMMAND parity bit still set -> the reset has not
+ *      |       happened yet (or never will): stay restricted, return
  *      |       DEVICE_BUSY ("reset pending" - retry). The caller owns
  *      |       the "ignored the trigger" diagnosis, made only after
  *      |       its whole budget expires with the marker still set.
@@ -413,12 +459,12 @@ out:
  *      |       discovered by the ARC path mid-message.
  *      |          \- failure -> IO_DEVICE_ERROR, still restricted
  *      |
- *   UNRESTRICT NeedsHwInit = FALSE
- *      |
- *   RE-INIT    ARC firmware power-up, retried while the freshly
- *              rebooted ARC boots (bounded ~10 s); BEST-EFFORT - a
- *              failure is logged, not returned (tt-kmd logs and
- *              continues likewise; diagnose via ARC_STATUS).
+ *   START      from here on the same as after power-on: wait for the
+ *              firmware, raise the power, arm sysmem (arc.c
+ *              TtWindArcBringUp). A firmware that does not come up or
+ *              refuses a message is logged, not returned (tt-kmd logs
+ *              and continues likewise; diagnose via ARC_STATUS). A hung
+ *              NOC restricts the device again -> IO_DEVICE_ERROR.
  */
 NTSTATUS
 TtWindIoctlPostReset(
@@ -429,8 +475,7 @@ TtWindIoctlPostReset(
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
     TTWIND_POST_RESET_IN *in;
     UINT16 command;
-    BOOLEAN recovered = FALSE;
-    ULONG attempt;
+    BOOLEAN restored = FALSE;
     NTSTATUS status;
 
     status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
@@ -448,6 +493,11 @@ TtWindIoctlPostReset(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
+    if (ctx->FirmwarePending) {
+        /* The timer is waiting for the firmware already. */
+        status = STATUS_DEVICE_NOT_READY;
+        goto out;
+    }
     if (!ctx->NeedsHwInit) {
         /* Nothing pending (or already recovered): idempotent success. */
         status = STATUS_SUCCESS;
@@ -469,7 +519,7 @@ TtWindIoctlPostReset(
     /*
      * MARKER: untouched since the arm (nothing writes COMMAND between
      * RESET_DEVICE's marker write and this read). Still set means the
-     * DBI timer has not fired YET - or the chip is ignoring the
+     * reset has not happened YET - or the chip is ignoring the
      * trigger; the two are indistinguishable from one sample, so stay
      * restricted and report "reset pending" (retryable). The terminal
      * "ignored the trigger" diagnosis belongs to the CALLER, after its
@@ -525,56 +575,44 @@ TtWindIoctlPostReset(
         goto out;
     }
 
-    /* UNRESTRICT: MMIO proved out end to end. */
-    ctx->NeedsHwInit = FALSE;
-    recovered = TRUE;
-    KdPrint(("ttwind: device reset recovery complete; re-initializing "
-             "firmware state\n"));
+    /*
+     * START: MMIO proved out end to end. The kernel mappings (TlbRegs,
+     * KernelTlb) map BAR0, whose address was just restored, so they are
+     * valid again; the TLB window registers themselves reset, but every
+     * kernel NOC access reprograms the kernel window, and user windows
+     * hold no mappings (reclaimed at arm, mappings refused since).
+     */
+    KdPrint(("ttwind: the card is back after its reset; waiting for the "
+             "firmware\n"));
+    TtWindArcExpectFirmware(ctx);
+    restored = TRUE;
     status = STATUS_SUCCESS;
 
 out:
     WdfWaitLockRelease(ctx->ArcLock);
 
-    if (!recovered) {
+    if (!restored) {
         return status;
     }
 
-    /*
-     * RE-INIT: firmware power-up, retried while the freshly rebooted
-     * ARC comes up (each attempt already waits up to 500 ms for the
-     * boot-status ready bit; total bound ~10 s). BEST-EFFORT and
-     * deliberately non-fatal, like tt-kmd's dev_err-and-continue: the
-     * link and MMIO are proven alive, so a silent ARC is a firmware
-     * matter - diagnose via ARC_STATUS, poke via SMC_MSG. The kernel
-     * mappings (TlbRegs, KernelTlb) map BAR0, whose address was just
-     * restored, so they are valid again; the TLB window registers
-     * themselves reset, but every kernel NOC access reprograms the
-     * kernel window and user windows hold no mappings (reclaimed at
-     * arm, mappings refused since).
-     */
-    for (attempt = 1; ; attempt++) {
-        status = TtWindArcPowerUp(Device);
-        if (NT_SUCCESS(status)) {
-            break;
+    while (!TtWindArcBringUp(Device)) {
+        if (WdfRequestIsCanceled(Request)) {
+            /* Nobody waits here any more; the timer takes over. */
+            (VOID)WdfTimerStart(ctx->FirmwareTimer,
+                                WDF_REL_TIMEOUT_IN_MS(
+                                    TTWIND_ARC_BOOT_POLL_MS));
+            return STATUS_CANCELLED;
         }
-        if (attempt >= TTWIND_RESET_POWERUP_TRIES) {
-            KdPrint(("ttwind: post-reset ARC power-up failed 0x%08X "
-                     "(continuing; see ARC_STATUS)\n", status));
-            break;
-        }
-        TtWindResetStallMs(TTWIND_RESET_POWERUP_RETRY_MS);
+        TtWindResetStallMs(TTWIND_ARC_BOOT_POLL_MS);
     }
 
-    /*
-     * Re-arm sysmem: the chip's reset cleared the iATU, so outbound
-     * region 0 must be reprogrammed and the loopback re-proven before
-     * QUERY_SYSMEM advertises the buffer again. The buffer itself and
-     * its kernel VA survived (host memory); only the on-chip window
-     * needs re-arming. Runs after the power-up like SelfManagedIoInit,
-     * and equally best-effort (a failure leaves sysmem unavailable,
-     * the reset itself still succeeded).
-     */
-    (VOID)TtWindSysmemArm(Device);
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    if (ctx->NeedsHwInit) {
+        status = STATUS_IO_DEVICE_ERROR;  /* hung: restricted again */
+    } else if (ctx->FirmwarePending) {
+        status = STATUS_DEVICE_NOT_READY; /* cut short by SelfManagedIoSuspend */
+    }
+    WdfWaitLockRelease(ctx->ArcLock);
 
-    return STATUS_SUCCESS;
+    return status;
 }

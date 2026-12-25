@@ -6,6 +6,16 @@
  * Sequential dispatch keeps the handlers trivially race-free, which is
  * plenty for the low-rate control-plane traffic this interface carries
  * (bulk data moves through user-mapped BARs, never through IOCTLs).
+ *
+ * The one exception is CONFIGURE_TLB. A program that works on many cores
+ * aims its window anew for nearly every access, so this ioctl is part of
+ * the data path. TtWindEvtIoInCallerContext handles it right on the
+ * caller's thread. It then costs no trip through the queue, and it never
+ * waits behind a request that takes long (a firmware message, a reset, a
+ * mapping of the sysmem buffer in some other program).
+ *
+ * Changed in the p150 fork, 2026-12-26: that direct path, the state in
+ * which the driver still waits for the firmware, and LINK_STATUS.
  */
 
 #include "ttwind.h"
@@ -44,6 +54,40 @@ TtWindQueueInitialize(
     }
 
     return status;
+}
+
+/*
+ * TtWindEvtIoInCallerContext - first look at every request, on the
+ * thread that sent it and before the queue.
+ *
+ * TtWindConfigureTlbDirect either did the whole job or touched nothing.
+ * In the second case, and for every other request, the queue and its
+ * dispatcher below decide, and also find the right error code.
+ */
+VOID
+TtWindEvtIoInCallerContext(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request
+    )
+{
+    WDF_REQUEST_PARAMETERS params;
+    NTSTATUS status;
+
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(Request, &params);
+
+    if (params.Type == WdfRequestTypeDeviceControl &&
+        params.Parameters.DeviceIoControl.IoControlCode ==
+            IOCTL_TTWIND_CONFIGURE_TLB &&
+        TtWindConfigureTlbDirect(Device, Request)) {
+        WdfRequestComplete(Request, STATUS_SUCCESS);
+        return;
+    }
+
+    status = WdfDeviceEnqueueRequest(Device, Request);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+    }
 }
 
 /*
@@ -88,13 +132,41 @@ TtWindGetDeviceInfo(
     out->PciDomain = ctx->PciDomain;
     out->BarCount = ctx->BarCount;
 
-    for (i = 0; i < ctx->BarCount && i < TTWIND_MAX_BARS; i++) {
+    for (i = 0; i < TTWIND_MAX_BARS; i++) {
         out->Bars[i].Phys = (unsigned __int64)ctx->Bars[i].Phys.QuadPart;
         out->Bars[i].Size = ctx->Bars[i].Size;
     }
 
     *BytesWritten = sizeof(*out);
     return STATUS_SUCCESS;
+}
+
+/*
+ * The ioctls that are answered while the card cannot be used, because it
+ * is in the middle of a reset, hung, or its firmware is still starting.
+ * None of them needs the hardware: some only look at what the driver
+ * knows or at config space, the status reports leave out the registers,
+ * UNMAP_BAR takes away a view of the card (RESET_DEVICE is refused while
+ * there is one), and the two reset ioctls are the way out.
+ */
+static BOOLEAN
+TtWindIoctlNeedsNoHardware(
+    _In_ ULONG IoControlCode
+    )
+{
+    switch (IoControlCode) {
+    case IOCTL_TTWIND_GET_DEVICE_INFO:
+    case IOCTL_TTWIND_LINK_STATUS:
+    case IOCTL_TTWIND_UNMAP_BAR:
+    case IOCTL_TTWIND_QUERY_SYSMEM:
+    case IOCTL_TTWIND_ARC_STATUS:
+    case IOCTL_TTWIND_SYSMEM_STATUS:
+    case IOCTL_TTWIND_RESET_DEVICE:
+    case IOCTL_TTWIND_POST_RESET:
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 /*
@@ -113,6 +185,8 @@ TtWindEvtIoDeviceControl(
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(device);
     WDFFILEOBJECT fileObject = WdfRequestGetFileObject(Request);
     size_t bytesWritten = 0;
+    BOOLEAN restricted;
+    BOOLEAN starting;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(OutputBufferLength);
@@ -123,9 +197,9 @@ TtWindEvtIoDeviceControl(
      * armed reset is stale - the reset reclaimed its TLB windows and
      * invalidated its view of the device. Every ioctl from it fails as
      * device-gone; the handle that issued the reset was carried forward
-     * to the current generation and passes. Reading the generation and
-     * NeedsHwInit without a lock is safe: both are only written by the
-     * reset ioctls, which run on this same sequential queue.
+     * to the current generation and passes. Reading the generation
+     * without a lock is safe: it is only written by RESET_DEVICE, which
+     * runs on this same sequential queue.
      */
     if (fileObject != NULL &&
         TtWindGetFileContext(fileObject)->ResetGeneration !=
@@ -135,20 +209,27 @@ TtWindEvtIoDeviceControl(
     }
 
     /*
-     * Restricted state (armed reset not yet recovered, see reset.c):
-     * the device may be off the bus, and on this platform an MMIO read
-     * during link-down stalls the machine (incident 2026-08-30). Only
-     * the allow-list below may proceed; everything else - anything that
-     * could touch MMIO or hand out a mapping of it - fails BEFORE
-     * touching hardware, with a distinct, retryable status. Recovery:
-     * poll IOCTL_TTWIND_POST_RESET.
+     * Restricted state (armed reset not yet recovered, see reset.c, or
+     * a chip that was hung when the driver started): the device may be
+     * off the bus, and on this platform an MMIO read during link-down
+     * stalls the machine (incident 2026-08-30). Anything that could
+     * touch MMIO or hand out a mapping of it fails BEFORE touching
+     * hardware, with a distinct, retryable status. Recovery: poll
+     * IOCTL_TTWIND_POST_RESET.
+     *
+     * While the firmware is still starting, the card must be left alone
+     * as well; tt-kmd does not even show the device before that is over.
      */
-    if (ctx->NeedsHwInit &&
-        IoControlCode != IOCTL_TTWIND_GET_DEVICE_INFO &&
-        IoControlCode != IOCTL_TTWIND_QUERY_SYSMEM &&
-        IoControlCode != IOCTL_TTWIND_RESET_DEVICE &&
-        IoControlCode != IOCTL_TTWIND_POST_RESET) {
-        WdfRequestComplete(Request, STATUS_REINITIALIZATION_NEEDED);
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    restricted = ctx->NeedsHwInit;
+    starting = ctx->FirmwarePending;
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    if ((restricted || starting) &&
+        !TtWindIoctlNeedsNoHardware(IoControlCode)) {
+        WdfRequestComplete(Request,
+                           restricted ? STATUS_REINITIALIZATION_NEEDED
+                                      : STATUS_DEVICE_NOT_READY);
         return;
     }
 
@@ -207,6 +288,10 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_ARC_STATUS:
         status = TtWindIoctlArcStatus(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_LINK_STATUS:
+        status = TtWindIoctlLinkStatus(device, Request, &bytesWritten);
         break;
 
     default:
