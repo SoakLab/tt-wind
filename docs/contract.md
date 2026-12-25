@@ -38,3 +38,41 @@ tt-umd's usage of it. `tt-kmd/test/` is the executable spec for the Linux side.
 
 - EXPORT_TLB_DMABUF (RDMA P2P), MAP_PEER_BAR, hugepage semantics (use pinning instead),
   legacy reset flags, Grayskull
+
+## Linux and Windows side by side
+
+Added in the p150 fork, 2026-12-26: what tt-kmd 2.14.1-pre (c1ee960) offers to programs, and what
+takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
+
+| What | tt-kmd | tt-wind |
+|---|---|---|
+| Finding a card | `/dev/tenstorrent/N`, created once the firmware is ready | device interface `GUID_DEVINTERFACE_TTWIND`, there at once; until the firmware is ready, calls that need the card fail with `ERROR_NOT_READY` |
+| Identity | `GET_DEVICE_INFO`, sysfs | `GET_DEVICE_INFO`; the PCI domain is always 0 |
+| PCIe link | sysfs | `LINK_STATUS` |
+| BARs | `QUERY_MAPPINGS`, then `mmap` | `MAP_BAR`, `UNMAP_BAR`; at most 8 MiB per call |
+| TLB windows | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `mmap`, `FREE_TLB`; 2 MiB and 4 GiB | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `MAP_TLB`, `FREE_TLB`; 2 MiB |
+| Aiming a window quickly | tt-umd writes the registers itself, through BAR0 | `CONFIGURE_TLB` runs on the caller's thread, not in the queue |
+| Host memory for the card | `PIN_PAGES`, `UNPIN_PAGES`, `ALLOCATE_DMA_BUF`, `FREE_DMA_BUF` | one buffer of up to 1 GiB: `QUERY_SYSMEM`, `MAP_SYSMEM` |
+| Firmware messages | `SMC_MSG`: post, poll, abandon | `SMC_MSG`: one call, which waits up to a second for its own reply |
+| Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back |
+| Power | `SET_POWER_STATE`, added up over all open handles | always what tt-kmd sends for a handle that asks for nothing: everything on except the highest AI clock, which programs ask the firmware for |
+| Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |
+| A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED` |
+| Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS` |
+| Not here | `GET_DRIVER_INFO`, `NOC_READ`, `NOC_WRITE`, `SET_NOC_CLEANUP`, `MAP_PEER_BAR`, `EXPORT_TLB_DMABUF`, `READ_EVENTS`, the firmware's log, telemetry in sysfs | |
+
+## Window settings that the driver replaces
+
+tt-kmd writes a window's settings into the card as they are. The Linux libraries (tt-umd, luwen,
+tt-kmd-lib) avoid three that can stop the card or the PC. On Windows every program sets its windows
+through the driver, so the driver applies the libraries' rules. The call succeeds, and the window
+gets the nearest safe setting:
+
+| Asked for | Why it is dangerous | The window gets |
+|---|---|---|
+| multicast with ordering `POSTED_STRICT` | the card then answers every read with 0 until it is reset | ordering `STRICT`, which keeps at least as much order |
+| `StaticVc` on a window whose `Direction` is not known | reads and writes on one static channel can crash the PC | the card chooses the channel of each access |
+| `Linked` | "never safe" for windows, says tt-isa-documentation | not linked |
+
+A program that wants the static channels of tt-umd on Linux says what the window is for: `Direction`
+is `TTWIND_TLB_READ` or `TTWIND_TLB_WRITE`. Multicast windows are always for writes.

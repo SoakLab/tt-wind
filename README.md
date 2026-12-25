@@ -5,8 +5,8 @@ Windows driver for Tenstorrent Blackhole PCIe cards. This is a fork of
 p100 and p150 boards. It is a community project, not made or supported by Tenstorrent.
 
 > **Status: this version has not run on a real card yet.** The original was developed on a p100a.
-> The changes here were checked against Tenstorrent's public documentation and tested against a
-> simulated p100a and p150a. How a real p150 reacts is not known.
+> The changes here were checked against Tenstorrent's Linux driver and public documentation, and
+> tested against a simulated p100a and p150a. How a real p150 reacts is not known.
 
 [한국어 안내](#한국어-안내)
 
@@ -16,14 +16,40 @@ A Blackhole chip has two PCIe connections. p100 boards use PCIe 1 and p150 board
 only PCIe 1 leads straight to the chip's management processor (ARC). On p150 boards that part of
 BAR0 is
 [reserved](https://github.com/tenstorrent/tt-isa-documentation/blob/main/BlackholeA0/PCIExpressTile/README.md).
+The driver now reads which connection the card is on, and leaves that range alone on p150 boards.
 
-- When the firmware does not answer over the chip's internal network, the original driver tries
-  that part of BAR0 next, on every board. This fork first reads which PCIe connection the card is
-  on, and leaves the range alone on p150 boards. Nothing changes for p100 boards.
+**As in Tenstorrent's Linux driver**
+
+- The card's firmware gets up to 60 seconds to start (half a second before).
+- A card that has stopped answering is only identified and reset, nothing else is sent to it.
+- Every reply of the firmware is matched to its request, so a late one cannot be taken for the next.
+- When the driver stops, the card loses its access to the PC's memory before Windows gets that memory
+  back.
+
+**Safer**
+
+- A p150 is reset by its firmware. The original's way made a real p150a unreachable until the PC was
+  switched off, in a test of
+  [another Windows driver](https://github.com/Enigma-Labs-Technology/tt-win-kmd/blob/main/CHANGELOG.md).
+- Three settings of the card's memory windows can stop the card or the PC. The driver accepts them,
+  but uses the nearest safe setting. [docs/contract.md](docs/contract.md) says which.
+- A power plug that is not pushed in all the way is reported.
+
+**Faster**
+
+- The card may ask for 4096 bytes of the PC's memory at a time instead of 512.
+- Aiming a memory window, which programs do all the time, skips the driver's queue and takes fewer
+  steps.
+- Waiting for the firmware takes microseconds instead of up to 15 ms.
+
+**Tools**
+
+- `ttwind-info` shows the speed of the PCIe slot and what the firmware could not start.
+  `ttwind-info bench` measures how fast data gets into the card's memory.
 - Device Manager shows the board as p100a, p150a or p150b. Other Blackhole boards get a general
   name.
 - `setup\build.ps1` builds, tests and signs the driver without an installed Windows Driver Kit.
-- `tests/board-sim` runs the driver's start and stop code against a simulated card.
+- `tests/board-sim` runs the whole driver against a simulated card.
 
 ## Before you install
 
@@ -31,8 +57,8 @@ BAR0 is
   less secure.
 - A fault in the driver can freeze or restart the PC.
 - On p150 boards, do not run `ttwind-info reset`, `arcmsg` or `sysmemtest`. They have not been
-  tried there, and similar resets have left a p150a unresponsive with
-  [another Windows driver](https://github.com/Enigma-Labs-Technology/tt-win-kmd/blob/main/CHANGELOG.md).
+  tried there. During a reset a p150 leaves the PCIe bus for a moment, and nobody knows yet how
+  Windows takes that.
 - The driver alone does not run models. That also takes the original author's Windows ports of
   [tt-umd](https://github.com/InputNamePlz/tt-umd/tree/windows-v3) and
   [tt-metal](https://github.com/InputNamePlz/tt-metal/tree/windows).
@@ -48,10 +74,13 @@ BAR0 is
 4. Save your work, then run `2_install.cmd`. It installs the driver and asks the card for its
    status.
 5. Only if step 4 says that the driver did not load: run `3_core_isolation_off.cmd`, restart the PC
-   and repeat step 4. This turns off Memory Integrity, a protection of Windows.
+   and repeat step 4. This turns off Memory Integrity, a protection of Windows. If it is on, you
+   probably need this step: Windows then refused another driver that was signed like this one.
 
-When all is well, step 4 shows `3 (message queue located)` and `6 (verified - sysmem armed)`. The
-PCIe tile is `x = 2` on p150 boards and `x = 11` on p100 boards.
+When all is well, step 4 shows `3 (message queue located)`, `Firmware errors : none` and
+`6 (verified - sysmem armed)`. The PCIe tile is `x = 2` on p150 boards and `x = 11` on p100 boards.
+Then, while no other program uses the card, `ttwind-info bench` measures its speed. It takes about
+a second and puts back the 2 MiB of card memory that it uses.
 
 To go back, run `undo.cmd` and restart. If the PC no longer starts, switch it off, take the card
 out, start it and run `undo.cmd`.
@@ -62,14 +91,16 @@ that file first.
 
 ## Compared with the Linux driver
 
-Tenstorrent's own driver ([tt-kmd](https://github.com/tenstorrent/tt-kmd) 2.14.0-rc1) does some
-things that this one does not:
+[docs/contract.md](docs/contract.md) puts the interfaces of this driver and of Tenstorrent's own
+([tt-kmd](https://github.com/tenstorrent/tt-kmd) 2.14.1-pre) side by side. What this one does not have:
 
-- It waits up to 60 seconds for the card's firmware to start. This driver waits half a second.
-- It limits a card that has stopped answering to identification and reset.
-- It matches each firmware reply to its request. This driver can take a late reply to a message
-  that timed out for the reply to the next one.
-- It raises the PCIe read request size to 4096 bytes.
+- Windows of 4 GiB into the card's memory. There are 201 windows of 2 MiB, which reach all of it.
+- Access of the card to a program's own memory. One buffer of up to 1 GiB, shared by all programs,
+  takes its place.
+- A watchdog that resets the card when its firmware hangs. Windows would lose the card.
+- Power settings per program. The card's parts stay on while the driver runs, as they do on Linux
+  for a program that asks for nothing else.
+- Events, the firmware's log and telemetry files.
 
 ## 한국어 안내
 
@@ -77,17 +108,27 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 [원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 두 카드를 모두 쓰게 했습니다.
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
-> **이 버전은 아직 실제 카드에서 돌려 보지 않았습니다.** Tenstorrent의 공개 문서와 맞춰 보고, p100a와
-> p150a를 흉내 낸 프로그램으로만 시험했습니다.
+> **이 버전은 아직 실제 카드에서 돌려 보지 않았습니다.** Tenstorrent의 리눅스 드라이버, 공개 문서와 맞춰
+> 보고, p100a와 p150a를 흉내 낸 프로그램으로만 시험했습니다.
 
-원본은 카드의 펌웨어가 응답하지 않으면 p150에서 쓰면 안 되는 주소까지 읽습니다. 여기서는 어느 카드인지 먼저
-확인하고, p150이면 그 주소를 건드리지 않습니다. p100의 동작은 그대로입니다.
+**원본에서 바뀐 점**
+
+- **p150에서 쓰면 안 되는 주소를 건드리지 않습니다.** 어느 카드인지 먼저 확인합니다.
+- **리눅스 드라이버처럼 동작합니다.** 카드의 펌웨어(카드 안에서 도는 관리 프로그램)가 켜질 때까지 최대 60초를
+  기다리고, 멈춘 카드에는 확인과 재시작만 허용하고, 펌웨어의 늦은 답을 다음 질문의 답으로 착각하지 않습니다.
+- **더 안전합니다.** p150은 펌웨어에 부탁해서 재시작합니다. 카드나 PC를 멈출 수 있는 메모리 창 설정은
+  거절하지 않고 가장 가까운 안전한 설정으로 바꿔 넣습니다. 전원 플러그가 덜 꽂힌 것도 알려 줍니다.
+- **더 빠릅니다.** 카드가 PC 메모리를 한 번에 512바이트가 아니라 4096바이트씩 읽고, 자주 쓰는 명령은 줄을 서지
+  않고 바로 처리하며, 펌웨어의 답을 기다릴 때 최대 15ms씩 쉬던 것을 없앴습니다.
+- **`ttwind-info`가 더 많이 알려 줍니다.** PCIe 슬롯의 속도와 펌웨어 오류를 보여 주고, `ttwind-info bench`로
+  속도를 잴 수 있습니다.
 
 **설치 전에 알아 둘 점**
 
 - 보안 부팅을 끄고 "테스트 서명"을 켜야 합니다. 그만큼 PC 보안이 약해집니다.
 - 드라이버에 문제가 있으면 PC가 멈추거나 다시 시작될 수 있습니다.
-- p150에서는 `ttwind-info`의 `reset`, `arcmsg`, `sysmemtest` 명령을 쓰지 마세요.
+- p150에서는 `ttwind-info`의 `reset`, `arcmsg`, `sysmemtest` 명령을 쓰지 마세요. 아직 시험해 보지
+  않았습니다.
 - 드라이버만으로 AI 모델이 돌지는 않습니다. 원본 제작자의 윈도우용 tt-umd와 tt-metal도 필요합니다.
 
 **설치**
@@ -99,10 +140,13 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 3. `build\package` 폴더에서 `1_prepare.cmd`를 실행하고 PC를 다시 시작합니다.
 4. 작업하던 것을 저장하고 `2_install.cmd`를 실행합니다. 드라이버를 설치하고 카드가 응답하는지 확인합니다.
 5. 4번에서 드라이버가 올라오지 않았다고 나올 때만 `3_core_isolation_off.cmd`를 실행하고, 다시 시작한 뒤 4번을
-   반복합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계입니다.
+   반복합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계이고, 이 보호가 켜져 있으면 필요할 가능성이 높습니다.
 
 되돌리려면 `undo.cmd`를 실행하고 다시 시작합니다. PC가 켜지지 않으면 전원을 끄고 카드를 뺀 뒤, 켜서 `undo.cmd`를
 실행합니다.
+
+설치가 잘 되었으면 카드를 쓰는 다른 프로그램이 없을 때 `ttwind-info bench`로 속도를 재 볼 수 있습니다. 1초쯤
+걸리고, 쓴 자리는 원래 내용으로 되돌려 놓습니다.
 
 실제 카드에서 써 보셨다면 4번의 결과를 [이슈](../../issues)로 알려 주세요. 같은 폴더의 `log-install` 파일에도
 남아 있습니다. 파일 맨 위에 PC와 계정 이름이 적혀 있으니 지우고 올려 주세요.
