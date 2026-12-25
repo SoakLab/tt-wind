@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+<#
+.SYNOPSIS
+    Builds, tests and signs tt-wind without an installed Windows Driver Kit.
+.DESCRIPTION
+    Needs Visual Studio 2022 Build Tools with the C++ x64 compiler. The
+    headers, libraries and tools of the Windows Driver Kit and SDK come from
+    Microsoft's packages on nuget.org: about 310 MB, downloaded once, under
+    Microsoft's licence terms.
+
+    The result folder holds the driver, the ttwind-info tool and the install
+    scripts. The driver is signed with a certificate made for this build,
+    whose private key is deleted right after signing.
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File setup\build.ps1
+#>
+param(
+    [string]$Out,      # result folder, default build\package
+    [string]$Packages  # downloaded packages, default build\packages
+)
+$ErrorActionPreference = 'Stop'
+
+function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
+    & $Exe @Arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "$(Split-Path -Leaf $Exe) failed with exit code $LASTEXITCODE" }
+}
+function Get-FullPath([string]$Path) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
+$repo = Split-Path -Parent $PSScriptRoot
+$obj  = "$repo\build\obj"
+if (-not $Out)      { $Out = "$repo\build\package" }
+if (-not $Packages) { $Packages = "$repo\build\packages" }
+$Out      = (Get-FullPath $Out).TrimEnd('\')
+$Packages = (Get-FullPath $Packages).TrimEnd('\')
+New-Item -ItemType Directory -Force $Packages, "$Out\driver", "$Out\symbols", "$obj\sim", "$obj\driver", "$obj\info" | Out-Null
+
+# ---- compiler ----
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = if (Test-Path $vswhere) {
+    & $vswhere -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+}
+if (-not $vs) {
+    throw 'No C++ x64 compiler found. Install Visual Studio 2022 Build Tools with "Desktop development with C++": https://visualstudio.microsoft.com/visual-cpp-build-tools/'
+}
+$vc  = "$vs\VC\Tools\MSVC\" + (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -TotalCount 1).Trim()
+$cl  = "$vc\bin\Hostx64\x64\cl.exe"
+$env:PATH = "$vc\bin\Hostx64\x64;$env:PATH"
+
+# ---- Windows Driver Kit and SDK ----
+$version = '10.0.26100.6584'
+$sha256 = [ordered]@{
+    'microsoft.windows.wdk.x64'     = 'C393D03DFB640B5C92F546B32F6770EF68CD3AAF691956E7D66D8E2C28A1B55E'
+    'microsoft.windows.sdk.cpp'     = '5D31B38205BDD9AC761B4CB39FBBC6B7209B01C11194324AFC674D7D119483A0'
+    'microsoft.windows.sdk.cpp.x64' = 'C29CE7A4641CB37EE32EBB8078CC65CFBABC7025076BCFBA869039204B1E960D'
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+foreach ($id in $sha256.Keys) {
+    if (Test-Path "$Packages\$id") { continue }
+    $zip = "$Packages\$id.zip"
+    $partial = "$Packages\$id.partial"
+    Write-Host "Downloading $id $version"
+    Invoke-Tool 'curl.exe' '-fL', '--retry', '3', '-#', '-o', $zip, "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg"
+    if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha256[$id]) { throw "$zip is not the expected file: its SHA-256 differs." }
+    if (Test-Path $partial) { Remove-Item $partial -Recurse -Force }
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $partial)
+    Rename-Item $partial $id
+    Remove-Item $zip
+}
+$kit  = '10.0.26100.0'
+$wdk  = "$Packages\microsoft.windows.wdk.x64\c"
+$sdk  = "$Packages\microsoft.windows.sdk.cpp\c"
+$sdkx = "$Packages\microsoft.windows.sdk.cpp.x64\c"
+$userInc = "/I$vc\include", "/I$sdk\Include\$kit\ucrt", "/I$sdk\Include\$kit\um", "/I$sdk\Include\$kit\shared", "/I$repo\driver"
+$userLib = "/LIBPATH:$vc\lib\x64", "/LIBPATH:$sdkx\ucrt\x64", "/LIBPATH:$sdkx\um\x64"
+
+# ---- test: the driver's start and stop code against a simulated card ----
+$sim = "$repo\tests\board-sim"
+Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4324', "/Fo$obj\sim/", "/Fe$obj\sim\board_sim.exe", "/I$sim\stubs") + $userInc +
+    "$sim\board_sim.c" + ('device', 'arc', 'tlb', 'sysmem' | ForEach-Object { "$repo\driver\$_.c" }) + '/link' + $userLib)
+Invoke-Tool "$obj\sim\board_sim.exe"
+
+# ---- driver ----
+$project = ([xml](Get-Content "$repo\driver\ttwind.vcxproj" -Raw)).Project
+$sources = $project.ItemGroup.ClCompile.Include | Where-Object { $_ }
+$stamp   = $project.ItemDefinitionGroup.Inf
+Invoke-Tool $cl (@('/nologo', '/c', '/MP', '/FS', '/Zi', '/W4', '/WX', '/wd4324', '/wd4201', '/wd4214', '/O2', '/Oi', '/Gy', '/GF', '/GS',
+    '/guard:cf', '/Qspectre', '/kernel', '/Zp8', '/Zc:wchar_t', '/Zc:inline', "/Fo$obj\driver/", "/Fd$obj\driver\ttwind.pdb",
+    '/D_WIN64', '/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', '/DWINNT=1', '/DNTDDI_VERSION=0x0A00000C',
+    '/DKMDF_VERSION_MAJOR=1', '/DKMDF_VERSION_MINOR=33', '/DPOOL_NX_OPTIN=1', '/DNDEBUG', '/DDEPRECATE_DDK_FUNCTIONS=1',
+    "/I$wdk\Include\$kit\km\crt", "/I$wdk\Include\$kit\km", "/I$wdk\Include\$kit\shared", "/I$sdk\Include\$kit\shared",
+    "/I$sdk\Include\$kit\um", "/I$wdk\Include\wdf\kmdf\1.33", "/I$vc\include") + ($sources | ForEach-Object { "$repo\driver\$_" }))
+Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" (@('/nologo', '/WX', "/OUT:$Out\driver\ttwind.sys", '/DEBUG', "/PDB:$Out\symbols\ttwind.pdb",
+    '/PDBALTPATH:ttwind.pdb', '/RELEASE', '/MACHINE:X64', '/DRIVER', '/KERNEL', '/SUBSYSTEM:NATIVE,10.00', '/VERSION:10.0',
+    '/ENTRY:FxDriverEntry', '/NODEFAULTLIB', '/MANIFEST:NO', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', '/DYNAMICBASE', '/NXCOMPAT',
+    '/GUARD:CF', '/CETCOMPAT', '/MERGE:_TEXT=.text', '/MERGE:_PAGE=PAGE', '/SECTION:INIT,d',
+    "/LIBPATH:$wdk\Lib\$kit\km\x64", "/LIBPATH:$wdk\Lib\wdf\kmdf\x64\1.33",
+    'BufferOverflowFastFailK.lib', 'ntoskrnl.lib', 'hal.lib', 'wmilib.lib', 'WdfLdr.lib', 'WdfDriverEntry.lib') +
+    ($sources | ForEach-Object { "$obj\driver\" + [IO.Path]::ChangeExtension($_, 'obj') }))
+
+# ---- ttwind-info ----
+Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', "/Fo$obj\info/", "/Fe$Out\ttwind-info.exe") + $userInc +
+    "$repo\tools\ttwind-info\ttwind-info.c" + '/link' + $userLib + 'cfgmgr32.lib')
+
+# ---- driver package ----
+Copy-Item "$repo\driver\ttwind.inf" "$Out\driver\ttwind.inf" -Force
+Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$Out\driver\ttwind.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
+if (Test-Path "$Out\driver\ttwind.cat") { Remove-Item "$Out\driver\ttwind.cat" }
+Invoke-Tool "$wdk\bin\$kit\x86\Inf2Cat.exe" "/driver:$Out\driver", '/os:10_X64', '/uselocaltime'
+
+# ---- signature ----
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=tt-wind local test signing' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(10)
+try {
+    Invoke-Tool "$sdk\bin\$kit\x64\signtool.exe" 'sign', '/fd', 'sha256', '/sha1', $cert.Thumbprint, '/s', 'My', "$Out\driver\ttwind.sys", "$Out\driver\ttwind.cat"
+    Export-Certificate -Cert $cert -FilePath "$Out\driver-sign.cer" | Out-Null
+} finally {
+    Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+    # Windows also leaves a public copy among the intermediate authorities.
+    Get-ChildItem Cert:\CurrentUser\CA | Where-Object Thumbprint -eq $cert.Thumbprint | Remove-Item
+}
+
+Copy-Item "$PSScriptRoot\setup.ps1", "$PSScriptRoot\*.cmd" $Out -Force
+Write-Host "`nDone. The next step is 1_prepare.cmd in $Out" -ForegroundColor Green

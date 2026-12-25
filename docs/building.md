@@ -1,5 +1,13 @@
 # Building tt-wind
 
+*Changed in the p150 fork, 2026-12-25: added the first section.*
+
+## Without the Windows Driver Kit
+
+`setup\build.ps1` needs only the Build Tools. It fetches the driver kit from nuget.org,
+runs `tests/board-sim`, builds and signs the driver, and puts it in `build\package`
+together with the install scripts. The rest of this page is for an installed WDK.
+
 ## Prerequisites
 
 - Visual Studio 2022 Build Tools (MSVC v143) — full VS not required
