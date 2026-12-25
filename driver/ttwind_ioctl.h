@@ -167,6 +167,12 @@ typedef struct _TTWIND_MAP_BAR_OUT {
  * MAP_TLB on the same handle. (Despite the name, this unmaps any user
  * mapping the driver created for this handle.) All mappings that are
  * still live when the handle closes are unmapped automatically.
+ *
+ * Mappings of the card (MAP_BAR, MAP_TLB) also end when the card loses
+ * its power or its driver, for example when the PC goes to sleep. An
+ * access after that is an access violation, and UNMAP_BAR answers
+ * STATUS_NOT_FOUND. The handle keeps its TLB windows through a sleep, but
+ * they have to be configured and mapped again.
  */
 typedef struct _TTWIND_UNMAP_BAR_IN {
     unsigned __int64 UserVa;
@@ -434,7 +440,9 @@ typedef struct _TTWIND_SYSMEM_STATUS_OUT {
  * callers. The driver does NOT interpret the firmware status in the
  * response Message[0]; a response with a nonzero status still completes
  * successfully. Errors:
- *   STATUS_NOT_SUPPORTED         no usable message queue (old firmware)
+ *   STATUS_NOT_SUPPORTED         no usable message queue (old firmware),
+ *                                or the message is TRIGGER_RESET (0x56);
+ *                                use IOCTL_TTWIND_RESET_DEVICE
  *   STATUS_IO_TIMEOUT            firmware never produced a response
  *   STATUS_DEVICE_DOES_NOT_EXIST all-1s reads; device is gone/hung
  *   STATUS_DEVICE_NOT_READY      device not started / firmware not ready

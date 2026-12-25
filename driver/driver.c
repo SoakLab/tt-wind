@@ -79,10 +79,10 @@ TtWindEvtDeviceAdd(
     pnpCallbacks.EvtDeviceD0Exit = TtWindEvtDeviceD0Exit;
 
     /*
-     * SelfManagedIo callbacks carry the ARC firmware power messages:
-     * Init/Restart raise the ASIC and tile power after every (re)start,
-     * Suspend lowers it before every stop/sleep. See arc.c for why this
-     * stage (and not PrepareHardware) was chosen.
+     * Init/Restart wait for the ARC firmware and raise the ASIC and tile
+     * power after every (re)start, Suspend ends that waiting, and D0Exit
+     * lowers the power again. See arc.c for why this stage (and not
+     * PrepareHardware) was chosen.
      */
     pnpCallbacks.EvtDeviceSelfManagedIoInit =
         TtWindEvtDeviceSelfManagedIoInit;

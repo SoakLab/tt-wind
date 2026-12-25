@@ -66,7 +66,7 @@
  * is in the RESTRICTED state (Ctx->NeedsHwInit): the dispatcher
  * (queue.c) allows only the ioctls that do not need the hardware, the
  * direct path of CONFIGURE_TLB is closed (tlb.c), and the ARC mailbox
- * path (arc.c, which also serves the SelfManagedIo power callbacks)
+ * path (arc.c, which also serves the start and the stop of the device)
  * refuses under ArcLock - so NOTHING in the driver can touch MMIO while
  * the link may be down. POST_RESET is retryable; a failed recovery
  * leaves the device restricted.
@@ -155,9 +155,10 @@ TtWindResetByTimer(
 
 /*
  * Restore the saved 256 bytes of config space, command register last so
- * memory/IO decode and bus mastering come back only after the BARs and
- * capabilities hold their pre-reset values. Read-only registers ignore
- * the writes; status-register RW1C bits at worst clear stale status.
+ * memory/IO decode comes back only after the BARs and capabilities hold
+ * their pre-reset values. Bus mastering comes back with the window to
+ * host memory (TtWindSysmemArm). Read-only registers ignore the writes;
+ * status-register RW1C bits at worst clear stale status.
  */
 static BOOLEAN
 TtWindResetRestoreConfig(
@@ -180,7 +181,8 @@ TtWindResetRestoreConfig(
     }
 
     {
-        UINT32 cmdStatus = Saved[TTWIND_PCI_CFG_COMMAND / 4];
+        UINT32 cmdStatus = Saved[TTWIND_PCI_CFG_COMMAND / 4] &
+                           ~(UINT32)TTWIND_PCI_CMD_BUS_MASTER;
 
         if (!TtWindCfgWrite(Ctx, TTWIND_PCI_CFG_COMMAND, &cmdStatus,
                             sizeof(cmdStatus))) {
@@ -214,8 +216,9 @@ TtWindResetRestoreConfig(
  * Ordering matters: the RESTRICT flag goes up BEFORE the arm writes,
  * so from the instant the chip can drop off the bus, no driver path
  * will issue an MMIO access (see the file header for the incident this
- * prevents). ArcLock is held so an in-flight SelfManagedIo power
- * transition finishes its mailbox traffic before we arm.
+ * prevents). ArcLock is held so that a start of the firmware that is
+ * under way (arc.c TtWindArcBringUp) finishes its mailbox traffic before
+ * we arm.
  */
 NTSTATUS
 TtWindIoctlResetDevice(
@@ -264,8 +267,8 @@ TtWindIoctlResetDevice(
     }
 
     /*
-     * ArcLock: wait out any in-flight kernel mailbox use (a racing
-     * SelfManagedIo transition - ioctls are behind us on the sequential
+     * ArcLock: wait out any in-flight kernel mailbox use (the timer that
+     * waits for the firmware - ioctls are behind us on the sequential
      * queue) so its MMIO completes while the device is still up, and
      * serialize NeedsHwInit/SavedConfig against arc.c's readers.
      */

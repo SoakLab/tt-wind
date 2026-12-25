@@ -343,7 +343,7 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * only the ioctls that do not need the hardware; every other
      * ioctl fails with STATUS_REINITIALIZATION_NEEDED BEFORE touching
      * hardware, and the ARC mailbox path (arc.c, which also serves the
-     * SelfManagedIo power callbacks) refuses likewise under ArcLock.
+     * start and the stop of the device) refuses likewise under ArcLock.
      * A PnP start of the device clears it.
      *
      * Why MMIO is forbidden while restricted (incident 2026-08-30):
@@ -414,7 +414,7 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     /*
      * Shared mapping/TLB state, guarded by StateLock (all users run at
      * PASSIVE_LEVEL: sequential-queue ioctl handlers, the direct path of
-     * CONFIGURE_TLB, file cleanup, and ReleaseHardware).
+     * CONFIGURE_TLB, file cleanup, D0Exit, and ReleaseHardware).
      *
      * TlbGateOpen lets CONFIGURE_TLB run on the caller's own thread
      * instead of waiting in the queue (tlb.c TtWindConfigureTlbDirect).
@@ -445,9 +445,15 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_DEVICE_CONTEXT, TtWindGetDeviceContext
  * the dispatcher (queue.c) fails all their ioctls with
  * STATUS_DEVICE_REMOVED so no stale handle can touch the device across
  * a reset. The resetting handle itself is moved to the new generation.
+ *
+ * Closed is set by EvtFileCleanup, under StateLock. Another thread can
+ * close a handle while a request on it is still at work; that request
+ * must not leave a mapping or a window behind, because nobody would clean
+ * it up.
  */
 typedef struct _TTWIND_FILE_CONTEXT {
-    UINT64 ResetGeneration;
+    UINT64  ResetGeneration;
+    BOOLEAN Closed;
 } TTWIND_FILE_CONTEXT, *PTTWIND_FILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_FILE_CONTEXT, TtWindGetFileContext)
@@ -473,8 +479,8 @@ BOOLEAN TtWindCfgWrite(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ ULONG Offset,
 BOOLEAN TtWindDevicePresent(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 UINT32 TtWindPciBarNumber(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
                           _In_ UINT64 BusAddress);
-VOID TtWindPciEnable(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
-VOID TtWindPciDisable(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+VOID TtWindPciSetup(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+VOID TtWindPciBusMaster(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ BOOLEAN On);
 NTSTATUS TtWindIoctlLinkStatus(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                                _Out_ size_t *BytesWritten);
 
@@ -487,6 +493,9 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL TtWindEvtIoDeviceControl;
 NTSTATUS TtWindMappingInitDevice(_In_ WDFDEVICE Device);
 EVT_WDF_FILE_CLEANUP TtWindEvtFileCleanup;
 VOID TtWindRevokeAllMappings(_In_ WDFDEVICE Device);
+VOID TtWindRevokeCardViews(_In_ WDFDEVICE Device);
+NTSTATUS TtWindRecordMapping(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
+                             _In_ PTTWIND_USER_MAPPING Mapping);
 NTSTATUS TtWindIoctlMapBar(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                            _Out_ size_t *BytesWritten);
 NTSTATUS TtWindIoctlUnmapBar(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request);

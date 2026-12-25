@@ -196,6 +196,10 @@ TtWindUpdateTlbGate(
     WdfWaitLockAcquire(Ctx->StateLock, NULL);
     Ctx->TlbGateOpen = !Ctx->NeedsHwInit && !Ctx->FirmwarePending &&
                        !Ctx->Stopping && Ctx->TlbRegs != NULL;
+    if (!Ctx->TlbGateOpen) {
+        /* The card can lose its registers before the gate opens again. */
+        Ctx->TlbStridedClear = 0;
+    }
     WdfWaitLockRelease(Ctx->StateLock);
 }
 
@@ -304,6 +308,11 @@ TtWindIoctlAllocateTlb(
     }
 
     WdfWaitLockAcquire(ctx->StateLock, NULL);
+    if (TtWindGetFileContext(fileObject)->Closed) {
+        /* Nobody would free the window again. */
+        WdfWaitLockRelease(ctx->StateLock);
+        return STATUS_FILE_CLOSED;
+    }
     id = RtlFindClearBitsAndSet(&ctx->TlbBitmap, 1, 0);
     if (id != 0xFFFFFFFF) {
         NT_ASSERT(ctx->TlbOwner[id] == NULL);

@@ -365,9 +365,10 @@ TtWindEvtDeviceD0Entry(
     UNREFERENCED_PARAMETER(PreviousState);
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    TtWindPciBusMaster(ctx, FALSE); /* until TtWindSysmemArm */
     ctx->Stopping = FALSE;
     if (!ctx->NeedsHwInit) {
-        TtWindPciEnable(ctx);
+        TtWindPciSetup(ctx);
         TtWindArcExpectFirmware(ctx);
     }
     WdfWaitLockRelease(ctx->ArcLock);
@@ -377,14 +378,9 @@ TtWindEvtDeviceD0Entry(
 
 /*
  * TtWindEvtDeviceD0Exit - the card is about to lose its power or its
- * driver, and ReleaseHardware will give the sysmem buffer back to
- * Windows after this. From here on the card must not write into that
- * memory any more, so close its window to host memory and then take away
- * its right to use the bus (tt-kmd does both when it lets go of a card).
- *
- * The queue is stopped and SelfManagedIoSuspend is done. After a
- * surprise removal the card is gone, and both calls see that for
- * themselves.
+ * driver. SelfManagedIoSuspend is done and the queue is stopped, so no
+ * request is at work any more. After a surprise removal the card is gone;
+ * everything below sees that for itself.
  */
 NTSTATUS
 TtWindEvtDeviceD0Exit(
@@ -392,10 +388,29 @@ TtWindEvtDeviceD0Exit(
     _In_ WDF_POWER_DEVICE_STATE TargetState
     )
 {
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+
     UNREFERENCED_PARAMETER(TargetState);
 
+    /*
+     * Wait for a callback that is running; Stopping makes it the last one.
+     * RESET_DEVICE waits for the timer too, and KMDF does not allow two of
+     * these at a time. That is why this one waits until the queue has
+     * stopped.
+     */
+    (VOID)WdfTimerStop(ctx->FirmwareTimer, TRUE);
+
+    /*
+     * Windows does not promise to stop programs before a device goes to
+     * sleep, and an access to a tile without power can hang the PC. So
+     * first take the card away from the programs that have a view of it;
+     * they get an access violation if they go on.
+     */
+    TtWindRevokeCardViews(Device);
+    TtWindArcPowerDown(Device);
+
+    /* ReleaseHardware may give the sysmem buffer back to Windows next. */
     TtWindSysmemDisarm(Device);
-    TtWindPciDisable(TtWindGetDeviceContext(Device));
 
     return STATUS_SUCCESS;
 }
@@ -425,9 +440,9 @@ TtWindEvtDeviceReleaseHardware(
 
     /*
      * The ARC mailbox path checks KernelTlb/TlbRegs under ArcLock; the
-     * SelfManagedIoSuspend power-down and queue purge have already
-     * happened, so nothing can be mid-exchange, but take the lock so
-     * the pointers never change under a reader.
+     * queue purge and the power-down in D0Exit have already happened,
+     * so nothing can be mid-exchange, but take the lock so the pointers
+     * never change under a reader.
      */
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     if (ctx->KernelTlb != NULL) {

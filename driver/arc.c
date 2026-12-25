@@ -1210,10 +1210,12 @@ TtWindEvtFirmwareTimer(
  * runs strictly after D0Entry with the device fully powered and started,
  * (b) runs at PASSIVE_LEVEL exactly once per start, and (c) has
  * symmetric Suspend/Restart counterparts that bracket every later stop,
- * rebalance, and system sleep - giving the A3/A0 messages a matching
- * hook on each side. PrepareHardware has no paired "hardware still
- * reachable" stop-side callback (ReleaseHardware can run after the
- * device is already gone), and a failure there would fail device start.
+ * rebalance, and system sleep. A failure in PrepareHardware would fail
+ * the device start.
+ *
+ * Suspend only ends the waiting. It runs while the queue still works on
+ * a request, and while programs still have views of the card. The
+ * messages that turn the power down go out in D0Exit, after both.
  *
  * Usually the PC's own start-up has taken long enough and the firmware
  * is ready at the first look. When it is not, the timer goes on looking,
@@ -1258,16 +1260,11 @@ TtWindEvtDeviceSelfManagedIoSuspend(
     TtWindUpdateTlbGate(ctx);
     WdfWaitLockRelease(ctx->ArcLock);
 
-    /* Waits for a callback that is running; Stopping makes it end. */
-    (VOID)WdfTimerStop(ctx->FirmwareTimer, TRUE);
-
     /*
-     * Sysmem first (flag only, no MMIO): stop advertising it until
-     * Restart re-arms it. D0Exit closes the card's window to it.
+     * Flag only, no MMIO: stop advertising sysmem until Restart re-arms
+     * it. D0Exit takes it away from the card.
      */
     TtWindSysmemInvalidate(Device);
-
-    TtWindArcPowerDown(Device);
     return STATUS_SUCCESS;
 }
 
@@ -1277,6 +1274,10 @@ TtWindEvtDeviceSelfManagedIoSuspend(
  * "one message at a time" semantics for free; the raw response
  * (firmware status included) is passed through uninterpreted, matching
  * tt-kmd's SMC_MSG POLL contract.
+ *
+ * Unlike tt-kmd it does not pass on a reset. The card would leave the
+ * bus while the driver reads it to wait for the answer, which can stall
+ * a CPU for good (see reset.c). RESET_DEVICE sends the same message.
  */
 NTSTATUS
 TtWindIoctlSmcMsg(
@@ -1307,6 +1308,9 @@ TtWindIoctlSmcMsg(
     msg.Header = in->Message[0];
     for (i = 0; i < 7; i++) {
         msg.Payload[i] = in->Message[i + 1];
+    }
+    if ((msg.Header & 0xFFu) == TTWIND_ARC_MSG_TRIGGER_RESET) {
+        return STATUS_NOT_SUPPORTED;
     }
 
     status = TtWindArcMsgSendSync(Device, &msg);

@@ -50,10 +50,11 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Identity | `GET_DEVICE_INFO`, sysfs | `GET_DEVICE_INFO`; the PCI domain is always 0 |
 | PCIe link | sysfs | `LINK_STATUS` |
 | BARs | `QUERY_MAPPINGS`, then `mmap` | `MAP_BAR`, `UNMAP_BAR`; at most 8 MiB per call |
+| Mappings of the card when the PC sleeps | kept; Linux freezes the programs first | taken away, because Windows lets the programs run on; a program maps again after the sleep |
 | TLB windows | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `mmap`, `FREE_TLB`; 2 MiB and 4 GiB | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `MAP_TLB`, `FREE_TLB`; 2 MiB |
 | Aiming a window quickly | tt-umd writes the registers itself, through BAR0 | `CONFIGURE_TLB` runs on the caller's thread, not in the queue |
 | Host memory for the card | `PIN_PAGES`, `UNPIN_PAGES`, `ALLOCATE_DMA_BUF`, `FREE_DMA_BUF` | one buffer of up to 1 GiB: `QUERY_SYSMEM`, `MAP_SYSMEM` |
-| Firmware messages | `SMC_MSG`: post, poll, abandon | `SMC_MSG`: one call, which waits up to a second for its own reply |
+| Firmware messages | `SMC_MSG`: post, poll, abandon | `SMC_MSG`: one call, which waits up to a second for its own reply; the reset message (0x56) only through `RESET_DEVICE` |
 | Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back |
 | Power | `SET_POWER_STATE`, added up over all open handles | always what tt-kmd sends for a handle that asks for nothing: everything on except the highest AI clock, which programs ask the firmware for |
 | Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |

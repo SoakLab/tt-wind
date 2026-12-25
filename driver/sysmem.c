@@ -2,9 +2,9 @@
 /*
  * sysmem.c - host system memory (sysmem) for tt-wind.
  *
- * Changed in the p150 fork, 2026-12-26: the card's window to the buffer
- * is closed before the buffer goes back to Windows, and a card that is
- * off the bus is left alone.
+ * Changed in the p150 fork, 2026-12-26: the card can reach host memory
+ * only while its window leads to the buffer, a card that is off the bus
+ * is left alone, and MAP_SYSMEM returns the length.
  *
  * Sysmem gives the Blackhole device DMA access to one large host buffer
  * - the backing store for tt-metal's command queue. Three pieces:
@@ -13,9 +13,9 @@
  *    physically contiguous, CACHED buffer - 1 GiB, falling back to
  *    512 MiB then 256 MiB - below the chip's 58-bit DMA reach,
  *    preferring the device's NUMA node, zeroed, kept for the device's
- *    started lifetime (freed at ReleaseHardware, after D0Exit has
- *    closed the card's window to it: TtWindSysmemDisarm). Contiguity is
- *    what lets a single iATU region (and a single user view) cover it.
+ *    started lifetime (freed at ReleaseHardware, after D0Exit has taken
+ *    it away from the card: TtWindSysmemDisarm). Contiguity is what
+ *    lets a single iATU region (and a single user view) cover it.
  *
  * 2. iATU programming + loopback verification (TtWindSysmemArm):
  *    outbound iATU region 0 of the PCIe controller (reached through
@@ -424,6 +424,7 @@ TtWindSysmemArm(
     if (!NT_SUCCESS(status)) {
         goto record;
     }
+    TtWindPciBusMaster(ctx, TRUE); /* only now, see pci.c */
 
     ctx->SysmemStage = TTWIND_SYSMEM_STAGE_LOOPBACK;
     status = TtWindSysmemLoopbackVerify(ctx);
@@ -449,13 +450,17 @@ out:
 }
 
 /*
- * TtWindSysmemDisarm - close the card's window to the buffer (disable
- * outbound iATU region 0). Called from D0Exit: when ReleaseHardware
- * frees the buffer after that, nothing on the card can write into memory
- * that belongs to somebody else by then.
+ * TtWindSysmemDisarm - take host memory away from the card: first its
+ * right to use the bus, then its window to the buffer. In this order,
+ * because without a window addresses go out unchanged (see pci.c).
  *
- * Skipped while restricted (the reset clears the iATU anyway) and when
- * the card is off the bus.
+ * Called from D0Exit: when ReleaseHardware frees the buffer after that,
+ * nothing on the card can write into memory that belongs to somebody else
+ * by then.
+ *
+ * The window stays open while restricted, because it can only be closed
+ * through a BAR. That does no harm: the card does not get the bus back
+ * before TtWindSysmemArm has set the window anew.
  */
 VOID
 TtWindSysmemDisarm(
@@ -466,6 +471,7 @@ TtWindSysmemDisarm(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     ctx->SysmemVerified = FALSE;
+    TtWindPciBusMaster(ctx, FALSE);
     if (!ctx->NeedsHwInit && ctx->OutboundIatu[0].Enabled &&
         TtWindDevicePresent(ctx)) {
         (VOID)TtWindIatuProgramOutbound(ctx, 0, 0, 0, 0);
@@ -475,8 +481,7 @@ TtWindSysmemDisarm(
 
 /*
  * TtWindSysmemInvalidate - mark sysmem unavailable (no MMIO). Called
- * from SelfManagedIoSuspend before the power-down; the matching
- * Restart re-arms.
+ * from SelfManagedIoSuspend; the matching Restart re-arms.
  */
 VOID
 TtWindSysmemInvalidate(
@@ -702,6 +707,8 @@ TtWindIoctlMapSysmem(
     TTWIND_MAP_SYSMEM_OUT *out;
     PTTWIND_USER_MAPPING mapping;
     PEPROCESS process;
+    PVOID userVa;
+    UINT64 length;
     BOOLEAN available;
     NTSTATUS status;
 
@@ -777,13 +784,15 @@ TtWindIoctlMapSysmem(
     mapping->Length = (SIZE_T)in->Length;
     mapping->TlbId = -1;
 
-    WdfWaitLockAcquire(ctx->StateLock, NULL);
-    InsertTailList(&ctx->MappingList, &mapping->ListEntry);
-    WdfWaitLockRelease(ctx->StateLock);
+    userVa = mapping->UserVa;
+    status = TtWindRecordMapping(ctx, mapping);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
 
-    RtlZeroMemory(out, sizeof(*out));
-    out->UserVa = (unsigned __int64)(ULONG_PTR)mapping->UserVa;
-    out->Length = in->Length;
+    length = in->Length; /* in and out are the same memory */
+    out->UserVa = (unsigned __int64)(ULONG_PTR)userVa;
+    out->Length = length;
     *BytesWritten = sizeof(*out);
     return STATUS_SUCCESS;
 }

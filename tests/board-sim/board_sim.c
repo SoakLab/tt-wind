@@ -20,10 +20,11 @@
  *       how long the firmware may take
  *
  * It also checks rules that hold at every moment, whatever is being tested:
- * no BAR access while the card is off the bus or on its way there, no host
- * memory freed while the card can still write to it, no TLB window set in a
- * way the documents warn about, no lock taken in the wrong order or left
- * behind, nothing leaked.
+ * no BAR access while the card is off the bus or on its way there, nothing
+ * within the card's reach on the PC but the driver's buffer, no program with
+ * a view of a card without power, no TLB window set in a way the documents
+ * warn about, no lock taken in the wrong order or left behind, nothing
+ * leaked.
  *
  * Time is virtual. Register accesses, stalls and sleeps move it on, and a
  * sleep lasts until a clock tick, as in Windows.
@@ -62,7 +63,7 @@ int SimVerbose;
 #define BAR4_SIZE 0x800000000ull /* 32 GiB */
 #define BUS(phys) ((phys) - 0x8000000000ull) /* bus address of a BAR */
 
-#define HOST_PHYS 0x300000000ull /* where the host buffer sits */
+#define HOST_PHYS 0x300000000ull /* where the first host buffer sits */
 #define HOST_SIZE 0x10000000ull  /* 256 MiB, the driver's last fallback */
 
 #define CSM           0x10000000u /* ARC memory holding the message queue */
@@ -99,6 +100,7 @@ static struct {
     UINT64  ResetAt;          /* a triggered reset takes effect; 0 = none  */
     UINT32  Resets;
     BOOLEAN HungAfterReset;
+    BOOLEAN IgnoresReset;
 
     UINT8   Config[256];
     UINT32  TimerTarget;      /* config 0x934 */
@@ -191,7 +193,8 @@ static void ConfigByWindows(void)
     for (i = 0; i < 3; i++) {
         *(UINT64 *)&Card.Config[0x10 + i * 8] = bars[i] | 0xC;
     }
-    *(UINT16 *)&Card.Config[COMMAND] = 0x0002;        /* memory decode */
+    /* Memory decode, and maybe bus mastering: assume the worse. */
+    *(UINT16 *)&Card.Config[COMMAND] = 0x0006;
     *(UINT16 *)&Card.Config[DEVICE_CONTROL] = 0x215F; /* reads of 512  */
 }
 
@@ -223,8 +226,31 @@ static BOOLEAN OffBus(void)
 static void TriggerReset(void)
 {
     CHECK(Card.ResetAt == 0);
+    if (Card.IgnoresReset) {
+        return;
+    }
     Card.ResetAt = Card.Now + 150 * MS;
     Card.PowerOnAt = Card.ResetAt + 400 * MS;
+}
+
+static PUCHAR HostVa;            /* the driver's buffer in host memory */
+static UINT64 HostPhys;          /* every new one sits somewhere else  */
+static int CardViews, HostViews; /* what programs have mapped          */
+
+/*
+ * While the card may use the bus, whatever it sends has to end up in the
+ * driver's buffer. Addresses that match no window of the outbound iATU go
+ * out unchanged, so without the window it would write to other memory.
+ */
+static void CheckReach(void)
+{
+    const UINT32 *r = Card.Iatu; /* outbound region 0 */
+
+    if (Config16(COMMAND) & 4) {
+        CHECK(HostVa != NULL && (r[1] >> 31) && r[2] == 0 && r[3] == 0);
+        CHECK(r[4] == HOST_SIZE - 1 && r[8] == 0);
+        CHECK((r[5] | ((UINT64)r[6] << 32)) == HostPhys);
+    }
 }
 
 static void ConfigWrite(UINT32 Offset, UINT8 Value)
@@ -280,6 +306,7 @@ static ULONG SetBusData(PVOID Context, ULONG Space, PVOID Buffer,
         for (i = 0; i < Length; i++) {
             ConfigWrite(Offset + i, ((PUCHAR)Buffer)[i]);
         }
+        CheckReach();
     }
     return Length;
 }
@@ -335,6 +362,9 @@ static void RunFirmware(BOOLEAN Doorbell)
         if (Card.MessageCount < ARRAYSIZE(Card.Messages)) {
             Card.Messages[Card.MessageCount++] = Card.Request[0];
         }
+        if (Card.Request[0] == 0xA3) {
+            CHECK(CardViews == 0); /* the power goes next */
+        }
         if (Card.Request[0] == 0x56) {
             /* TRIGGER_RESET; 3 = the chip and the board controller. */
             CHECK(Card.Request[1] == 3 && Card.Board.X == P150_X);
@@ -365,7 +395,6 @@ static void ArcRegister(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
 
 /* --- Card: memory ---------------------------------------------------------------- */
 
-static PUCHAR HostVa;
 static struct { PUCHAR Va; UINT64 Phys; SIZE_T Length; } Maps[8];
 
 /* A device access to host memory, through the outbound iATU. */
@@ -382,10 +411,10 @@ static void HostAccess(UINT64 Address, BOOLEAN Write, UINT32 *Value)
         UINT64 phys = Address - base + target;
 
         if ((r[1] >> 31) && Address >= base && Address <= limit) {
-            if (Write || phys < HOST_PHYS || phys + 4 > HOST_PHYS + HOST_SIZE) {
+            if (Write || phys < HostPhys || phys + 4 > HostPhys + HOST_SIZE) {
                 break;
             }
-            *Value = *(UINT32 *)(HostVa + (phys - HOST_PHYS));
+            *Value = *(UINT32 *)(HostVa + (phys - HostPhys));
             return;
         }
     }
@@ -517,6 +546,7 @@ static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
         i = (UINT32)(phys - BAR2_PHYS - 0x1000) / 4;
         if (Write) {
             Card.Iatu[i] = *Value;
+            CheckReach();
         } else {
             *Value = Card.Iatu[i];
         }
@@ -533,11 +563,29 @@ static struct SIM_LOCK Locks[2];
 static struct SIM_TIMER Timer;
 static struct SIM_QUEUE Queue;
 static BOOLEAN QueueRunning;
+static BOOLEAN QueueBusy;  /* a request from the queue is at work */
 static WDFREQUEST Waiting; /* arrived while the queue was stopped */
-static int PoolBlocks, Mdls, UserViews;
+static int PoolBlocks, Mdls;
 static UINT64 LastUserPhys;
 static MEMORY_CACHING_TYPE LastUserCache;
-static void (*SleepHook)(void); /* what another thread does meanwhile */
+
+/*
+ * What another thread does while the driver works on a request, and at
+ * which of the places that call OtherThreads: 0 is the next one.
+ */
+static void (*Meanwhile)(void);
+static UINT32 MeanwhileAfter;
+
+static void OtherThreads(void)
+{
+    void (*act)(void) = Meanwhile;
+
+    if (act != NULL && !Locks[0].Held && !Locks[1].Held &&
+        MeanwhileAfter-- == 0) {
+        Meanwhile = NULL;
+        act();
+    }
+}
 
 ULONG READ_REGISTER_ULONG(volatile ULONG *Register)
 {
@@ -606,14 +654,9 @@ ULONG64 KeQueryInterruptTime(VOID)
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable,
                                 PLARGE_INTEGER Interval)
 {
-    void (*hook)(void) = SleepHook;
-
     CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart < 0);
     Card.Now = (Card.Now - Interval->QuadPart + TICK - 1) / TICK * TICK;
-    if (hook != NULL && !Locks[0].Held && !Locks[1].Held) {
-        SleepHook = NULL;
-        hook();
-    }
+    OtherThreads();
     return STATUS_SUCCESS;
 }
 
@@ -637,6 +680,7 @@ PVOID MmAllocateContiguousMemorySpecifyCacheNode(
     CHECK(HostVa == NULL);
     HostVa = VirtualAlloc(NULL, Bytes, MEM_RESERVE | MEM_COMMIT,
                           PAGE_READWRITE);
+    HostPhys = HostPhys == 0 ? HOST_PHYS : HostPhys + HOST_SIZE;
     return HostVa;
 }
 
@@ -647,14 +691,17 @@ VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes,
 
     CHECK(Va == HostVa && Bytes == HOST_SIZE && CacheType == MmCached);
 
-    /* From here on this memory belongs to somebody else. */
+    /*
+     * From here on this memory belongs to somebody else. A window can
+     * stay open only after a reset that has not come (yet).
+     */
     if (!OffBus()) {
         CHECK((Config16(COMMAND) & 4) == 0);
-        for (n = 0; n < 16 && Card.ResetAt == 0; n++) {
+        for (n = 0; n < 16 && !Ctx->NeedsHwInit; n++) {
             CHECK((Card.Iatu[n * 0x200 / 4 + 1] >> 31) == 0);
         }
     }
-    CHECK(UserViews == 0);
+    CHECK(CardViews == 0 && HostViews == 0);
     VirtualFree(Va, 0, MEM_RELEASE);
     HostVa = NULL;
 }
@@ -663,7 +710,7 @@ PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID Va)
 {
     PHYSICAL_ADDRESS phys;
 
-    phys.QuadPart = HOST_PHYS + ((PUCHAR)Va - HostVa);
+    phys.QuadPart = HostPhys + ((PUCHAR)Va - HostVa);
     return phys;
 }
 
@@ -716,15 +763,26 @@ PVOID MmMapLockedPagesSpecifyCache(PMDL Mdl, KPROCESSOR_MODE Mode,
     CHECK(Priority & MdlMappingNoExecute);
     LastUserPhys = (UINT64)Mdl->Pfns[0] << PAGE_SHIFT;
     LastUserCache = CacheType;
-    UserViews++;
+    CardViews++;
     next += 0x1000000;
+    OtherThreads();
     return (PVOID)next;
+}
+
+/*
+ * With the queue stopped it is the driver that takes a view away, not its
+ * owner. The lock then keeps the owner from exiting in the middle of it.
+ */
+static void CheckOwnerStays(void)
+{
+    CHECK(QueueRunning || Ctx->StateLock->Held);
 }
 
 VOID MmUnmapLockedPages(PVOID Va, PMDL Mdl)
 {
     CHECK(Va != NULL && Mdl != NULL);
-    UserViews--;
+    CheckOwnerStays();
+    CardViews--;
 }
 
 NTSTATUS ZwOpenSection(PHANDLE Section, ACCESS_MASK Access,
@@ -744,12 +802,13 @@ NTSTATUS ZwMapViewOfSection(HANDLE Section, HANDLE Process, PVOID *Base,
     CHECK(Section == (HANDLE)(ULONG_PTR)0x44 && Process == ZwCurrentProcess());
     CHECK(ZeroBits == 0 && Inherit == ViewUnmap && Type == 0);
     CHECK(Protect == PAGE_READWRITE && (Offset->QuadPart & 0xFFFF) == 0);
-    CHECK((UINT64)Offset->QuadPart >= HOST_PHYS);
-    CHECK((UINT64)Offset->QuadPart + *Size <= HOST_PHYS + HOST_SIZE);
+    CHECK((UINT64)Offset->QuadPart >= HostPhys);
+    CHECK((UINT64)Offset->QuadPart + *Size <= HostPhys + HOST_SIZE);
     LastUserPhys = (UINT64)Offset->QuadPart;
     LastUserCache = MmCached;
-    UserViews++;
+    HostViews++;
     *Base = (PVOID)(ULONG_PTR)0x7000000000;
+    OtherThreads();
     return STATUS_SUCCESS;
 }
 
@@ -757,7 +816,8 @@ NTSTATUS ZwUnmapViewOfSection(HANDLE Process, PVOID Base)
 {
     CHECK(Process == ZwCurrentProcess());
     CHECK(Base == (PVOID)(ULONG_PTR)0x7000000000);
-    UserViews--;
+    CheckOwnerStays();
+    HostViews--;
     return STATUS_SUCCESS;
 }
 
@@ -878,8 +938,13 @@ BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN Wait)
 {
     BOOLEAN was = t->Armed;
 
-    /* Waiting for a callback that waits for this lock never ends. */
+    /*
+     * Waiting for a callback that waits for this lock never ends, and
+     * only one thread at a time may wait: a request does it, so the stop
+     * of the device must not before the queue has stopped.
+     */
     CHECK(!Wait || (!Locks[0].Held && !Locks[1].Held));
+    CHECK(!Wait || QueueBusy || !QueueRunning);
     t->Armed = FALSE;
     return was;
 }
@@ -947,8 +1012,10 @@ NTSTATUS WdfDeviceEnqueueRequest(WDFDEVICE d, WDFREQUEST Request)
         Waiting = Request;
         return STATUS_SUCCESS;
     }
+    QueueBusy = TRUE;
     Queue.EvtIoDeviceControl(&Queue, Request, Request->OutLength,
                              Request->InLength, Request->Code);
+    QueueBusy = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -971,6 +1038,7 @@ NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST Request, size_t Minimum,
                                         PVOID *Buffer, size_t *Length)
 {
     CHECK(Length == NULL);
+    OtherThreads();
     *Buffer = Request->Buffer;
     return Request->OutLength < Minimum ? STATUS_BUFFER_TOO_SMALL
                                         : STATUS_SUCCESS;
@@ -1094,20 +1162,32 @@ static void PowerUp(BOOLEAN FirstTime)
     CHECK(Card.Now - before < 1000 * MS); /* Windows waits for this */
 }
 
-static void PowerDown(void)
+static void Suspend(void)
 {
     CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoSuspend(Device)));
-    Quiet();
-    CHECK(!Timer.Armed);
+}
+
+static void PowerOff(void)
+{
     QueueRunning = FALSE;
     CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Exit(Device, WdfPowerDeviceD3)));
     Quiet();
+    CHECK(!Timer.Armed && CardViews == 0);
+    CHECK(OffBus() || (Config16(COMMAND) & 4) == 0);
+}
+
+static void PowerDown(void)
+{
+    Suspend();
+    Quiet();
+    PowerOff();
 }
 
 static void Open(WDFFILEOBJECT File)
 {
     struct SIM_REQUEST request = { 0 };
 
+    memset(File, 0, sizeof(TTWIND_FILE_CONTEXT)); /* as KMDF does */
     FileConfig.EvtDeviceFileCreate(Device, &request, File);
     CHECK(request.Completed == 1 && request.Status == STATUS_SUCCESS);
 }
@@ -1118,6 +1198,8 @@ static void Close(WDFFILEOBJECT File)
     Quiet();
 }
 
+static void CloseA(void) { Close(A); }
+
 static void Start(const BOARD *Board)
 {
     Install(Board);
@@ -1125,6 +1207,17 @@ static void Start(const BOARD *Board)
     PowerUp(TRUE);
     Open(A);
     Open(B);
+}
+
+/* Windows stops the device and starts it again, with a new buffer. */
+static void Restart(void)
+{
+    PowerDown();
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(Device, &Translated)));
+    Quiet();
+    ConfigByWindows();
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(FALSE);
 }
 
 /* Remove the driver, and see that nothing of it is left. */
@@ -1141,7 +1234,7 @@ static void Stop(void)
         CHECK(Maps[i].Va == NULL);
     }
     CHECK(HostVa == NULL && !Timer.Armed);
-    CHECK(PoolBlocks == 0 && Mdls == 0 && UserViews == 0);
+    CHECK(PoolBlocks == 0 && Mdls == 0 && CardViews == 0 && HostViews == 0);
     CHECK(Card.ReservedHits == 0);
     free(Ctx);
 }
@@ -1226,6 +1319,29 @@ static NTSTATUS MapBar(WDFFILEOBJECT File, UINT32 Bar, UINT64 Offset,
     NTSTATUS status = Ioctl(File, IOCTL_TTWIND_MAP_BAR, &in, sizeof(in), &out,
                             sizeof(out));
 
+    *UserVa = out.UserVa;
+    return status;
+}
+
+static NTSTATUS MapTlb(WDFFILEOBJECT File, UINT32 TlbId, UINT64 *UserVa)
+{
+    TTWIND_MAP_TLB_IN in = { TlbId, TTWIND_CACHE_UC };
+    TTWIND_MAP_TLB_OUT out;
+    NTSTATUS status = Ioctl(File, IOCTL_TTWIND_MAP_TLB, &in, sizeof(in), &out,
+                            sizeof(out));
+
+    *UserVa = out.UserVa;
+    return status;
+}
+
+static NTSTATUS MapSysmem(WDFFILEOBJECT File, UINT64 Offset, UINT64 *UserVa)
+{
+    TTWIND_MAP_SYSMEM_IN in = { Offset, 0x3000 };
+    TTWIND_MAP_SYSMEM_OUT out;
+    NTSTATUS status = Ioctl(File, IOCTL_TTWIND_MAP_SYSMEM, &in, sizeof(in),
+                            &out, sizeof(out));
+
+    CHECK(!NT_SUCCESS(status) || out.Length == 0x3000);
     *UserVa = out.UserVa;
     return status;
 }
@@ -1547,12 +1663,17 @@ static void TestPulledOut(void)
 static void TestSleep(void)
 {
     struct SIM_REQUEST late = { IOCTL_TTWIND_CONFIGURE_TLB, A };
+    UINT64 bar, window, host;
     UINT32 accesses, id;
 
     Start(&P150);
     CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS);
+    CHECK(MapTlb(A, id, &window) == STATUS_SUCCESS);
+    CHECK(MapBar(B, 4, 0, &bar) == STATUS_SUCCESS);
+    CHECK(MapSysmem(B, 0, &host) == STATUS_SUCCESS);
     PowerDown();
-    CHECK((Config16(COMMAND) & 4) == 0);
+    CHECK(HostViews == 1); /* the PC's own memory is still there */
 
     /* Its own window, but the card has no power. */
     accesses = Card.Accesses;
@@ -1572,13 +1693,15 @@ static void TestSleep(void)
     CheckRefused(STATUS_DEVICE_NOT_READY);
     Advance(2000);
     CheckUp(TRUE);
-    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS); /* A kept its window */
+    /* A kept its window, but not what was in it, and not the view. */
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS);
+    CHECK(Card.Tlb[STRIDED + id] == 0);
+    CHECK(Unmap(A, window) == STATUS_NOT_FOUND);
+    CHECK(Unmap(B, bar) == STATUS_NOT_FOUND);
+    CHECK(Unmap(B, host) == STATUS_SUCCESS);
+    CHECK(MapTlb(A, id, &window) == STATUS_SUCCESS);
 
-    /* Stopped and started again by PnP, with new resources. */
-    PowerDown();
-    CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(Device, &Translated)));
-    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
-    PowerUp(FALSE);
+    Restart();
     CheckUp(TRUE);
     Stop();
 }
@@ -1591,8 +1714,6 @@ static void TestBars(void)
     };
     BOARD board = P150;
     TTWIND_DEVICE_INFO_OUT info;
-    TTWIND_MAP_SYSMEM_IN in = { 0x12000, 0x3000 };
-    TTWIND_MAP_SYSMEM_OUT out;
     UINT64 va;
     UINT32 i;
 
@@ -1618,11 +1739,9 @@ static void TestBars(void)
         CHECK(MapBar(A, 6, 0, &va) == STATUS_INVALID_PARAMETER);
         CHECK(MapBar(A, 2, BAR2_SIZE - 0x1000, &va) == STATUS_INVALID_PARAMETER);
 
-        CHECK(Ioctl(A, IOCTL_TTWIND_MAP_SYSMEM, &in, sizeof(in), &out,
-                    sizeof(out)) == STATUS_SUCCESS);
-        CHECK(LastUserPhys == HOST_PHYS + 0x10000);
-        CHECK((out.UserVa & 0xFFFF) == 0x2000);
-        CHECK(UserViews == 1); /* left for Stop to take away */
+        CHECK(MapSysmem(A, 0x12000, &va) == STATUS_SUCCESS);
+        CHECK(LastUserPhys == HostPhys + 0x10000 && (va & 0xFFFF) == 0x2000);
+        CHECK(HostViews == 1); /* left for Stop to take away */
         Stop();
     }
 }
@@ -1826,20 +1945,15 @@ static void TestResetCanceled(void)
     Stop();
 }
 
-static void SuspendMeanwhile(void)
-{
-    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoSuspend(Device)));
-}
-
 static void TestResetThenSleep(void)
 {
     ResetUntilBack(&P150);
     Open(B);
-    SleepHook = SuspendMeanwhile;
+    Meanwhile = Suspend;
+    MeanwhileAfter = 0;
     CHECK(PostReset(A) == STATUS_DEVICE_NOT_READY);
     CHECK(LastTook < 2000 * MS);
-    QueueRunning = FALSE;
-    CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Exit(Device, WdfPowerDeviceD3)));
+    PowerOff();
     Advance(1000);
     ChipReset();
     ConfigByWindows();
@@ -1864,6 +1978,70 @@ static void TestResetHangs(void)
     Stop();
 }
 
+/* The card still has its window to the old buffer when it starts again. */
+static void TestResetNeverComes(void)
+{
+    Start(&P100);
+    Card.IgnoresReset = TRUE;
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    Advance(2000);
+    CHECK(PostReset(A) == STATUS_DEVICE_BUSY);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    Restart();
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* One thread closes a handle while a request of another one is at work. */
+static void TestClosedMeanwhile(void)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    UINT32 id = 0, closed = 0, i;
+    UINT64 va;
+
+    Start(&P150);
+    for (i = 0; i < 8; i++) {
+        if (i / 2 == 1) {
+            CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+        }
+        Meanwhile = CloseA;
+        MeanwhileAfter = i % 2; /* before the work, or in its middle */
+        switch (i / 2) {
+        case 0: status = AllocateTlb(A, &id);      break;
+        case 1: status = MapTlb(A, id, &va);       break;
+        case 2: status = MapBar(A, 4, 0, &va);     break;
+        case 3: status = MapSysmem(A, 0, &va);     break;
+        }
+        if (Meanwhile == NULL) {
+            CHECK(!NT_SUCCESS(status));
+            closed++;
+        } else {
+            Meanwhile = NULL;
+            Close(A);
+        }
+        CHECK(CardViews == 0 && HostViews == 0 && PoolBlocks == 0);
+        Open(A);
+    }
+    CHECK(closed == 7); /* ALLOCATE_TLB has no middle */
+    for (i = 0; i < 201; i++) {
+        CHECK(AllocateTlb(B, &id) == STATUS_SUCCESS);
+    }
+    Stop();
+}
+
+static void TestResetByMessage(void)
+{
+    UINT32 answer, count;
+
+    Start(&P150);
+    count = Card.MessageCount;
+    CHECK(Message(0x56, 3, &answer) == STATUS_NOT_SUPPORTED);
+    CHECK(Message(0x12340056, 3, &answer) == STATUS_NOT_SUPPORTED);
+    CHECK(Card.MessageCount == count && Card.ResetAt == 0);
+    CheckUp(TRUE);
+    Stop();
+}
+
 static void TestReports(void)
 {
     BOARD board = P150;
@@ -1881,8 +2059,8 @@ static void TestReports(void)
     CHECK(Ioctl(A, IOCTL_TTWIND_SYSMEM_STATUS, NULL, 0, &sysmem,
                 sizeof(sysmem)) == STATUS_SUCCESS);
     CHECK(sysmem.Stage == TTWIND_SYSMEM_STAGE_VERIFIED && sysmem.IatuValid);
-    CHECK(sysmem.Iatu[2] == (HOST_PHYS & 0xFFFFFFFF));
-    CHECK(sysmem.Iatu[3] == HOST_PHYS >> 32);
+    CHECK(sysmem.Iatu[2] == (HostPhys & 0xFFFFFFFF));
+    CHECK(sysmem.Iatu[3] == HostPhys >> 32);
     CHECK(Ioctl(A, 0x12345678, NULL, 0, NULL, 0) != STATUS_SUCCESS);
     Stop();
 }
@@ -1911,6 +2089,9 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "reset, and the caller gives up waiting",         TestResetCanceled },
     { "reset, and the PC goes to sleep",                TestResetThenSleep },
     { "reset, and the card comes back hung",            TestResetHangs },
+    { "reset that never comes, then a restart",         TestResetNeverComes },
+    { "reset by a message from a program",              TestResetByMessage },
+    { "handle closed while a request is at work",       TestClosedMeanwhile },
     { "power cable, link and host memory reports",      TestReports },
 };
 

@@ -10,10 +10,17 @@
  * config read of a card that is off the bus returns all-1s, it does not
  * stall the CPU the way a BAR read can (see reset.c).
  *
- * TtWindPciEnable sets what tt-kmd sets when it takes over the card
- * (enumerate.c, blackhole.c blackhole_init_hardware):
+ * Two settings, both as in tt-kmd (enumerate.c, blackhole.c
+ * blackhole_init_hardware):
  *
- *  - Bus mastering. Without it the card cannot reach host memory at all.
+ *  - Bus mastering, without which the card cannot reach host memory at
+ *    all. tt-kmd leaves it on from probe to remove. Here it is on only
+ *    while the card's window leads to the sysmem buffer (sysmem.c),
+ *    because the card does not stop at addresses without a window. It
+ *    passes them on unchanged (tt-isa-documentation,
+ *    BlackholeA0/PCIExpressTile/README.md, "Outbound iATU"), and the
+ *    A3 message does not stop its RISC-V cores. What a killed program
+ *    left running there would write into other memory of the PC.
  *  - A PCIe read request size of 4096 bytes. Windows leaves it at 512,
  *    so the card would have to ask eight times as often while it copies
  *    commands and data out of host memory. Only a limited number of
@@ -170,34 +177,23 @@ TtWindPciFindCapability(
 }
 
 /*
- * TtWindPciEnable - let the card use the bus (see the file header) and
- * save its config space for a later reset.
+ * TtWindPciSetup - set the read request size (see the file header) and
+ * save the config space for a later reset.
  *
- * Runs at every D0 entry, before the first BAR access. Caller holds
- * ArcLock, which guards SavedConfig. A failure is only logged: the card
- * still answers through its BARs, it is just slower or cannot reach host
- * memory, and the sysmem loopback test (sysmem.c) finds out about that.
+ * Runs at every D0 entry. Caller holds ArcLock, which guards SavedConfig.
+ * A failure is only logged: the card still works, it is just slower.
  */
 VOID
-TtWindPciEnable(
+TtWindPciSetup(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx
     )
 {
-    UINT16 command;
     UINT16 control;
     ULONG pcie;
 
     if (!TtWindDevicePresent(Ctx)) {
         KdPrint(("ttwind: the card does not answer config reads\n"));
         return;
-    }
-
-    if (TtWindCfgRead(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
-                      sizeof(command)) &&
-        (command & TTWIND_PCI_CMD_BUS_MASTER) == 0) {
-        command |= TTWIND_PCI_CMD_BUS_MASTER;
-        (VOID)TtWindCfgWrite(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
-                             sizeof(command));
     }
 
     pcie = TtWindPciFindCapability(Ctx, TTWIND_PCIE_CAP_ID);
@@ -219,15 +215,14 @@ TtWindPciEnable(
 }
 
 /*
- * TtWindPciDisable - stop the card from reading and writing host memory.
- *
- * Runs at D0 exit, before the sysmem buffer goes back to Windows. The
- * rest of COMMAND stays as it is; the config access also makes sure that
- * the BAR writes before it have arrived.
+ * TtWindPciBusMaster - let the card read and write host memory, or stop
+ * it from doing so (see the file header). The rest of COMMAND stays as it
+ * is. Caller holds ArcLock.
  */
 VOID
-TtWindPciDisable(
-    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+TtWindPciBusMaster(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ BOOLEAN On
     )
 {
     UINT16 command;
@@ -239,6 +234,9 @@ TtWindPciDisable(
     }
 
     command = (UINT16)(command & ~TTWIND_PCI_CMD_BUS_MASTER);
+    if (On) {
+        command |= TTWIND_PCI_CMD_BUS_MASTER;
+    }
     (VOID)TtWindCfgWrite(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
                          sizeof(command));
 }

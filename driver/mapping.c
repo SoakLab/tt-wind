@@ -50,11 +50,14 @@
  * Every mapping is recorded in the device context's MappingList together
  * with its owning WDFFILEOBJECT. EvtFileCleanup unmaps everything the
  * closing handle owns (and releases its TLB windows);
- * TtWindRevokeAllMappings (ReleaseHardware) force-unmaps whatever is
- * left so no user mapping of BAR space ever outlives the device's
- * resources. No mapping survives its handle.
+ * TtWindRevokeCardViews (D0Exit) takes every view of the card away before
+ * the card loses its power; TtWindRevokeAllMappings (ReleaseHardware)
+ * force-unmaps whatever is left so no user mapping of BAR space ever
+ * outlives the device's resources. No mapping survives its handle.
  *
- * Changed in the p150 fork, 2026-12-26: MAP_BAR takes PCI BAR numbers.
+ * Changed in the p150 fork, 2026-12-26: MAP_BAR takes PCI BAR numbers,
+ * views of the card end when it loses its power, and a request leaves no
+ * view behind when its handle is closed meanwhile.
  */
 
 /*
@@ -263,6 +266,37 @@ TtWindDestroyMapping(
 }
 
 /*
+ * TtWindRecordMapping - put a new, complete record on MappingList. When
+ * another thread has closed the handle in the meantime, EvtFileCleanup
+ * has already been there and the record would stay for good, so take the
+ * view away again instead.
+ *
+ * Either way the record is no longer the caller's: from here on
+ * EvtFileCleanup can free it at any moment.
+ */
+NTSTATUS
+TtWindRecordMapping(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ PTTWIND_USER_MAPPING Mapping
+    )
+{
+    BOOLEAN closed;
+
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    closed = TtWindGetFileContext(Mapping->FileObject)->Closed;
+    if (!closed) {
+        InsertTailList(&Ctx->MappingList, &Mapping->ListEntry);
+    }
+    WdfWaitLockRelease(Ctx->StateLock);
+
+    if (closed) {
+        TtWindDestroyMapping(Mapping);
+        return STATUS_FILE_CLOSED;
+    }
+    return STATUS_SUCCESS;
+}
+
+/*
  * TtWindCreateUserMapping - shared implementation of MAP_BAR and
  * MAP_TLB: map [Phys, Phys+Length) for the request's process, record it
  * against the request's file object, and return the user VA.
@@ -286,6 +320,7 @@ TtWindCreateUserMapping(
     PEPROCESS process;
     PTTWIND_USER_MAPPING mapping;
     MEMORY_CACHING_TYPE cacheType;
+    PVOID userVa;
     NTSTATUS status;
 
     *OutUserVa = NULL;
@@ -328,23 +363,15 @@ TtWindCreateUserMapping(
     mapping->TlbId = TlbId;
 
     /*
-     * Insert under the lock, revalidating TLB ownership at insert time:
-     * EvtFileCleanup (another thread closing this handle mid-ioctl) may
-     * have released the window between the caller's ownership check and
-     * here. Inserting after cleanup would leak the record, so back out
-     * instead.
+     * This also covers a TLB window that is no longer the caller's: since
+     * the ownership check only a close can have released it.
      */
-    WdfWaitLockAcquire(ctx->StateLock, NULL);
-    if (TlbId >= 0 && ctx->TlbOwner[TlbId] != fileObject) {
-        WdfWaitLockRelease(ctx->StateLock);
-        TtWindDestroyMapping(mapping);
-        return STATUS_ACCESS_DENIED;
+    userVa = mapping->UserVa;
+    status = TtWindRecordMapping(ctx, mapping);
+    if (NT_SUCCESS(status)) {
+        *OutUserVa = userVa;
     }
-    InsertTailList(&ctx->MappingList, &mapping->ListEntry);
-    WdfWaitLockRelease(ctx->StateLock);
-
-    *OutUserVa = mapping->UserVa;
-    return STATUS_SUCCESS;
+    return status;
 }
 
 /*
@@ -510,6 +537,8 @@ TtWindEvtFileCleanup(
 
     WdfWaitLockAcquire(ctx->StateLock, NULL);
 
+    TtWindGetFileContext(FileObject)->Closed = TRUE;
+
     for (entry = ctx->MappingList.Flink; entry != &ctx->MappingList;
          entry = next) {
         PTTWIND_USER_MAPPING m =
@@ -538,6 +567,58 @@ TtWindEvtFileCleanup(
 }
 
 /*
+ * Take views away from the programs that have them: all views of the
+ * card, and unless CardOnly those of the sysmem buffer too.
+ *
+ * Caller holds StateLock, and keeps it until this is done. A process
+ * closes its handles before it takes down its address space, so an owner
+ * that exits meanwhile waits in EvtFileCleanup for the lock, and its
+ * address space is still there when TtWindDestroyMapping needs it.
+ */
+static VOID
+TtWindRevokeViews(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ BOOLEAN CardOnly
+    )
+{
+    PLIST_ENTRY entry;
+    PLIST_ENTRY next;
+
+    for (entry = Ctx->MappingList.Flink; entry != &Ctx->MappingList;
+         entry = next) {
+        PTTWIND_USER_MAPPING m =
+            CONTAINING_RECORD(entry, TTWIND_USER_MAPPING, ListEntry);
+
+        next = entry->Flink;
+        if (CardOnly && m->Kind != TTWIND_MAPPING_KIND_MDL) {
+            continue;
+        }
+        KdPrint(("ttwind: revoking leftover user mapping %p (%Iu bytes)\n",
+                 m->UserVa, m->Length));
+        RemoveEntryList(&m->ListEntry);
+        TtWindDestroyMapping(m);
+    }
+}
+
+/*
+ * TtWindRevokeCardViews - unmap every user view of the card, because it
+ * is about to lose its power (D0Exit). The TLB windows stay with their
+ * owners, and views of the sysmem buffer stay as well: that is the PC's
+ * own memory, and it is there until ReleaseHardware.
+ */
+VOID
+TtWindRevokeCardViews(
+    _In_ WDFDEVICE Device
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+
+    WdfWaitLockAcquire(ctx->StateLock, NULL);
+    TtWindRevokeViews(ctx, TRUE);
+    WdfWaitLockRelease(ctx->StateLock);
+}
+
+/*
  * TtWindRevokeAllMappings - force-unmap every live user mapping and
  * clear the TLB allocator. Called from ReleaseHardware so no user
  * mapping of BAR space outlives the device's resources (surprise
@@ -549,19 +630,10 @@ TtWindRevokeAllMappings(
     )
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-    LIST_ENTRY toDestroy;
     ULONG i;
 
-    InitializeListHead(&toDestroy);
-
     WdfWaitLockAcquire(ctx->StateLock, NULL);
-    if (!IsListEmpty(&ctx->MappingList)) {
-        /* Move the whole list in one splice. */
-        toDestroy = ctx->MappingList;
-        toDestroy.Flink->Blink = &toDestroy;
-        toDestroy.Blink->Flink = &toDestroy;
-        InitializeListHead(&ctx->MappingList);
-    }
+    TtWindRevokeViews(ctx, FALSE);
     for (i = 0; i < TTWIND_BH_TLB_2M_COUNT; i++) {
         ctx->TlbOwner[i] = NULL;
     }
@@ -569,12 +641,4 @@ TtWindRevokeAllMappings(
     /* The kernel window reservation survives every revocation. */
     RtlSetBit(&ctx->TlbBitmap, TTWIND_BH_KERNEL_TLB_INDEX);
     WdfWaitLockRelease(ctx->StateLock);
-
-    while (!IsListEmpty(&toDestroy)) {
-        PTTWIND_USER_MAPPING m = CONTAINING_RECORD(
-            RemoveHeadList(&toDestroy), TTWIND_USER_MAPPING, ListEntry);
-        KdPrint(("ttwind: revoking leftover user mapping %p (%Iu bytes)\n",
-                 m->UserVa, m->Length));
-        TtWindDestroyMapping(m);
-    }
 }
