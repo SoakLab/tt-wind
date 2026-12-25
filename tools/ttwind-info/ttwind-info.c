@@ -3,10 +3,14 @@
  * ttwind-info.c - user-mode test CLI for the tt-wind driver.
  *
  * With no arguments: enumerates device interfaces of
- * GUID_DEVINTERFACE_TTWIND, opens each one, issues
- * IOCTL_TTWIND_GET_DEVICE_INFO, and pretty-prints the result. Exits 0
- * if at least one device was queried successfully, 1 if no devices are
- * present, 2 on error.
+ * GUID_DEVINTERFACE_TTWIND, opens each one, and prints what
+ * IOCTL_TTWIND_GET_DEVICE_INFO and IOCTL_TTWIND_LINK_STATUS say. Exits
+ * 0 if at least one device was queried successfully, 1 if no devices
+ * are present, 2 on error.
+ *
+ * Changed in the p150 fork, 2026-12-26: prints the PCIe link and the
+ * firmware's error register, explains the errors a user can do
+ * something about, and has a benchmark.
  *
  * Subcommands (all operate on the first enumerated device):
  *   bar0read <offset>      MAP_BAR(bar0, page around offset, UC), read
@@ -20,16 +24,23 @@
  *   arcstatus              Run one ARC discovery probe and print the raw
  *                          observations (boot status via all candidate
  *                          routes, selected route, QCB pointer, queue
- *                          geometry).
+ *                          geometry, firmware errors). Exit 0 when the
+ *                          queue is there and nothing failed, else 1.
  *   sysmem                 QUERY_SYSMEM: print the host sysmem buffer's
  *                          size/NOC address/PCIe tile (or "unavailable").
  *   sysmemtest             MAP_SYSMEM the first 1 MiB, write a pattern
  *                          at offset 0x100 through the cached view, read
  *                          it back over the NOC via a TLB window at the
  *                          PCIe tile (4<<58 + 0x100), PASS/FAIL.
+ *   bench                  Measure the way into the card's memory: aim
+ *                          a TLB window, read 4 bytes, copy in both
+ *                          directions. Uses 2 MiB of GDDR and puts
+ *                          their contents back. Only while no other
+ *                          program uses the card.
  *   reset                  IOCTL_TTWIND_RESET_DEVICE (arm; refused while
  *                          any user mapping exists) then poll
- *                          IOCTL_TTWIND_POST_RESET until recovery.
+ *                          IOCTL_TTWIND_POST_RESET until recovery,
+ *                          which can take a minute.
  * Numeric arguments accept 0x-prefixed hex.
  */
 
@@ -37,12 +48,14 @@
 #include <winioctl.h>
 #include <cfgmgr32.h>
 #include <initguid.h>
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "../../driver/ttwind_ioctl.h"
 
-/* Print "<prefix>: <err> (<message>)" using FormatMessage. */
+/* Print "<prefix>: <err> (<message>)" using FormatMessage, and what to
+ * do about the errors with which the driver protects the card. */
 static void print_win32_error(const char *prefix, DWORD err)
 {
     char msg[512];
@@ -58,6 +71,23 @@ static void print_win32_error(const char *prefix, DWORD err)
         fprintf(stderr, "%s: error %lu (%s)\n", prefix, err, msg);
     } else {
         fprintf(stderr, "%s: error %lu\n", prefix, err);
+    }
+
+    switch (err) {
+    case ERROR_NOT_READY: /* STATUS_DEVICE_NOT_READY */
+        fprintf(stderr, "The card's firmware is still starting. After "
+                "power-on this can take a minute.\n");
+        break;
+    case ERROR_DEVICE_REINITIALIZATION_NEEDED:
+        fprintf(stderr, "The driver keeps away from the card: it was hung "
+                "at the start, or a reset is\nnot finished. If this stays, "
+                "shut the PC down and switch its power off and on.\n");
+        break;
+    case ERROR_DEVICE_HARDWARE_ERROR:
+        fprintf(stderr, "The card's firmware does not answer, so it cannot "
+                "reset the card. Nothing was\nchanged. Shut the PC down and "
+                "switch its power off and on.\n");
+        break;
     }
 }
 
@@ -78,6 +108,36 @@ static const char *format_size(unsigned __int64 bytes, char *buf, size_t buflen)
     else
         snprintf(buf, buflen, "%.1f %s (0x%llx)", v, units[u], bytes);
     return buf;
+}
+
+/* Print the PCIe settings that limit how fast data gets to the card. */
+static void print_link(HANDLE h)
+{
+    /* GB/s per lane and direction, by generation */
+    static const double lane[] = { 0, 0.25, 0.5, 0.985, 1.969, 3.938 };
+    TTWIND_LINK_STATUS_OUT link;
+    DWORD returned = 0;
+    unsigned gen, width, max_gen, max_width;
+
+    if (!DeviceIoControl(h, IOCTL_TTWIND_LINK_STATUS, NULL, 0,
+                         &link, sizeof(link), &returned, NULL) ||
+        returned < sizeof(link)) {
+        printf("  PCIe link     : not known\n");
+        return;
+    }
+    gen = link.LinkStatus & 0xF;
+    width = (link.LinkStatus >> 4) & 0x3F;
+    max_gen = link.LinkCapabilities & 0xF;
+    max_width = (link.LinkCapabilities >> 4) & 0x3F;
+
+    printf("  PCIe link     : Gen%u x%u", gen, width);
+    if (gen < ARRAYSIZE(lane) && max_gen < ARRAYSIZE(lane))
+        printf(", %.1f GB/s (the card can do Gen%u x%u, %.1f GB/s)",
+               lane[gen] * width, max_gen, max_width,
+               lane[max_gen] * max_width);
+    printf("\n  PCIe packets  : payload %u B, read requests %u B\n",
+           128u << ((link.DeviceControl >> 5) & 7),
+           128u << ((link.DeviceControl >> 12) & 7));
 }
 
 /* Open one interface path and print its device info. Returns 0 on
@@ -107,11 +167,11 @@ static int query_device(const wchar_t *path, unsigned index)
         CloseHandle(h);
         return 1;
     }
-    CloseHandle(h);
 
     if (returned < sizeof(info)) {
         fprintf(stderr, "  short IOCTL reply: %lu bytes, expected %zu\n",
                 returned, sizeof(info));
+        CloseHandle(h);
         return 1;
     }
 
@@ -129,6 +189,8 @@ static int query_device(const wchar_t *path, unsigned index)
                info.Bars[i].Phys,
                format_size(info.Bars[i].Size, sizebuf, sizeof(sizebuf)));
     }
+    print_link(h);
+    CloseHandle(h);
     return 0;
 }
 
@@ -367,7 +429,9 @@ out_close:
  * tlbreadx: like tlbread, but every CONFIGURE_TLB field is settable via
  * key=value arguments so window configurations can be A/B tested from
  * user mode without touching the driver. Defaults reproduce tlbread's
- * configuration (NOC0 unicast, strict ordering, UC mapping).
+ * configuration (NOC0 unicast, strict ordering, UC mapping). The driver
+ * replaces settings that can stop the card, see TTWIND_NOC_TLB_CONFIG:
+ * linked= has no effect, and staticvc=1 takes the channel for reads.
  *
  *   ttwind-info tlbreadx addr=<addr> xend=<x> yend=<y> [xstart=] [ystart=]
  *               [noc=] [mcast=] [ordering=] [linked=] [staticvc=] [wc=0|1]
@@ -472,6 +536,8 @@ static int cmd_tlbreadx(int argc, char **argv)
     cfg_in.Config.Ordering = (unsigned char)ordering;
     cfg_in.Config.Linked = (unsigned char)linked;
     cfg_in.Config.StaticVc = (unsigned char)staticvc;
+    if (staticvc)
+        cfg_in.Config.Direction = TTWIND_TLB_READ;
 
     printf("TLB %u <- addr=0x%llx end=(%llu,%llu) start=(%llu,%llu) "
            "noc=%llu mcast=%llu ordering=%llu linked=%llu staticvc=%llu "
@@ -586,6 +652,47 @@ out_close:
 }
 
 /*
+ * Print what the firmware could not start (enum init_stage_id in
+ * tt-system-firmware) and whether it is still at it. Returns nonzero if
+ * something failed.
+ */
+static int print_firmware_errors(const TTWIND_ARC_STATUS_OUT *st)
+{
+    static const char *const names[] = {
+        "voltage regulator", "power cable", "Tensix cores",
+        "GDDR firmware", "GDDR training",
+    };
+    unsigned int boot = st->BootStatusLow;
+    unsigned i;
+
+    if (st->Route == TTWIND_ARC_ROUTE_NOC_HIGH)
+        boot = st->BootStatusHigh;
+    else if (st->Route == TTWIND_ARC_ROUTE_AXI)
+        boot = st->BootStatusAxi;
+    if (((boot >> 1) & 3) == 1)
+        printf("The firmware is still starting. After power-on this can "
+               "take a minute.\n");
+
+    if (st->ErrorStatus == 0 || st->ErrorStatus == 0xFFFFFFFFu) {
+        printf("Firmware errors : %s\n",
+               st->ErrorStatus == 0 ? "none" : "not read");
+        return 0;
+    }
+    printf("Firmware errors : 0x%08x", st->ErrorStatus);
+    for (i = 0; i < ARRAYSIZE(names); i++) {
+        if (st->ErrorStatus & (1u << i))
+            printf(", %s", names[i]);
+    }
+    printf("\n");
+    if (st->ErrorStatus & TTWIND_ARC_ERROR_CABLE_FAULT)
+        printf("The card's 12V-2x6 power plug is missing or not pushed in "
+               "all the way, so its\nfirmware keeps the cores and the "
+               "memory switched off. Shut the PC down and check\n"
+               "the plug.\n");
+    return 1;
+}
+
+/*
  * arcstatus: IOCTL_TTWIND_ARC_STATUS - one live, bounded discovery
  * probe, printed raw. Safe: reads only.
  */
@@ -606,6 +713,7 @@ static int cmd_arcstatus(void)
     TTWIND_ARC_STATUS_OUT st;
     DWORD returned = 0;
     HANDLE h;
+    int failed;
     int rc = 2;
 
     h = open_first_device();
@@ -633,7 +741,8 @@ static int cmd_arcstatus(void)
     printf("QCB pointer     : 0x%08x\n", st.QcbPtr);
     printf("Queue           : base 0x%08x, %u entries\n",
            st.QueueBase, st.NumEntries);
-    rc = (st.Stage == TTWIND_ARC_STAGE_QUEUE_OK) ? 0 : 1;
+    failed = print_firmware_errors(&st);
+    rc = (st.Stage == TTWIND_ARC_STAGE_QUEUE_OK && !failed) ? 0 : 1;
 
 out_close:
     CloseHandle(h);
@@ -646,9 +755,11 @@ out_close:
  * never sleeps or touches MMIO while the device may be off the bus -
  * the 2026-08-30 hard-freeze fix); this tool then polls POST_RESET
  * (config-space probe + config restore + MMIO gate + firmware
- * power-up) about every 100 ms until it succeeds, ~15 s bound.
- * RESET_DEVICE is refused with ERROR_BUSY while any user mapping of
- * device memory exists.
+ * power-up) about every 100 ms until it succeeds, ~15 s bound. The
+ * last of these calls waits for the firmware, up to 60 s. RESET_DEVICE
+ * is refused with ERROR_BUSY while any user mapping of device memory
+ * exists, and on a p150 with ERROR_DEVICE_HARDWARE_ERROR when the
+ * firmware, which does the reset there, does not answer.
  */
 static int cmd_reset(void)
 {
@@ -672,12 +783,13 @@ static int cmd_reset(void)
         goto out_close;
     }
 
-    /* Grace period before the first poll: the DBI timer takes a moment
-     * to fire, and an immediate poll would just see the reset marker
+    /* Grace period before the first poll: the reset takes a moment to
+     * start, and an immediate poll would just see the reset marker
      * still set ("pending"). tt-kmd's userspace sleeps ~2 s here
      * (warm_reset.cpp); 1 s has been ample for one Blackhole. */
     memset(&post_in, 0, sizeof(post_in));
-    printf("Waiting for the device to return (polling POST_RESET)...\n");
+    printf("Waiting for the device to return, up to a minute "
+           "(polling POST_RESET)...\n");
     Sleep(1000);
 
     err = 0;
@@ -698,8 +810,8 @@ static int cmd_reset(void)
                 /* Every poll in the whole budget saw the marker still
                  * set: the chip ignored the trigger. This terminal
                  * diagnosis is deliberately made HERE, not in the
-                 * driver - one early sample cannot tell "timer has not
-                 * fired yet" from "never will" (the v100.3.4 bug). */
+                 * driver - one early sample cannot tell "has not started
+                 * yet" from "never will" (the v100.3.4 bug). */
                 fprintf(stderr, "device ignored the reset trigger "
                         "(marker never cleared in %lu ms)\n", waited);
                 rc = 1;
@@ -1015,6 +1127,237 @@ out_close:
     return rc;
 }
 
+/* --- bench --------------------------------------------------------------- */
+
+#define WINDOW_SIZE ((size_t)TTWIND_TLB_WINDOW_SIZE_2M)
+
+/* The benchmark's memory: 1 GiB into the first GDDR tile. */
+#define BENCH_X    17
+#define BENCH_Y    12
+#define BENCH_ADDR 0x40000000ull
+
+typedef struct {
+    unsigned int TlbId;
+    char        *Va;
+} WINDOW;
+
+static double seconds(void)
+{
+    LARGE_INTEGER now, rate;
+
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&rate);
+    return (double)now.QuadPart / (double)rate.QuadPart;
+}
+
+static unsigned int read32(const char *card)
+{
+    return *(const volatile unsigned int *)card;
+}
+
+static BOOL aim(HANDLE h, const WINDOW *w, unsigned __int64 addr,
+                unsigned char ordering)
+{
+    TTWIND_CONFIGURE_TLB_IN in;
+    DWORD returned = 0;
+
+    memset(&in, 0, sizeof(in));
+    in.TlbId = w->TlbId;
+    in.Config.Addr = addr;
+    in.Config.XEnd = BENCH_X;
+    in.Config.YEnd = BENCH_Y;
+    in.Config.Ordering = ordering;
+    return DeviceIoControl(h, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in),
+                           NULL, 0, &returned, NULL);
+}
+
+/* Closing the handle takes the window and its mapping away again. */
+static BOOL open_window(HANDLE h, unsigned int cache_mode, WINDOW *w)
+{
+    TTWIND_ALLOCATE_TLB_IN alloc_in;
+    TTWIND_ALLOCATE_TLB_OUT alloc_out;
+    TTWIND_MAP_TLB_IN map_in;
+    TTWIND_MAP_TLB_OUT map_out;
+    DWORD returned = 0;
+
+    memset(&alloc_in, 0, sizeof(alloc_in));
+    alloc_in.Size = TTWIND_TLB_WINDOW_SIZE_2M;
+    if (!DeviceIoControl(h, IOCTL_TTWIND_ALLOCATE_TLB, &alloc_in,
+                         sizeof(alloc_in), &alloc_out, sizeof(alloc_out),
+                         &returned, NULL))
+        return FALSE;
+    w->TlbId = alloc_out.TlbId;
+    if (!aim(h, w, BENCH_ADDR, TTWIND_NOC_ORDERING_STRICT))
+        return FALSE;
+
+    memset(&map_in, 0, sizeof(map_in));
+    map_in.TlbId = w->TlbId;
+    map_in.CacheMode = cache_mode;
+    if (!DeviceIoControl(h, IOCTL_TTWIND_MAP_TLB, &map_in, sizeof(map_in),
+                         &map_out, sizeof(map_out), &returned, NULL))
+        return FALSE;
+    w->Va = (char *)(ULONG_PTR)map_out.UserVa;
+    return TRUE;
+}
+
+/* Copy one window's worth into write-combined memory. Streaming stores
+ * leave the CPU as whole 64-byte packets. */
+static void copy_to_card(char *card, const char *buffer)
+{
+    size_t i;
+
+    for (i = 0; i < WINDOW_SIZE; i += 16)
+        _mm_stream_si128((__m128i *)(card + i),
+                         _mm_load_si128((const __m128i *)(buffer + i)));
+    _mm_sfence();
+}
+
+/* The way back. From write-combined memory, streaming loads fetch 64 bytes
+ * at a time, ordinary ones 16. */
+static void copy_from_card(char *buffer, char *card)
+{
+    static int streaming = -1;
+    size_t i;
+
+    if (streaming < 0)
+        streaming = IsProcessorFeaturePresent(PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
+
+    _mm_mfence();
+    if (streaming) {
+        for (i = 0; i < WINDOW_SIZE; i += 16)
+            _mm_store_si128((__m128i *)(buffer + i),
+                            _mm_stream_load_si128((__m128i *)(card + i)));
+    } else {
+        for (i = 0; i < WINDOW_SIZE; i += 16)
+            _mm_store_si128((__m128i *)(buffer + i),
+                            _mm_load_si128((const __m128i *)(card + i)));
+    }
+    _mm_mfence();
+}
+
+/*
+ * bench: time the operations that programs like tt-umd are made of. Both
+ * windows show the same 2 MiB, one uncached and one write-combined.
+ */
+static int cmd_bench(void)
+{
+    enum { CALLS = 20000, WRITES = 128, READS = 8 };
+    static const struct {
+        unsigned char ordering;
+        const char   *name;
+    } modes[] = {
+        { TTWIND_NOC_ORDERING_RELAXED, "relaxed" },
+        { TTWIND_NOC_ORDERING_STRICT,  "strict " },
+    };
+    TTWIND_ARC_STATUS_OUT st;
+    WINDOW uc, wc;
+    DWORD returned = 0;
+    char *saved = _aligned_malloc(WINDOW_SIZE, 64);
+    char *pattern = _aligned_malloc(WINDOW_SIZE, 64);
+    char *back = _aligned_malloc(WINDOW_SIZE, 64);
+    double start, took;
+    size_t i;
+    unsigned m;
+    int wrong = 0;
+    int rc = 2;
+    HANDLE h;
+
+    if (saved == NULL || pattern == NULL || back == NULL) {
+        fprintf(stderr, "out of memory\n");
+        return 2;
+    }
+
+    h = open_first_device();
+    if (h == INVALID_HANDLE_VALUE)
+        return 2;
+
+    /* A tile without a clock, as after a power cable fault, never answers
+     * a read. So first ask whether everything has started. */
+    if (!DeviceIoControl(h, IOCTL_TTWIND_ARC_STATUS, NULL, 0,
+                         &st, sizeof(st), &returned, NULL)) {
+        print_win32_error("ARC_STATUS failed", GetLastError());
+        goto out_close;
+    }
+    if (st.Stage != TTWIND_ARC_STAGE_QUEUE_OK || st.ErrorStatus != 0) {
+        fprintf(stderr, "The card is not ready, see ttwind-info arcstatus. "
+                "Its memory was not touched.\n");
+        goto out_close;
+    }
+
+    if (!open_window(h, TTWIND_CACHE_UC, &uc) ||
+        !open_window(h, TTWIND_CACHE_WC, &wc)) {
+        print_win32_error("No TLB window", GetLastError());
+        goto out_close;
+    }
+    copy_from_card(saved, wc.Va);
+
+    print_link(h);
+    printf("  Times and speeds to GDDR tile (%d, %d):\n", BENCH_X, BENCH_Y);
+
+    start = seconds();
+    for (i = 0; i < CALLS; i++) {
+        if (!aim(h, &uc, BENCH_ADDR + (~i & 1) * WINDOW_SIZE,
+                 TTWIND_NOC_ORDERING_STRICT)) {
+            print_win32_error("CONFIGURE_TLB failed", GetLastError());
+            goto out_close;
+        }
+    }
+    took = seconds() - start;
+    printf("  Aim a window  : %.2f us\n", took / CALLS * 1e6);
+
+    start = seconds();
+    for (i = 0; i < CALLS; i++)
+        (void)read32(uc.Va + i * 64 % WINDOW_SIZE);
+    took = seconds() - start;
+    printf("  Read 4 bytes  : %.2f us\n", took / CALLS * 1e6);
+
+    for (m = 0; m < ARRAYSIZE(modes); m++) {
+        for (i = 0; i < WINDOW_SIZE / 8; i++)
+            ((unsigned __int64 *)pattern)[i] =
+                (i + 1 + m) * 0x9E3779B97F4A7C15ull;
+        if (!aim(h, &wc, BENCH_ADDR, modes[m].ordering)) {
+            print_win32_error("CONFIGURE_TLB failed", GetLastError());
+            goto out_restore;
+        }
+
+        /* The read at the end returns once the writes have arrived. */
+        start = seconds();
+        for (i = 0; i < WRITES; i++)
+            copy_to_card(wc.Va, pattern);
+        (void)read32(wc.Va + WINDOW_SIZE - 4);
+        took = seconds() - start;
+        printf("  Write, %s: %.2f GB/s\n", modes[m].name,
+               WRITES * (double)WINDOW_SIZE / took / 1e9);
+
+        start = seconds();
+        for (i = 0; i < READS; i++)
+            copy_from_card(back, wc.Va);
+        took = seconds() - start;
+        printf("  Read,  %s: %.2f GB/s\n", modes[m].name,
+               READS * (double)WINDOW_SIZE / took / 1e9);
+        wrong |= memcmp(back, pattern, WINDOW_SIZE) != 0;
+    }
+    rc = 0;
+
+out_restore:
+    copy_to_card(wc.Va, saved);
+    copy_from_card(back, wc.Va);
+    wrong |= memcmp(back, saved, WINDOW_SIZE) != 0;
+    printf("  Data          : %s\n",
+           wrong ? "WRONG, not what was written" : "correct");
+    printf("  For comparison, a p150a under Linux in a Gen5 x16 slot: write 7.99 "
+           "GB/s,\n  read 4 bytes 0.74 us (measured by the tt-win-kmd project).\n");
+    if (wrong)
+        rc = 1;
+
+out_close:
+    CloseHandle(h);
+    _aligned_free(saved);
+    _aligned_free(pattern);
+    _aligned_free(back);
+    return rc;
+}
+
 static int usage(void)
 {
     fprintf(stderr,
@@ -1028,6 +1371,7 @@ static int usage(void)
             "       ttwind-info arcstatus             probe ARC queue discovery\n"
             "       ttwind-info sysmem                query host sysmem buffer\n"
             "       ttwind-info sysmemtest            sysmem write + NOC-readback test\n"
+            "       ttwind-info bench                 measure the way into the card's memory\n"
             "       ttwind-info reset                 reset the device\n");
     return 2;
 }
@@ -1053,6 +1397,8 @@ int main(int argc, char **argv)
             return cmd_sysmem();
         if (strcmp(argv[1], "sysmemtest") == 0 && argc == 2)
             return cmd_sysmemtest();
+        if (strcmp(argv[1], "bench") == 0 && argc == 2)
+            return cmd_bench();
         if (strcmp(argv[1], "reset") == 0 && argc == 2)
             return cmd_reset();
         return usage();
