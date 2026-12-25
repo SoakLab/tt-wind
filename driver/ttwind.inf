@@ -4,12 +4,15 @@
 ; Installs the tt-wind KMDF function driver on Tenstorrent Blackhole
 ; PCIe devices. SPDX-License-Identifier: Apache-2.0
 ;
+; Changed in the p150 fork, 2026-12-25: names each board, and names the
+; driver's provider as a community project instead of Tenstorrent.
+;
 
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
-Provider    = %ManufacturerName%
+Provider    = %ProviderName%
 CatalogFile = ttwind.cat
 DriverVer   = ; stamped by stampinf at build time
 PnpLockdown = 1
@@ -28,6 +31,9 @@ ttwind.sys = 1
 
 ; DIRID 13 (run from driver store) requires Windows 10 1709 or later.
 [Standard.NT$ARCH$.10.0...16299]
+%TTWind.P100A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00431E52
+%TTWind.P150A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00401E52
+%TTWind.P150B.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00411E52
 %TTWind.Blackhole.DeviceDesc% = TTWind_Device, PCI\VEN_1E52&DEV_B140
 
 [TTWind_Device.NT]
@@ -58,7 +64,11 @@ KmdfLibraryVersion = $KMDFVERSION$
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName                 = "tt-wind (community driver)"
 ManufacturerName             = "Tenstorrent"
 DiskName                     = "tt-wind Installation Disk"
+TTWind.P100A.DeviceDesc      = "Tenstorrent Blackhole p100a (tt-wind)"
+TTWind.P150A.DeviceDesc      = "Tenstorrent Blackhole p150a (tt-wind)"
+TTWind.P150B.DeviceDesc      = "Tenstorrent Blackhole p150b (tt-wind)"
 TTWind.Blackhole.DeviceDesc  = "Tenstorrent Blackhole (tt-wind)"
 TTWind.SvcDesc               = "Tenstorrent tt-wind driver"

@@ -3,6 +3,9 @@
  * arc.c - ARC (SMC) firmware messaging and power management for
  * Tenstorrent Blackhole.
  *
+ * Changed in the p150 fork, 2026-12-25: route c below is used on p100
+ * boards only.
+ *
  * Protocol (all facts taken from tt-kmd; file:line refer to the
  * reference tree):
  *
@@ -64,9 +67,11 @@
  *        uses over PCIe where available (blackhole_tt_device.cpp:
  *        252-271, ARC_APB_BAR0_XBAR_OFFSET_START = 0x1FF00000,
  *        blackhole_implementation.hpp:219) - e.g. the boot-status wait
- *        at blackhole_tt_device.cpp:190-220. tt-umd gates it on the
- *        PCIe tile's x-coordinate (blackhole_arc_apb.cpp:74-76); the
- *        probe below makes that gating moot by just trying it.
+ *        at blackhole_tt_device.cpp:190-220. Only p100 boards have it:
+ *        on p150 boards this part of BAR0 is reserved, so route c is
+ *        skipped there, by the same PCIe tile check that tt-umd makes
+ *        (blackhole_arc_apb.cpp, is_arc_available_over_axi). See
+ *        TtWindArcAxiWired.
  * Discovery probes a->b->c with reads only and selects the first route
  * whose boot status answers with the ready bit; the choice is cached
  * in Ctx->ArcRoute and used for every APB access. APB writes (doorbell)
@@ -97,6 +102,12 @@
 /* ARC tile NOC coordinates (NOC0). */
 #define TTWIND_ARC_X 8u
 #define TTWIND_ARC_Y 0u
+
+/*
+ * NOC0 x-coordinate of PCIe 1, the tile that p100 boards connect to the
+ * host. p150 boards connect PCIe 0 (x = 2) instead.
+ */
+#define TTWIND_BH_PCIE1_NOC_X 11u
 
 /*
  * APB-relative register offsets (add a route base; see file header).
@@ -357,6 +368,36 @@ TtWindArcCsmWrite32(
 }
 
 /*
+ * TtWindArcAxiWired - TRUE when BAR0's ARC APB aperture leads to the ARC
+ * tile on this board (route c in the file header).
+ *
+ * Blackhole has two PCIe tiles, and only PCIe 1 connects directly to the
+ * ARC tile. p100 boards link the host to PCIe 1. p150 boards link it to
+ * PCIe 0, where BAR0 0x1FE00000..0x1FFFFFFF is reserved and must not be
+ * accessed (tt-isa-documentation, BlackholeA0/PCIExpressTile/README.md).
+ *
+ * Reads the tile's x-coordinate from NOC_ID every time, because
+ * Ctx->PcieTileX is still 0 at the first probe. Anything but PCIe 1,
+ * including an unmapped NOC_ID page and an all-1s read, counts as not
+ * wired. Caller holds ArcLock.
+ */
+static BOOLEAN
+TtWindArcAxiWired(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    ULONG nocId;
+
+    if (Ctx->ArcApbAxi == NULL || Ctx->NocIdRegs == NULL) {
+        return FALSE;
+    }
+
+    nocId = READ_REGISTER_ULONG((volatile ULONG *)
+        (Ctx->NocIdRegs + (TTWIND_BH_NOC_ID_OFFSET & 0xFFFu)));
+    return (nocId & 0x3Fu) == TTWIND_BH_PCIE1_NOC_X;
+}
+
+/*
  * Discover the firmware message queue. Mirrors
  * blackhole_arc_msg_locate_queue (blackhole.c:566-597) with one
  * addition: the route to the APB block is probed (see the file
@@ -383,6 +424,7 @@ TtWindArcLocateQueue(
     _Inout_opt_ TTWIND_ARC_STATUS_OUT *Report
     )
 {
+    const BOOLEAN axiWired = TtWindArcAxiWired(Ctx);
     UINT64 deadline = TtWindArcDeadline(TTWIND_ARC_READY_TIMEOUT_MS);
     UINT32 bootStatus[ARRAYSIZE(TtWindArcRouteOrder)];
     BOOLEAN found = FALSE;
@@ -396,7 +438,7 @@ TtWindArcLocateQueue(
     *QueueBase = 0;
     *NumEntries = 0;
 
-    /* Unprobed slots (e.g. no AXI aperture) report as all-1s. */
+    /* Unprobed slots (the AXI aperture on p150 boards) report as all-1s. */
     for (i = 0; i < ARRAYSIZE(TtWindArcRouteOrder); i++) {
         bootStatus[i] = 0xFFFFFFFFu;
     }
@@ -407,7 +449,7 @@ TtWindArcLocateQueue(
         for (i = 0; i < ARRAYSIZE(TtWindArcRouteOrder); i++) {
             const UINT32 route = TtWindArcRouteOrder[i];
 
-            if (route == TTWIND_ARC_ROUTE_AXI && Ctx->ArcApbAxi == NULL) {
+            if (route == TTWIND_ARC_ROUTE_AXI && !axiWired) {
                 continue;
             }
 

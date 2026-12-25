@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Changed in the p150 fork, 2026-12-25: driver version and date. -->
 <Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -66,11 +67,11 @@
            that earlier builds stamped with the default time-derived
            version (hh.mm.ss.ms, at most 23.x) on a same-date compare;
            minor tracks the milestone. -->
-      <TimeStamp>100.4.1.0</TimeStamp>
+      <TimeStamp>100.4.1.1</TimeStamp>
       <!-- Pin the DriverVer date to UTC: this machine's local date runs
            ahead of UTC in the evening, and inf2cat (which compares in
            UTC) rejects a locally-stamped "tomorrow" as postdated. -->
-      <DateStamp>08/30/2026</DateStamp>
+      <DateStamp>12/25/2026</DateStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
