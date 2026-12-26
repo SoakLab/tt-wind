@@ -18,7 +18,9 @@
 param(
     [string]$Out,      # result folder, default build\package
     [string]$Packages, # downloaded packages, default build\packages
-    [string]$TtSmi     # optional: a folder with tt-smi.exe, to go into the setup program
+    [string]$TtSmi,    # optional: a folder with tt-smi.exe, to go into the setup program
+    [string]$DriverFrom # optional: an earlier result folder whose signed drivers to use, when only the programs
+                       # changed. Otherwise there would be two different drivers with the same version.
 )
 $ErrorActionPreference = 'Stop'
 
@@ -150,6 +152,17 @@ try {
     Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
     # Windows also leaves a public copy among the intermediate authorities.
     Get-ChildItem Cert:\CurrentUser\CA | Where-Object Thumbprint -eq $cert.Thumbprint | Remove-Item
+}
+
+if ($DriverFrom) {
+    $earlier = (Get-FullPath $DriverFrom).TrimEnd('\')
+    if ($earlier -eq $Out) { throw 'DriverFrom must be another folder than Out' }
+    if ((Get-Content "$earlier\files\driver\ttwind.inf" -Raw) -notmatch "DriverVer\s*=\s*[^,]+,\s*$([regex]::Escape($stamp.TimeStamp))\s") {
+        throw "The driver in $earlier is not version $($stamp.TimeStamp)"
+    }
+    Remove-Item "$files\driver" -Recurse
+    Copy-Item "$earlier\files\driver" "$files\driver" -Recurse
+    Copy-Item "$earlier\symbols\*" "$Out\symbols" -Force
 }
 
 # ---- card monitor, uninstaller and setup program ----
