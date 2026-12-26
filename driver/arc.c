@@ -139,8 +139,9 @@
 
 /*
  * The compute cores (Tensix tiles), and the registers in each of them that
- * stop its processors and its clock. Values as in the card's own firmware:
- * noc_init.c, reset.c and bh_power.c in tt-system-firmware.
+ * tell whether its processors are stopped and that stop its clock. Values
+ * as in the card's own firmware: noc_init.c and reset.c in
+ * tt-system-firmware.
  */
 #define TTWIND_TENSIX_COLUMNS           14u
 #define TTWIND_TENSIX_FIRST_Y           2u
@@ -150,7 +151,6 @@
 #define TTWIND_NIU_NOC_ID_TRANSLATE     (1u << 14)
 #define TTWIND_TENSIX_SOFT_RESET_0      0xFFB121B0u
 #define TTWIND_TENSIX_ALL_RISC_RESET    0x47800u
-#define TTWIND_TENSIX_RESET_SETTLE_US   100u
 
 /* The firmware's answer to a message type that it does not know. */
 #define TTWIND_ARC_ANSWER_UNKNOWN       0xFFu
@@ -1135,13 +1135,19 @@ TtWindCoreRegister(
     ((Columns) * (TTWIND_TENSIX_LAST_Y - TTWIND_TENSIX_FIRST_Y + 1))
 
 /*
- * TtWindCoresOff - stop the compute cores and their clock, the way firmware
- * from 18.12 on does it for POWER_SETTING (bh_power.c: stop the processors,
- * wait 100 us, set TILE_CLK_OFF). For a card at rest with older firmware;
- * on a p150a with 18.10 it saves 29 W. The memory of the cores keeps its
- * contents.
+ * TtWindCoresOff - stop the clock of the compute cores (TILE_CLK_OFF), as
+ * firmware from 18.12 on does for POWER_SETTING. For a card at rest with
+ * older firmware; on a p150a with 18.10 it saves 29 W. The cores keep all
+ * their state (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, "Tile
+ * clock disable").
  *
- * Changes nothing unless every core answers and is in the expected state.
+ * Changes nothing unless every core answers, is in the expected state and
+ * has its processors stopped, as a program leaves them when it ends. After
+ * a program was killed they go on with its work, and must not be stopped
+ * from here: a Tensix coprocessor that loses its processors in the middle
+ * of a calculation can wait forever, which only a reset of the chip ends.
+ * Such a card stays on until the next program has ended properly.
+ *
  * Caller holds ArcLock and has made sure that nobody needs the card.
  */
 static VOID
@@ -1172,15 +1178,17 @@ TtWindCoresOff(
                      i, value));
             return;
         }
+        value = READ_REGISTER_ULONG(
+            TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_SOFT_RESET_0));
+        if (value == 0xFFFFFFFFu ||
+            (value & TTWIND_TENSIX_ALL_RISC_RESET) !=
+                TTWIND_TENSIX_ALL_RISC_RESET) {
+            KdPrint(("ttwind: core %u still runs, cores stay on\n", i));
+            return;
+        }
     }
 
     Ctx->RestingColumns = columns;
-    for (i = 0; i < count; i++) {
-        reg = TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_SOFT_RESET_0);
-        WRITE_REGISTER_ULONG(reg, TTWIND_TENSIX_ALL_RISC_RESET);
-        (VOID)READ_REGISTER_ULONG(reg); /* it has arrived */
-    }
-    TtWindArcStall(TTWIND_TENSIX_RESET_SETTLE_US);
     for (i = 0; i < count; i++) {
         reg = TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_NIU_CFG_0);
         value = READ_REGISTER_ULONG(reg);
@@ -1194,7 +1202,7 @@ TtWindCoresOff(
 
 /*
  * TtWindCoresOn - give the compute cores their clock back. Their processors
- * stay stopped until a program starts them. Fails when a core does not
+ * are still stopped then, as before. Fails when a core does not
  * follow; nothing may touch the cores then. Caller holds ArcLock.
  */
 static NTSTATUS

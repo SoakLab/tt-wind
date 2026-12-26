@@ -126,7 +126,6 @@ static struct {
     BOOLEAN Busy;             /* 0x52 came, and no 0x54 since            */
     UINT32  Power;            /* flags of the last 0x21                  */
     struct { UINT32 Niu, Reset; } Cores[14][10];
-    UINT64  CoresStoppedAt;   /* the last of them                        */
     UINT32  CoreWrites;
     BOOLEAN CoreStuck;        /* one core keeps its clock off            */
 
@@ -237,7 +236,7 @@ static void ChipReset(void)
             Card.Cores[x][y].Niu =
                 (Card.Board.NoTranslate ? 0x2001u : 0x6001u) |
                 (x >= 14 - Card.Board.LostColumns ? 0x1000u : 0);
-            Card.Cores[x][y].Reset = 0;
+            Card.Cores[x][y].Reset = 0x47800; /* so the firmware starts */
         }
     }
 }
@@ -481,9 +480,10 @@ static void HostAccess(UINT64 Address, BOOLEAN Write, UINT32 *Value)
 }
 
 /*
- * A compute core. Without a clock only its NOC registers answer. The rules
- * are those of the card's own firmware (bh_power.c, noc_init.c): first the
- * processors stop, 100 us later the clock; never touch a broken column.
+ * A compute core. Without a clock only its NOC registers answer. The clock
+ * may stop only while the processors are stopped, and the driver never stops
+ * them itself: what they were calculating would hang. Broken columns are
+ * never touched.
  */
 static void CoreAccess(UINT32 X, UINT32 Y, UINT64 Address, BOOLEAN Write,
                        UINT32 *Value)
@@ -505,19 +505,12 @@ static void CoreAccess(UINT32 X, UINT32 Y, UINT64 Address, BOOLEAN Write,
         if ((*Value & 0x1000) && !off) {
             CHECK(CardViews == 0);
             CHECK(Card.Cores[column][Y - 2].Reset == 0x47800);
-            CHECK(Card.Now >= Card.CoresStoppedAt + 1000);
         }
         if (!(Card.CoreStuck && column == 13 && Y == 11)) {
             *niu = *Value;
         }
-    } else if (Address == 0xFFB121B0 && !off) {
-        if (Write) {
-            Card.CoreWrites++;
-            Card.Cores[column][Y - 2].Reset = *Value;
-            Card.CoresStoppedAt = Card.Now;
-        } else {
-            *Value = Card.Cores[column][Y - 2].Reset;
-        }
+    } else if (Address == 0xFFB121B0 && !off && !Write) {
+        *Value = Card.Cores[column][Y - 2].Reset;
     } else {
         Undocumented("core address", Address, Write);
     }
@@ -2378,6 +2371,20 @@ static void RestOldFirmware(const BOARD *Board)
     CHECK(CoresRunning() == cores);
     CheckUpAgain();
     CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS);
+
+    /* A killed program leaves its last core at work: that must go on. */
+    Card.Cores[cores / 10 - 1][9].Reset = 0;
+    Close(A);
+    id = Card.CoreWrites;
+    Advance(60000);
+    CHECK(CoresRunning() == cores && Card.CoreWrites == id);
+    Open(A);
+    CheckUpAgain();
+    Card.Cores[cores / 10 - 1][9].Reset = 0x47800;
+    Close(A);
+    Advance(6000);
+    CHECK(CoresRunning() == 0);
+    Open(A);
 
     /* A program that needs nothing for a while and then everything. */
     CHECK(SetPower(A, 0) == STATUS_SUCCESS);

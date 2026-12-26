@@ -49,7 +49,8 @@ The driver now reads which connection the card is on, and leaves that range alon
 
 - Five seconds after the last program has closed the card, the driver puts it to rest, as Tenstorrent's
   Linux driver does. The card is awake again before the next open returns.
-- Firmware before 18.12 cannot switch off the compute cores. With such firmware the driver does it.
+- Firmware before 18.12 cannot switch off the compute cores. With such firmware the driver does it,
+  but only when their processors are stopped, so not after a program was killed.
 - A program that was killed no longer leaves the card at its highest clock.
 
 **Tools**
@@ -80,8 +81,13 @@ Power of the whole card, as it reports it, with firmware 18.10 and nothing runni
 | At rest | 111 to 118 W |
 
 The driver loaded with Memory Integrity on, after one restart. The tests below ran with version
-100.4.2.0. With 100.4.3.0, three calculations of tt-metal's examples gave the right results on a card
-that had just been at rest.
+100.4.2.0.
+
+**Do not use 100.4.3.0.** It gave the right results after rest at first, but later the same day the
+compute units of the p150a stopped answering: every calculation hung, while copying data still worked.
+The likely cause, not proven yet, is that this version stopped the processors of cores that were still
+calculating for a killed program. 100.4.4.0 never stops them. It has passed the tests with a simulated
+card, and has not run on a real one yet. The power figures at rest were measured with 100.4.3.0.
 
 262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed.
 Some of them need no card. The others covered memory windows, all DRAM channels, host memory, the
