@@ -1164,7 +1164,7 @@ enum {
     TAG_ENABLED_GDDR = 36, TAG_CORRECTED = 46,
     TAG_UNCORRECTED = 50, TAG_GDDR_TEMP = 51, TAG_POWER_LIMIT = 53,
     TAG_POWER = 54, TAG_THROTTLE_TEMP = 56, TAG_THERM_TRIPS = 60,
-    TAG_MRISC_SILENT = 99,
+    TAG_GDDR_ROWS = 87, TAG_MRISC_SILENT = 99,
 };
 static BOOL read_list(HANDLE h, TTWIND_TELEMETRY_LIST_OUT *list);
 static BOOL find_tag(const TTWIND_TELEMETRY_LIST_OUT *list, unsigned tag,
@@ -1178,6 +1178,22 @@ static BOOL find_tag(const TTWIND_TELEMETRY_LIST_OUT *list, unsigned tag,
 #define BENCH_X    17
 #define BENCH_Y    12
 #define BENCH_ADDR 0x40000000ull
+
+/*
+ * The way into each GDDR chip, as TAG_GDDR_ROWS has it: a chip has three
+ * tiles, hexadecimal digit i is the one to use for chip i, and 15 says that
+ * there is no chip. tt-metal closes the others for NOC 0 until the card is
+ * reset: what is written there is lost (tt-metal, drisc_mode.h). Firmware
+ * before 19.12 does not report it. The value here is what tt-metal uses then
+ * (blackhole_140_arch.yaml), right for a card with all eight chips.
+ */
+#define GDDR_ROWS_BEFORE_19_12 0x22220002u
+static unsigned g_gddr_rows = GDDR_ROWS_BEFORE_19_12;
+
+static unsigned gddr_row(unsigned chip)
+{
+    return g_gddr_rows >> 4 * chip & 0xF;
+}
 
 typedef struct {
     unsigned int TlbId;
@@ -1217,7 +1233,7 @@ static BOOL aim_at(HANDLE h, const WINDOW *w, unsigned x, unsigned y,
 static BOOL aim(HANDLE h, const WINDOW *w, unsigned __int64 addr,
                 unsigned char ordering)
 {
-    return aim_at(h, w, BENCH_X, BENCH_Y, addr, ordering);
+    return aim_at(h, w, BENCH_X, BENCH_Y + gddr_row(0) % 3, addr, ordering);
 }
 
 /* Closing the handle takes the window and its mapping away again. */
@@ -1286,19 +1302,19 @@ static void copy_from_card(char *buffer, char *card)
 
 /*
  * Does each GDDR chip keep what is written to it? Writes 2 MiB, reads them
- * back and restores them. Returns one bit for each chip that does not. The
- * tiles of the working chips come first in translated coordinates, three to a
- * chip, twelve to a column (tt-umd, blackhole_coordinate_manager.cpp).
+ * back and restores them. Returns one bit for each chip that does not.
  */
-static unsigned memory_that_forgets(HANDLE h, const WINDOW *wc, unsigned chips,
+static unsigned memory_that_forgets(HANDLE h, const WINDOW *wc,
                                     char *saved, char *pattern, char *back)
 {
     unsigned chip, bad = 0;
     size_t i;
 
-    for (chip = 0; chip < chips; chip++) {
-        if (!aim_at(h, wc, BENCH_X + chip / 4, BENCH_Y + chip % 4 * 3,
-                    BENCH_ADDR, TTWIND_NOC_ORDERING_RELAXED)) {
+    for (chip = 0; chip < 8; chip++) {
+        if (gddr_row(chip) > 2)
+            continue;
+        if (!aim_at(h, wc, BENCH_X + chip / 4,
+                    BENCH_Y + chip % 4 * 3 + gddr_row(chip), BENCH_ADDR, TTWIND_NOC_ORDERING_RELAXED)) {
             bad |= 1u << chip;
             continue;
         }
@@ -1341,6 +1357,9 @@ static int cmd_bench(void)
     double start, took;
     size_t i;
     unsigned m;
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    unsigned enabled = 0, chips = 0, bad;
+    BOOL known = FALSE;
     int wrong = 0;
     int rc = 2;
     HANDLE h;
@@ -1367,6 +1386,13 @@ static int cmd_bench(void)
         goto out_close;
     }
 
+    if (read_list(h, &list)) {
+        find_tag(&list, TAG_ENABLED_GDDR, &enabled);
+        for (enabled &= 0xFF, i = enabled; i != 0; i &= i - 1)
+            chips++;
+        known = find_tag(&list, TAG_GDDR_ROWS, &g_gddr_rows) || enabled == 0xFF;
+    }
+
     if (!open_window(h, TTWIND_CACHE_UC, &uc) ||
         !open_window(h, TTWIND_CACHE_WC, &wc)) {
         print_win32_error("No TLB window", GetLastError());
@@ -1375,7 +1401,8 @@ static int cmd_bench(void)
     copy_from_card(saved, wc.Va);
 
     print_link(h);
-    printf("  Times and speeds to GDDR tile (%d, %d):\n", BENCH_X, BENCH_Y);
+    printf("  Times and speeds to GDDR tile (%d, %d):\n", BENCH_X,
+           BENCH_Y + gddr_row(0) % 3);
 
     start = seconds();
     for (i = 0; i < CALLS; i++) {
@@ -1428,21 +1455,14 @@ out_restore:
     wrong |= memcmp(back, saved, WINDOW_SIZE) != 0;
     printf("  Data          : %s\n",
            wrong ? "WRONG, not what was written" : "correct");
-    {
-        static TTWIND_TELEMETRY_LIST_OUT list;
-        unsigned enabled = 0, chips = 0, bad;
-
-        if (read_list(h, &list) && find_tag(&list, TAG_ENABLED_GDDR, &enabled)) {
-            for (enabled &= 0xFF; enabled != 0; enabled &= enabled - 1)
-                chips++;
-            bad = memory_that_forgets(h, &wc, chips, saved, pattern, back);
-            wrong |= bad != 0;
-            if (bad != 0)
-                printf("  Memory chips  : 0x%02x of %u DO NOT KEEP what is written. Do not compute\n"
-                       "                  with the card; shut the PC down and start it again\n", bad, chips);
-            else
-                printf("  Memory chips  : all %u keep what is written\n", chips);
-        }
+    if (known) {
+        bad = memory_that_forgets(h, &wc, saved, pattern, back);
+        wrong |= bad != 0;
+        if (bad != 0)
+            printf("  Memory chips  : 0x%02x of %u DO NOT KEEP what is written. Do not compute\n"
+                   "                  with the card; shut the PC down and start it again\n", bad, chips);
+        else
+            printf("  Memory chips  : all %u keep what is written\n", chips);
     }
     printf("  For comparison, a p150a under Linux in a Gen5 x16 slot: write 7.99 "
            "GB/s,\n  read 4 bytes 0.74 us (measured by the tt-win-kmd project).\n");
