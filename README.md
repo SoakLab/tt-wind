@@ -45,6 +45,13 @@ The driver now reads which connection the card is on, and leaves that range alon
   steps.
 - Waiting for the firmware takes microseconds instead of up to 15 ms.
 
+**Less power when idle**
+
+- Five seconds after the last program has closed the card, the driver puts it to rest, as Tenstorrent's
+  Linux driver does. The card is awake again before the next open returns.
+- Firmware before 18.12 cannot switch off the compute cores. With such firmware the driver does it.
+- A program that was killed no longer leaves the card at its highest clock.
+
 **Tools**
 
 - `ttwind-info` shows the speed of the PCIe slot and what the firmware could not start.
@@ -64,7 +71,17 @@ The card was in a slot that gives it PCIe Gen4 x4, 7.9 GB/s. It can do Gen5 x16.
 | Read 4 bytes | 0.93 to 0.99 us |
 | Aim a memory window | 1.3 to 1.5 us |
 
-The driver loaded with Memory Integrity on, after one restart.
+Power of the whole card, as it reports it, with firmware 18.10 and nothing running:
+
+| State | Power |
+|---|---|
+| Highest clock left behind by a program that ended without lowering it | 199 W |
+| Idle, but held open by a program | 138 to 144 W |
+| At rest | 111 to 118 W |
+
+The driver loaded with Memory Integrity on, after one restart. The tests below ran with version
+100.4.2.0. With 100.4.3.0, three calculations of tt-metal's examples gave the right results on a card
+that had just been at rest.
 
 262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed.
 Some of them need no card. The others covered memory windows, all DRAM channels, host memory, the
@@ -144,6 +161,8 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 
 - PCIe Gen4 x4 슬롯(초당 7.9GB)에서 카드 메모리에 쓰는 속도는 초당 5.5~5.7GB, 4바이트를 읽는 시간은
   0.93~0.99마이크로초였습니다.
+- 쉴 때 카드 전체 전력이 138~144W에서 111~118W로 내려갔습니다(펌웨어 18.10). 최고 클럭을 켜 놓은 채 끝난 프로그램이
+  있으면 199W에 머물던 것도 저절로 내려갑니다.
 - "메모리 무결성"을 켜 둔 채로, 다시 시작 한 번으로 설치되었습니다.
 - [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)의 시험 262개를 통과했고 실패는 없었습니다. 카드 없이 도는
   시험도 일부 있습니다. 카드를 재시작하거나 전력 한계를 바꾸는 시험은 뺐습니다. RISC-V 코어에서 작은 프로그램을
@@ -158,6 +177,8 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
   거절하지 않고 가장 가까운 안전한 설정으로 바꿔 넣습니다. 전원 플러그가 덜 꽂힌 것도 알려 줍니다.
 - **더 빠릅니다.** 카드가 PC 메모리를 한 번에 512바이트가 아니라 4096바이트씩 읽고, 자주 쓰는 명령은 줄을 서지
   않고 바로 처리하며, 펌웨어의 답을 기다릴 때 최대 15ms씩 쉬던 것을 없앴습니다.
+- **쉴 때 전기를 덜 씁니다.** 카드를 쓰는 프로그램이 없으면 5초 뒤에 재우고, 다시 열면 먼저 깨웁니다. 18.12보다 오래된
+  펌웨어는 계산 코어를 끄는 기능이 없어서 드라이버가 대신 끕니다.
 - **`ttwind-info`가 더 많이 알려 줍니다.** PCIe 슬롯의 속도와 펌웨어 오류를 보여 주고, `ttwind-info bench`로
   속도를 잴 수 있습니다.
 
