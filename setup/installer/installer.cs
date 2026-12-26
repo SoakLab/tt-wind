@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// tt-wind-setup.exe - one file that installs, updates or removes the driver
-// and its tools. It carries the package that build.ps1 made (payload.zip),
-// unpacks it to C:\Program Files\Tenstorrent and lets setup.ps1 there do the
-// work, so the two ways of installing cannot drift apart.
+// Two programs from one source:
 //
-//   (nothing)   shows what will be done, then installs or updates
-//   /continue   goes on after the restart (started by a one-time task)
-//   /uninstall  removes everything ("Installed apps" calls this)
+// tt-wind-setup.exe installs, updates or removes the driver and its tools. It
+// carries the files that build.ps1 made (payload.zip) and unpacks them to
+// C:\Program Files\Tenstorrent.
+//
+// Uninstall.exe is one of those files, the same program without the payload.
+// It removes everything; with /continue it finishes an installation after the
+// restart (started by a one-time task).
+//
+// What they change in Windows is in setup.ps1, which both carry.
 
 using System;
 using System.Collections.Generic;
@@ -42,18 +45,25 @@ sealed class Setup
     const int RestartNeeded = 3010, CardSilent = 2;   // exit codes of setup.ps1
     static readonly string Target = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tenstorrent");
     static readonly string Self = Assembly.GetExecutingAssembly().Location;
-    static readonly string Installed = Path.Combine(Target, "tt-wind-setup.exe");
-    static readonly string[] Folders = { "driver", "symbols", "tt-smi" };   // replaced as a whole
+    static readonly string Installed = Path.Combine(Target, "Uninstall.exe");
+    static readonly string Logs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Tenstorrent\Logs");
+    static readonly bool Carries = Assembly.GetExecutingAssembly().GetManifestResourceInfo("payload.zip") != null;
+
+    // Everything of ours in Target. Other things there are not touched.
+    static readonly string[] Folders = { "bin", "driver", "tt-smi" };
+    static readonly string[] Files = { "README.md", "LICENSE.txt", "Uninstall.exe" };
+    // Left there by versions before 100.4.6.
+    static readonly string[] OldFiles = { "setup.ps1", "driver-sign.cer", "tt-wind-setup.exe", "tt-wind-uninstall.cmd", "ttwind-info.exe", "ttwind-monitor.exe", "log-*.txt" };
 
     readonly Window window;
-    readonly bool uninstall, update = File.Exists(Installed);
+    readonly bool uninstall, update = Directory.Exists(Path.Combine(Target, "driver"));
     readonly string version = "";
     readonly bool hasTtSmi;
     readonly List<Shape> cores = new List<Shape>();
     readonly List<Tuple<TextBlock, TextBlock>> steps = new List<Tuple<TextBlock, TextBlock>>();
     readonly DispatcherTimer pulse = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
     readonly Random random = new Random(7);
-    bool busy, deleteSelf;
+    bool busy, removed;
     Action next, second;
 
     T Find<T>(string name) where T : class { return (T)window.FindName(name); }
@@ -68,12 +78,13 @@ sealed class Setup
     {
         this.uninstall = uninstall;
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("installer.xaml")) window = (Window)XamlReader.Load(s);
-        using (var zip = Payload())
-        {
-            hasTtSmi = zip.Entries.Any(e => e.FullName.Replace('\\', '/') == "tt-smi/tt-smi.exe");
-            var inf = zip.Entries.First(e => e.Name == "ttwind.inf");
-            using (var r = new StreamReader(inf.Open())) version = Regex.Match(r.ReadToEnd(), @"DriverVer\s*=\s*[^,]+,\s*([\d.]+)").Groups[1].Value;
-        }
+        if (Carries)
+            using (var zip = Payload())
+            {
+                hasTtSmi = zip.Entries.Any(e => e.FullName.Replace('\\', '/') == "tt-smi/tt-smi.exe");
+                var inf = zip.Entries.First(e => e.Name == "ttwind.inf");
+                using (var r = new StreamReader(inf.Open())) version = Regex.Match(r.ReadToEnd(), @"DriverVer\s*=\s*[^,]+,\s*([\d.]+)").Groups[1].Value;
+            }
 
         bool light = !0.Equals(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1));
         window.Resources["Page"] = Paint(light ? "#FFFFFF" : "#17161C");
@@ -94,7 +105,7 @@ sealed class Setup
             DwmSetWindowAttribute(handle, 20, ref dark, 4);
         };
         window.Closing += (o, e) => e.Cancel = busy;
-        window.Closed += (o, e) => { pulse.Stop(); if (deleteSelf) DeleteSelf(); };
+        window.Closed += (o, e) => { pulse.Stop(); if (removed) RemoveFolder(); };
 
         DrawCube();
         Light(0.12);
@@ -275,7 +286,7 @@ sealed class Setup
             {
                 Button("Second", Say("Close"));
                 // through Explorer, so that the monitor does not run as administrator
-                next = () => { Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + Path.Combine(Target, "ttwind-monitor.exe") + "\""); window.Close(); };
+                next = () => { Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + Path.Combine(Target, @"bin\ttwind-monitor.exe") + "\""); window.Close(); };
             }
         }
         else
@@ -350,7 +361,7 @@ sealed class Setup
             }
             else
             {
-                if (!string.Equals(Self, Installed, StringComparison.OrdinalIgnoreCase)) Unpack();
+                if (Carries) Unpack();
                 code = RunScript("setup");
             }
         }
@@ -401,7 +412,7 @@ sealed class Setup
     {
         Write(Say("Copying files to {0}", Target));
         Directory.CreateDirectory(Target);
-        foreach (string folder in Folders.Select(f => Path.Combine(Target, f)).Where(Directory.Exists)) Directory.Delete(folder, true);
+        Delete(Folders, OldFiles);
         using (var zip = Payload())
             foreach (var entry in zip.Entries.Where(x => x.Name != ""))
             {
@@ -409,20 +420,22 @@ sealed class Setup
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 entry.ExtractToFile(path, true);
             }
-        File.Copy(Self, Installed, true);
+    }
 
-        // An earlier package wrote down there how Windows was set up before it.
-        string before = Path.Combine(Path.GetDirectoryName(Self), "state.json"), state = Path.Combine(Target, "state.json");
-        if (File.Exists(before) && !File.Exists(state)) File.Copy(before, state);
+    static void Delete(IEnumerable<string> folders, IEnumerable<string> files)
+    {
+        if (!Directory.Exists(Target)) return;
+        foreach (string folder in folders.Select(f => Path.Combine(Target, f)).Where(Directory.Exists)) Directory.Delete(folder, true);
+        foreach (string file in files.SelectMany(f => Directory.GetFiles(Target, f)).Where(f => !string.Equals(f, Self, StringComparison.OrdinalIgnoreCase))) File.Delete(file);
     }
 
     int RunScript(string step)
     {
-        string script = Path.Combine(Target, "setup.ps1");
-        if (!File.Exists(script)) throw new IOException(Say("Missing: {0}", script));
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '" + script.Replace("'", "''") + "' -Step " + step + "; exit $LASTEXITCODE\"")
-        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Target };
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"[Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
+            ". ([scriptblock]::Create((New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)).ReadToEnd())) " +
+            "-Step " + step + " -Root '" + Target.Replace("'", "''") + "'\"")
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Environment.SystemDirectory };
         using (var p = new Process { StartInfo = info })
         {
             DataReceivedEventHandler show = (o, e) => { if (e.Data != null) Write(e.Data); };
@@ -431,6 +444,8 @@ sealed class Setup
             p.Start();
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
+            using (var script = Assembly.GetExecutingAssembly().GetManifestResourceStream("setup.ps1")) script.CopyTo(p.StandardInput.BaseStream);
+            p.StandardInput.Close();
             p.WaitForExit();
             return p.ExitCode;
         }
@@ -438,23 +453,24 @@ sealed class Setup
 
     void RemoveFiles()
     {
-        foreach (string folder in Folders.Select(f => Path.Combine(Target, f)).Where(Directory.Exists)) Directory.Delete(folder, true);
-        foreach (string file in Directory.GetFiles(Target).Where(f => !string.Equals(f, Self, StringComparison.OrdinalIgnoreCase))) File.Delete(file);
-        deleteSelf = true;
+        Delete(Folders, Files.Concat(OldFiles).Concat(new[] { "state.json" }));
+        if (Directory.Exists(Logs)) Directory.Delete(Logs, true);
+        removed = true;
     }
 
-    // A running program cannot delete itself. The folder goes only if it is empty.
-    static void DeleteSelf()
+    // A running program cannot delete itself. The folders go only if they are empty.
+    static void RemoveFolder()
     {
         Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            "/c ping -n 3 127.0.0.1 >nul & del \"" + Installed + "\" & rmdir \"" + Target + "\"")
+            "/c ping -n 3 127.0.0.1 >nul & del \"" + Installed + "\" & rmdir \"" + Target + "\" & rmdir \"" + Path.GetDirectoryName(Logs) + "\"")
         { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory });
     }
 
     [STAThread]
     static void Main(string[] args)
     {
-        var setup = new Setup(args.Contains("/uninstall"), args.Contains("/continue"));
+        bool goOn = args.Contains("/continue");
+        var setup = new Setup(args.Contains("/uninstall") || !Carries && !goOn, goOn);
         new Application().Run(setup.window);
     }
 }

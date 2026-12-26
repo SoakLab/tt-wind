@@ -50,7 +50,6 @@ Open the monitor|상태 창 열기|モニターを開く|打开监视器|開啟�
 It did not work|끝내지 못했습니다|完了できませんでした|未能完成|未能完成|Es hat nicht geklappt|Échec de l’opération|No se pudo completar
 The reason is at the end of the text below.|아래 글의 끝에 이유가 있습니다.|理由は下の文章の最後にあります。|原因在下方文本的末尾。|原因在下方文字的末尾。|Der Grund steht am Ende des folgenden Texts.|La raison figure à la fin du texte ci-dessous.|El motivo está al final del texto siguiente.
 Close tt-smi and other programs that use the card, then try again.|tt-smi처럼 카드를 쓰는 프로그램을 닫고 다시 해 주세요.|tt-smi など、カードを使うプログラムを閉じてからもう一度お試しください。|请关闭 tt-smi 和其他使用加速卡的程序，然后重试。|請關閉 tt-smi 和其他使用加速卡的程式，然後再試一次。|Schließen Sie tt-smi und andere Programme, die die Karte verwenden, und versuchen Sie es erneut.|Fermez tt-smi et les autres programmes qui utilisent la carte, puis réessayez.|Cierre tt-smi y los demás programas que usan la tarjeta e inténtelo de nuevo.
-Missing: {0}|파일이 없습니다: {0}|ファイルがありません: {0}|缺少文件：{0}|缺少檔案：{0}|Fehlt: {0}|Fichier manquant : {0}|Falta: {0}
 Copying files to {0}|파일 복사: {0}|ファイルのコピー先: {0}|正在将文件复制到 {0}|正在將檔案複製到 {0}|Dateien werden kopiert nach {0}|Copie des fichiers vers {0}|Copiando archivos en {0}
 Tenstorrent card monitor|Tenstorrent 카드 상태|Tenstorrent カードモニター|Tenstorrent 加速卡监视器|Tenstorrent 加速卡監視器|Tenstorrent-Kartenmonitor|Moniteur de carte Tenstorrent|Monitor de tarjeta Tenstorrent
 This needs driver {0} or newer.|드라이버 {0} 이상이 필요합니다.|ドライバー {0} 以降が必要です。|需要 {0} 或更高版本的驱动程序。|需要 {0} 或更新版本的驅動程式。|Dafür ist der Treiber {0} oder neuer nötig.|Le pilote {0} ou plus récent est requis.|Se necesita el controlador {0} o posterior.

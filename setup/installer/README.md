@@ -1,0 +1,67 @@
+# Tenstorrent driver for Windows (tt-wind)
+
+An unofficial community driver for the Blackhole cards p100a, p150a and p150b.
+Not made or supported by Tenstorrent.
+
+## Programs
+
+| Program | What it does | How to start it |
+| --- | --- | --- |
+| Card monitor | Power, clock and temperatures as graphs | Start menu > Tenstorrent, or `ttwind-monitor` |
+| tt-smi | Tenstorrent's status program | `tt-smi` in any command window |
+| ttwind-info | Checks the driver and the card | `ttwind-info` in any command window |
+
+tt-smi is there only if it was built into the setup program. On p150 cards do not use `tt-smi -r` or
+the commands `reset`, `arcmsg` and `sysmemtest` of ttwind-info: they have not been tried there.
+
+## Folders
+
+| Folder | Contents |
+| --- | --- |
+| `bin` | The card monitor and ttwind-info |
+| `driver` | The driver, and the certificate it is signed with |
+| `tt-smi` | tt-smi and the files it needs |
+
+Logs of installing are in `C:\ProgramData\Tenstorrent\Logs`.
+
+## Remove
+
+Settings > Apps > Installed apps, Start menu > Tenstorrent, or `Uninstall.exe` in this folder. It removes
+the driver and these files and puts the Windows settings back. Restart the PC to finish.
+
+Source code and help: https://github.com/luxlith/tt-wind
+
+---
+
+# 윈도우용 Tenstorrent 드라이버 (tt-wind)
+
+Blackhole 카드 p100a, p150a, p150b를 윈도우에서 쓰게 해 주는 비공식 드라이버입니다.
+Tenstorrent가 만들거나 지원하지 않습니다.
+
+## 프로그램
+
+| 프로그램 | 하는 일 | 여는 방법 |
+| --- | --- | --- |
+| 카드 상태 창 | 전력, 클럭, 온도를 그래프로 보여 줍니다 | 시작 메뉴 > Tenstorrent, 또는 `ttwind-monitor` |
+| tt-smi | Tenstorrent가 만든 상태 확인 프로그램 | 아무 명령 창에서나 `tt-smi` |
+| ttwind-info | 드라이버와 카드를 점검합니다 | 아무 명령 창에서나 `ttwind-info` |
+
+tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. p150에서는 `tt-smi -r`과 ttwind-info의 `reset`,
+`arcmsg`, `sysmemtest` 명령을 쓰지 마세요. 아직 시험해 보지 않았습니다.
+
+## 폴더
+
+| 폴더 | 들어 있는 것 |
+| --- | --- |
+| `bin` | 카드 상태 창과 ttwind-info |
+| `driver` | 드라이버와, 드라이버에 서명한 인증서 |
+| `tt-smi` | tt-smi와 거기에 필요한 파일 |
+
+설치 기록은 `C:\ProgramData\Tenstorrent\Logs`에 있습니다.
+
+## 제거
+
+설정 > 앱 > 설치된 앱, 시작 메뉴 > Tenstorrent, 또는 이 폴더의 `Uninstall.exe`에서 제거합니다. 드라이버와 이 파일들을
+지우고 윈도우 설정을 되돌립니다. PC를 다시 시작하면 끝납니다.
+
+소스 코드와 도움말: https://github.com/luxlith/tt-wind

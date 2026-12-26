@@ -9,7 +9,8 @@
     Microsoft's licence terms.
 
     The result folder holds tt-wind-setup.exe, which installs everything by
-    itself, and also its parts: the driver, the tools and the install scripts. The driver is signed with a certificate made for this build,
+    itself, the installed files as they are in it (files\), and the driver's
+    symbols. The driver is signed with a certificate made for this build,
     whose private key is deleted right after signing.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File setup\build.ps1
@@ -35,7 +36,9 @@ if (-not $Out)      { $Out = "$repo\build\package" }
 if (-not $Packages) { $Packages = "$repo\build\packages" }
 $Out      = (Get-FullPath $Out).TrimEnd('\')
 $Packages = (Get-FullPath $Packages).TrimEnd('\')
-New-Item -ItemType Directory -Force $Packages, "$Out\driver", "$Out\symbols", "$obj\sim", "$obj\driver", "$obj\info" | Out-Null
+$files = "$Out\files"    # what ends up in C:\Program Files\Tenstorrent
+if (Test-Path $files) { Remove-Item $files -Recurse -Force }
+New-Item -ItemType Directory -Force $Packages, "$files\bin", "$files\driver", "$Out\symbols", "$obj\sim", "$obj\driver", "$obj\info" | Out-Null
 
 # ---- compiler ----
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -92,7 +95,7 @@ Invoke-Tool $cl (@('/nologo', '/c', '/MP', '/FS', '/Zi', '/W4', '/WX', '/wd4324'
     '/DKMDF_VERSION_MAJOR=1', '/DKMDF_VERSION_MINOR=33', '/DPOOL_NX_OPTIN=1', '/DNDEBUG', '/DDEPRECATE_DDK_FUNCTIONS=1',
     "/I$wdk\Include\$kit\km\crt", "/I$wdk\Include\$kit\km", "/I$wdk\Include\$kit\shared", "/I$sdk\Include\$kit\shared",
     "/I$sdk\Include\$kit\um", "/I$wdk\Include\wdf\kmdf\1.33", "/I$vc\include") + ($sources | ForEach-Object { "$repo\driver\$_" }))
-Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" (@('/nologo', '/WX', "/OUT:$Out\driver\ttwind.sys", '/DEBUG', "/PDB:$Out\symbols\ttwind.pdb",
+Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" (@('/nologo', '/WX', "/OUT:$files\driver\ttwind.sys", '/DEBUG', "/PDB:$Out\symbols\ttwind.pdb",
     '/PDBALTPATH:ttwind.pdb', '/RELEASE', '/MACHINE:X64', '/DRIVER', '/KERNEL', '/SUBSYSTEM:NATIVE,10.00', '/VERSION:10.0',
     '/ENTRY:FxDriverEntry', '/NODEFAULTLIB', '/MANIFEST:NO', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', '/DYNAMICBASE', '/NXCOMPAT',
     '/GUARD:CF', '/CETCOMPAT', '/MERGE:_TEXT=.text', '/MERGE:_PAGE=PAGE', '/SECTION:INIT,d',
@@ -101,49 +104,46 @@ Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" (@('/nologo', '/WX', "/OUT:$Out\drive
     ($sources | ForEach-Object { "$obj\driver\" + [IO.Path]::ChangeExtension($_, 'obj') }))
 
 # ---- ttwind-info ----
-Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', "/Fo$obj\info/", "/Fe$Out\ttwind-info.exe") + $userInc +
+Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', "/Fo$obj\info/", "/Fe$files\bin\ttwind-info.exe") + $userInc +
     "$repo\tools\ttwind-info\ttwind-info.c" + '/link' + $userLib + 'cfgmgr32.lib')
 
 # ---- driver package ----
-Copy-Item "$repo\driver\ttwind.inf" "$Out\driver\ttwind.inf" -Force
-Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$Out\driver\ttwind.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
-if (Test-Path "$Out\driver\ttwind.cat") { Remove-Item "$Out\driver\ttwind.cat" }
-Invoke-Tool "$wdk\bin\$kit\x86\Inf2Cat.exe" "/driver:$Out\driver", '/os:10_X64', '/uselocaltime'
+Copy-Item "$repo\driver\ttwind.inf" "$files\driver\ttwind.inf"
+Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\ttwind.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
+Invoke-Tool "$wdk\bin\$kit\x86\Inf2Cat.exe" "/driver:$files\driver", '/os:10_X64', '/uselocaltime'
 
 # ---- signature ----
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=tt-wind local test signing' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(10)
 try {
-    Invoke-Tool "$sdk\bin\$kit\x64\signtool.exe" 'sign', '/fd', 'sha256', '/sha1', $cert.Thumbprint, '/s', 'My', "$Out\driver\ttwind.sys", "$Out\driver\ttwind.cat"
-    Export-Certificate -Cert $cert -FilePath "$Out\driver-sign.cer" | Out-Null
+    Invoke-Tool "$sdk\bin\$kit\x64\signtool.exe" 'sign', '/fd', 'sha256', '/sha1', $cert.Thumbprint, '/s', 'My', "$files\driver\ttwind.sys", "$files\driver\ttwind.cat"
+    Export-Certificate -Cert $cert -FilePath "$files\driver\ttwind.cer" | Out-Null
 } finally {
     Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
     # Windows also leaves a public copy among the intermediate authorities.
     Get-ChildItem Cert:\CurrentUser\CA | Where-Object Thumbprint -eq $cert.Thumbprint | Remove-Item
 }
 
-Copy-Item "$PSScriptRoot\setup.ps1", "$PSScriptRoot\*.cmd" $Out -Force
-
-# ---- card monitor and setup program ----
-$csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" # part of Windows
-$cs  = '/nologo', '/warnaserror', '/optimize', '/codepage:65001', '/utf8output', '/target:winexe', "/win32icon:$PSScriptRoot\installer\ttwind.ico",
+# ---- card monitor, uninstaller and setup program ----
+$net = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319" # part of Windows
+$installer = "$PSScriptRoot\installer"
+"[assembly: System.Reflection.AssemblyVersion(`"$($stamp.TimeStamp)`")]" | Set-Content "$obj\version.cs"
+$common  = '/nologo', '/warnaserror', '/optimize', '/codepage:65001', '/utf8output', '/target:winexe', "/win32icon:$installer\ttwind.ico",
     "/resource:$repo\tools\common\languages.txt,languages.txt"
-$words = "$repo\tools\common\words.cs"
-Invoke-Tool $csc ($cs + "/out:$Out\ttwind-monitor.exe" + $words + "$repo\tools\ttwind-monitor\ttwind-monitor.cs")
+$windows = "/win32manifest:$installer\installer.manifest", "/resource:$installer\installer.xaml,installer.xaml", "/resource:$installer\setup.ps1,setup.ps1",
+    "/lib:$net\WPF", '/r:PresentationFramework.dll', '/r:PresentationCore.dll', '/r:WindowsBase.dll', '/r:System.Xaml.dll',
+    '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll'
+$code    = "$obj\version.cs", "$repo\tools\common\words.cs"
+Invoke-Tool "$net\csc.exe" ($common + "/out:$files\bin\ttwind-monitor.exe" + $code + "$repo\tools\ttwind-monitor\ttwind-monitor.cs")
+Invoke-Tool "$net\csc.exe" ($common + $windows + "/out:$files\Uninstall.exe" + $code + "$installer\installer.cs")
 
-Copy-Item "$repo\LICENSE" "$Out\LICENSE.txt" -Force
-$payload = "$obj\payload"
-if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
-New-Item -ItemType Directory $payload | Out-Null
-Copy-Item "$Out\driver", "$Out\driver-sign.cer", "$Out\setup.ps1", "$Out\ttwind-info.exe", "$Out\ttwind-monitor.exe", "$Out\LICENSE.txt", "$PSScriptRoot\installer\tt-wind-uninstall.cmd" $payload -Recurse
+Copy-Item "$repo\LICENSE" "$files\LICENSE.txt"
+Copy-Item "$installer\README.md" $files
 if ($TtSmi) {
     if (-not (Test-Path "$TtSmi\tt-smi.exe")) { throw "No tt-smi.exe in $TtSmi" }
-    Copy-Item $TtSmi "$payload\tt-smi" -Recurse
+    Copy-Item $TtSmi "$files\tt-smi" -Recurse
 }
 if (Test-Path "$obj\payload.zip") { Remove-Item "$obj\payload.zip" }
-[IO.Compression.ZipFile]::CreateFromDirectory($payload, "$obj\payload.zip")
-Invoke-Tool $csc ($cs + "/out:$Out\tt-wind-setup.exe" + "/win32manifest:$PSScriptRoot\installer\installer.manifest" + "/resource:$obj\payload.zip,payload.zip" +
-    "/resource:$PSScriptRoot\installer\installer.xaml,installer.xaml" + "/lib:$(Split-Path $csc)\WPF" +
-    '/r:PresentationFramework.dll' + '/r:PresentationCore.dll' + '/r:WindowsBase.dll' + '/r:System.Xaml.dll' +
-    '/r:System.IO.Compression.dll' + '/r:System.IO.Compression.FileSystem.dll' + $words + "$PSScriptRoot\installer\installer.cs")
+[IO.Compression.ZipFile]::CreateFromDirectory($files, "$obj\payload.zip")
+Invoke-Tool "$net\csc.exe" ($common + $windows + "/resource:$obj\payload.zip,payload.zip" + "/out:$Out\tt-wind-setup.exe" + $code + "$installer\installer.cs")
 
 Write-Host "`nDone. To install, run tt-wind-setup.exe in $Out" -ForegroundColor Green

@@ -132,15 +132,26 @@ the driver version as 0.0.0 on Windows.
    `C:\Program Files\Tenstorrent`. The first time it asks for a restart (Restart, not Shut down:
    after that, Windows keeps the old setting if its fast startup is on) and goes on by itself once an
    administrator signs in. It ends with the status of the card.
-4. Only if step 3 says that the driver did not load: run `3_core_isolation_off.cmd` in the same folder,
-   restart the PC and run the setup program again. This turns off Memory Integrity, a protection of
-   Windows. Microsoft's
+4. Only if step 3 says that the driver did not load: turn off Memory Integrity in Windows Security >
+   Device security > Core isolation, restart the PC and run the setup program again. That switches off
+   a protection of Windows. Microsoft's
    [documentation](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)
    says that a driver signed like this one loads with it on, but one PC refused another such driver
    until it was off.
 
 Add `-TtSmi <folder with tt-smi.exe>` in step 2 to put [tt-smi](https://github.com/tenstorrent/tt-smi)
-into the setup program too. `1_prepare.cmd` and `2_install.cmd` still install the driver alone.
+into the setup program too. This is what it installs:
+
+```
+C:\Program Files\Tenstorrent\
+   README.md, LICENSE.txt, Uninstall.exe
+   bin\       ttwind-monitor.exe, ttwind-info.exe
+   driver\    the driver and its certificate
+   tt-smi\    tt-smi.exe, if it was built in
+C:\ProgramData\Tenstorrent\Logs\
+```
+
+`bin` and `tt-smi` are put on the Path, and the Start menu gets a Tenstorrent folder.
 
 ![The setup program](docs/images/tt-wind-setup.png)
 
@@ -152,20 +163,19 @@ Then, while no other program uses the card, `ttwind-info bench` measures its spe
 a second and puts back the 2 MiB of card memory that it uses.
 
 To go back, choose "Remove the Tenstorrent driver" in the Start menu and restart. The same is in
-Settings > Apps > Installed apps, in the setup program, and behind the command `tt-wind-uninstall`.
+Settings > Apps > Installed apps, in the setup program, and in `Uninstall.exe` in the folder above.
 It removes every version of this driver, its certificates, `C:\Program Files\Tenstorrent`, and its entries
 in the Path, the Start menu and Installed apps. Test signing and Memory Integrity go back to what they
 were. If a program from that folder is still open, it stops before it changes anything. Removing has been
-rehearsed with stand-ins for the Windows commands, not yet on a real installation. If you installed
-with the `.cmd` files, run `undo.cmd` instead.
+rehearsed with stand-ins for the Windows commands, not yet on a real installation.
 
 If the PC no longer starts, switch it off and on until Windows shows its recovery screen (two or
 three times). In Troubleshoot > Advanced options > Command Prompt, run
-`bcdedit /set {default} testsigning off`. Windows then starts without the driver, and `undo.cmd`
-removes it. Or switch the PC off, take the card out, start it and run `undo.cmd`.
+`bcdedit /set {default} testsigning off`. Windows then starts without the driver, and `Uninstall.exe`
+removes it. Or switch the PC off, take the card out, start it and run `Uninstall.exe`.
 
 If you try this on a card, please [open an issue](../../issues) with the output of step 3. It is
-also in the `log-setup` file in `C:\Program Files\Tenstorrent`; delete the PC and account names at the top of
+also in the newest file in `C:\ProgramData\Tenstorrent\Logs`; delete the PC and account names at the top of
 that file first.
 
 ## Compared with the Linux driver
@@ -240,27 +250,36 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 3. 작업하던 것을 저장하고 `build\package\tt-wind-setup.exe`를 실행합니다. `C:\Program Files\Tenstorrent`에 설치됩니다.
    처음에는 다시 시작하라고 나옵니다. 꼭 "다시 시작"을 고르세요. 윈도우의 빠른 시작이 켜져 있으면, 시스템 종료 후
    켜는 것으로는 적용되지 않습니다. 관리자 계정으로 로그인하면 이어서 설치하고, 카드가 응답하는지 확인합니다.
-4. 3번에서 드라이버가 올라오지 않았다고 나올 때만 같은 폴더의 `3_core_isolation_off.cmd`를 실행하고, 다시 시작한 뒤
-   설치 파일을 다시 실행합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계입니다. [마이크로소프트 문서](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)에는
+4. 3번에서 드라이버가 올라오지 않았다고 나올 때만 Windows 보안 > 장치 보안 > 코어 격리에서 "메모리 무결성"을 끄고, 다시 시작한 뒤
+   설치 파일을 다시 실행합니다. 윈도우의 보호 기능 하나를 끄는 일입니다. [마이크로소프트 문서](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)에는
    켜 둔 채로도 이런 서명의 드라이버가 올라간다고 되어 있지만, 비슷한 드라이버가 막힌 PC도 있었습니다.
 
 2번에 `-TtSmi <tt-smi.exe가 있는 폴더>`를 붙이면 [tt-smi](https://github.com/tenstorrent/tt-smi)도 설치 파일에 들어갑니다.
-드라이버만 설치하려면 전처럼 `1_prepare.cmd`와 `2_install.cmd`를 써도 됩니다.
+설치되는 모양은 이렇습니다. `bin`과 `tt-smi`는 Path에 들어가고, 시작 메뉴에는 Tenstorrent 폴더가 생깁니다.
+
+```
+C:\Program Files\Tenstorrent\
+   README.md, LICENSE.txt, Uninstall.exe
+   bin\       ttwind-monitor.exe, ttwind-info.exe
+   driver\    드라이버와 인증서
+   tt-smi\    tt-smi.exe (설치 파일에 넣었을 때)
+C:\ProgramData\Tenstorrent\Logs\    설치 기록
+```
 
 **제거하기:** 시작 메뉴에서 "Tenstorrent 드라이버 제거"를 누르고, 끝나면 다시 시작합니다. 윈도우 설정의 "설치된 앱",
-설치 프로그램의 "제거" 단추, 명령 창의 `tt-wind-uninstall`도 같은 일을 합니다. 이 드라이버의 모든 버전, 등록한 인증서,
+설치 프로그램의 "제거" 단추, 위 폴더의 `Uninstall.exe`도 같은 일을 합니다. 이 드라이버의 모든 버전, 등록한 인증서,
 `C:\Program Files\Tenstorrent` 폴더, Path와 시작 메뉴와 "설치된 앱"에 넣은 항목을 지우고, 테스트 서명과 메모리 무결성을
 처음 상태로 되돌립니다. 그 폴더의 프로그램이 켜져 있으면 아무것도 바꾸지 않고 멈춥니다. 윈도우 명령을 흉내 낸 연습으로
-확인했고, 실제로 설치된 것을 지워 보지는 않았습니다. `.cmd` 파일로 설치했으면 `undo.cmd`를 실행합니다.
+확인했고, 실제로 설치된 것을 지워 보지는 않았습니다.
 
 PC가 켜지지 않으면 복구 화면이 나올 때까지 두세 번 껐다 켭니다. 문제 해결 > 고급 옵션 > 명령 프롬프트에서
-`bcdedit /set {default} testsigning off`를 실행하면 윈도우가 이 드라이버 없이 켜지고, 그다음 `undo.cmd`로
-지우면 됩니다. 전원을 끄고 카드를 뺀 뒤, 켜서 `undo.cmd`를 실행해도 됩니다.
+`bcdedit /set {default} testsigning off`를 실행하면 윈도우가 이 드라이버 없이 켜지고, 그다음 `Uninstall.exe`로
+지우면 됩니다. 전원을 끄고 카드를 뺀 뒤, 켜서 `Uninstall.exe`를 실행해도 됩니다.
 
 설치가 잘 되었으면 카드를 쓰는 다른 프로그램이 없을 때 `ttwind-info bench`로 속도를 재 볼 수 있습니다. 1초쯤
 걸리고, 쓴 자리는 원래 내용으로 되돌려 놓습니다.
 
-실제 카드에서 써 보셨다면 3번의 결과를 [이슈](../../issues)로 알려 주세요. `C:\Program Files\Tenstorrent`의 `log-setup` 파일에도
+실제 카드에서 써 보셨다면 3번의 결과를 [이슈](../../issues)로 알려 주세요. `C:\ProgramData\Tenstorrent\Logs`의 가장 새 파일에도
 남아 있습니다. 파일 맨 위에 PC와 계정 이름이 적혀 있으니 지우고 올려 주세요.
 
 ## Position in the stack
