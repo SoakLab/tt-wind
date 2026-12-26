@@ -115,13 +115,26 @@ function Show-Info([string[]]$Command) {
 function Add-TaskManagerView {
     if ([Environment]::OSVersion.Version.Build -lt 26100) { return }
     try {
-        pnputil /add-driver "$Root\driver\taskmgr\ttwindtm.inf" /install | Out-Host
-        if ($LASTEXITCODE -notin 0, 259, 3010) { throw "pnputil: $LASTEXITCODE" }   # 259: no device has it yet
+        # Anew each time: the service makes the devices again, and an older version cannot stay by its number.
+        & "$Root\bin\ttwind-taskmgr.exe" remove | Out-Host
+        Remove-DriverPackage 'ttwindtm.inf'
+        pnputil /add-driver "$Root\driver\taskmgr\ttwindtm.inf" | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "pnputil: $LASTEXITCODE" }
         if (-not (Get-Service $viewService -ErrorAction SilentlyContinue)) {
             New-Service $viewService "`"$Root\bin\ttwind-taskmgr.exe`"" -DisplayName 'Tenstorrent cards in Task Manager (tt-wind)' -StartupType Automatic | Out-Null
             sc.exe failure $viewService reset= 86400 actions= restart/5000 | Out-Host
         }
         Start-Service $viewService
+        # One device for each card that works, within a few seconds.
+        $cards = @(Get-Card | Where-Object Status -eq 'OK').Count
+        for ($i = 0; $i -lt 20; $i++) {
+            $views = @(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'ROOT\TTWIND\*' })
+            $good = @($views | Where-Object Status -eq 'OK').Count
+            if ($good -ge $cards) { break }
+            Start-Sleep -Seconds 1
+        }
+        Write-Host "In Task Manager: $good of $cards"
+        if ($good -lt $cards) { throw "$good / $cards $($views.Problem)" }
     } catch {
         Write-Warning (Say "The card will not be shown in Task Manager: $_" "작업 관리자에는 카드가 나오지 않습니다: $_")
     }
@@ -137,6 +150,15 @@ function Remove-DriverPackage([string]$Inf) {
     foreach ($driver in (Get-WindowsDriver -Online | Where-Object { (Split-Path $_.OriginalFileName -Leaf) -eq $Inf })) {
         pnputil /delete-driver $driver.Driver /uninstall /force | Out-Host
         if ($LASTEXITCODE -notin 0, 3010) { throw (Say "Windows could not remove $($driver.Driver) (code $LASTEXITCODE)." "윈도우가 $($driver.Driver) 를 지우지 못했습니다(코드 $LASTEXITCODE).") }
+    }
+}
+# Earlier versions of the card driver, which Windows keeps after an update. Only when the new
+# one works. Without /force pnputil refuses a package that a device still uses, so that one stays.
+function Remove-OldDriver([string[]]$InUse) {
+    if (-not $InUse) { return }
+    foreach ($driver in (Get-WindowsDriver -Online | Where-Object { (Split-Path $_.OriginalFileName -Leaf) -eq 'ttwind.inf' -and $_.Driver -notin $InUse })) {
+        Write-Host "Earlier version $($driver.Version), $($driver.Driver)"
+        pnputil /delete-driver $driver.Driver | Out-Host
     }
 }
 
@@ -278,6 +300,9 @@ try {
                 Write-Warning (Say 'The driver loaded, but the card did not answer as expected. See the exit codes above.' `
                                    '드라이버는 올라왔지만 카드가 예상대로 응답하지 않았습니다. 위에서 exit code 가 0이 아닌 항목을 확인하세요.')
             } else {
+                if ($pnputil -ne 3010) {
+                    Remove-OldDriver ($cards | ForEach-Object { (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_DriverInfPath).Data })
+                }
                 Write-Host (Say "`nThe driver is installed and the card answers." "`n드라이버가 설치되었고 카드도 정상으로 응답합니다.") -ForegroundColor Green
             }
         } elseif ($pnputil -ne 3010) {

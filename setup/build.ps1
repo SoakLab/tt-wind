@@ -108,9 +108,19 @@ Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" ($kernelLink + "/OUT:$files\driver\tt
 # ---- the cards in Task Manager: driver and service ----
 # WDDM 2.6 is the first version with compute-only drivers. The service asks
 # for them with D3DKMTEnumAdapters3, which is declared from 2.7 on.
+#
+# The version of such a driver begins with that of the driver model, and the file
+# has the same one as the INF ("Driver Versioning" on the page about WDDM 2.1 of
+# Microsoft's documentation). Windows 11 checks that from 21.x on and refuses the
+# device otherwise: STATUS_DEVICE_CONFIGURATION_ERROR. 100.4.6.1 becomes 26.0.406.1.
+$v = [version]$stamp.TimeStamp
+$viewVersion = "26.0.$($v.Minor * 100 + $v.Build).$($v.Revision)"
+Invoke-Tool "$sdk\bin\$kit\x64\rc.exe" '/nologo', "/dVERSION=$($viewVersion -replace '\.', ',')", "/dVERSION_TEXT=\`"$viewVersion\`"",
+    "/I$sdk\Include\$kit\um", "/I$sdk\Include\$kit\shared", "/fo$obj\taskmgr\ttwindtm.res", "$repo\taskmgr\ttwindtm.rc"
 Invoke-Tool $cl ($kernelCompile + '/wd4115' + '/std:c17' + '/DDXGKDDI_INTERFACE_VERSION=0xB004' + "/Fo$obj\taskmgr/" + "/Fd$obj\taskmgr\ttwindtm.pdb" + "$repo\taskmgr\ttwindtm.c")
 Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" ($kernelLink + "/OUT:$files\driver\taskmgr\ttwindtm.sys" + "/PDB:$Out\symbols\ttwindtm.pdb" + '/PDBALTPATH:ttwindtm.pdb' +
-    '/ENTRY:GsDriverEntry' + 'displib.lib' + 'ntstrsafe.lib' + "$obj\taskmgr\ttwindtm.obj")
+    '/ENTRY:GsDriverEntry' + 'displib.lib' + 'ntstrsafe.lib' + "$obj\taskmgr\ttwindtm.obj" + "$obj\taskmgr\ttwindtm.res")
+if ((Get-Item "$files\driver\taskmgr\ttwindtm.sys").VersionInfo.FileVersion -ne $viewVersion) { throw 'ttwindtm.sys has the wrong version' }
 Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4204', '/wd4221', '/wd4115', '/O2', '/MT', '/std:c17', '/DUNICODE', '/D_UNICODE',
     '/DDXGKDDI_INTERFACE_VERSION=0xC004', "/Fo$obj\taskmgr/", "/Fe$files\bin\ttwind-taskmgr.exe") + $userInc +
     "$repo\taskmgr\ttwind-taskmgr.c" + '/link' + $userLib + 'gdi32.lib' + 'setupapi.lib' + 'newdev.lib' + 'cfgmgr32.lib' + 'advapi32.lib')
@@ -121,7 +131,7 @@ Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', 
 
 # ---- driver packages ----
 Copy-Item "$repo\taskmgr\ttwindtm.inf" "$files\driver\taskmgr"
-Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\taskmgr\ttwindtm.inf", '-a', 'amd64', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
+Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\taskmgr\ttwindtm.inf", '-a', 'amd64', '-d', $stamp.DateStamp, '-v', $viewVersion, '-n'
 Copy-Item "$repo\driver\ttwind.inf" "$files\driver\ttwind.inf"
 Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\ttwind.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
 # makes the catalogs of both folders
