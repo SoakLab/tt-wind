@@ -1157,6 +1157,19 @@ out_close:
     return rc;
 }
 
+/* The numbers of what the firmware reports, see g_tags. */
+enum {
+    TAG_SHUTDOWN_TEMP = 10, TAG_CHIP_TEMP = 11,
+    TAG_GDDR_STATUS = 22, TAG_FIRMWARE = 28, TAG_HEARTBEAT = 32,
+    TAG_ENABLED_GDDR = 36, TAG_CORRECTED = 46,
+    TAG_UNCORRECTED = 50, TAG_GDDR_TEMP = 51, TAG_POWER_LIMIT = 53,
+    TAG_POWER = 54, TAG_THROTTLE_TEMP = 56, TAG_THERM_TRIPS = 60,
+    TAG_MRISC_SILENT = 99,
+};
+static BOOL read_list(HANDLE h, TTWIND_TELEMETRY_LIST_OUT *list);
+static BOOL find_tag(const TTWIND_TELEMETRY_LIST_OUT *list, unsigned tag,
+                     unsigned *value);
+
 /* --- bench --------------------------------------------------------------- */
 
 #define WINDOW_SIZE ((size_t)TTWIND_TLB_WINDOW_SIZE_2M)
@@ -1272,6 +1285,40 @@ static void copy_from_card(char *buffer, char *card)
 }
 
 /*
+ * Does each GDDR chip keep what is written to it? Writes 2 MiB, reads them
+ * back and restores them. Returns one bit for each chip that does not. The
+ * tiles of the working chips come first in translated coordinates, three to a
+ * chip, twelve to a column (tt-umd, blackhole_coordinate_manager.cpp).
+ */
+static unsigned memory_that_forgets(HANDLE h, const WINDOW *wc, unsigned chips,
+                                    char *saved, char *pattern, char *back)
+{
+    unsigned chip, bad = 0;
+    size_t i;
+
+    for (chip = 0; chip < chips; chip++) {
+        if (!aim_at(h, wc, BENCH_X + chip / 4, BENCH_Y + chip % 4 * 3,
+                    BENCH_ADDR, TTWIND_NOC_ORDERING_RELAXED)) {
+            bad |= 1u << chip;
+            continue;
+        }
+        copy_from_card(saved, wc->Va);
+        /* never what is there already */
+        for (i = 0; i < WINDOW_SIZE / 8; i++)
+            ((unsigned __int64 *)pattern)[i] =
+                ~((unsigned __int64 *)saved)[i] ^ (i + chip) * 0x9E3779B97F4A7C15ull;
+        copy_to_card(wc->Va, pattern);
+        (void)read32(wc->Va + WINDOW_SIZE - 4);
+        copy_from_card(back, wc->Va);
+        if (memcmp(back, pattern, WINDOW_SIZE) != 0)
+            bad |= 1u << chip;
+        copy_to_card(wc->Va, saved);
+        (void)read32(wc->Va + WINDOW_SIZE - 4);
+    }
+    return bad;
+}
+
+/*
  * bench: time the operations that programs like tt-umd are made of. Both
  * windows show the same 2 MiB, one uncached and one write-combined.
  */
@@ -1381,6 +1428,22 @@ out_restore:
     wrong |= memcmp(back, saved, WINDOW_SIZE) != 0;
     printf("  Data          : %s\n",
            wrong ? "WRONG, not what was written" : "correct");
+    {
+        static TTWIND_TELEMETRY_LIST_OUT list;
+        unsigned enabled = 0, chips = 0, bad;
+
+        if (read_list(h, &list) && find_tag(&list, TAG_ENABLED_GDDR, &enabled)) {
+            for (enabled &= 0xFF; enabled != 0; enabled &= enabled - 1)
+                chips++;
+            bad = memory_that_forgets(h, &wc, chips, saved, pattern, back);
+            wrong |= bad != 0;
+            if (bad != 0)
+                printf("  Memory chips  : 0x%02x of %u DO NOT KEEP what is written. Do not compute\n"
+                       "                  with the card; shut the PC down and start it again\n", bad, chips);
+            else
+                printf("  Memory chips  : all %u keep what is written\n", chips);
+        }
+    }
     printf("  For comparison, a p150a under Linux in a Gen5 x16 slot: write 7.99 "
            "GB/s,\n  read 4 bytes 0.74 us (measured by the tt-win-kmd project).\n");
     if (wrong)
@@ -1428,15 +1491,6 @@ static const char *const g_tags[] = {
     "EFUSE_HARVESTED_TENSIX_COL", "EFUSE_HARVESTED_GDDR",
     "EFUSE_HARVESTED_ETH", "EFUSE_HARVESTED_L2CPU",
     "GDDR_MRISC_UNRESPONSIVE", "SUBSTRATE_VERSION",
-};
-
-enum {
-    TAG_SHUTDOWN_TEMP = 10, TAG_CHIP_TEMP = 11, TAG_ETH_STATUS = 21,
-    TAG_GDDR_STATUS = 22, TAG_FIRMWARE = 28, TAG_HEARTBEAT = 32,
-    TAG_ENABLED_ETH = 35, TAG_ENABLED_GDDR = 36, TAG_CORRECTED = 46,
-    TAG_UNCORRECTED = 50, TAG_GDDR_TEMP = 51, TAG_POWER_LIMIT = 53,
-    TAG_POWER = 54, TAG_THROTTLE_TEMP = 56, TAG_THERM_TRIPS = 60,
-    TAG_MRISC_SILENT = 99,
 };
 
 /* Numbers that belong to one single card. */
@@ -1710,7 +1764,7 @@ static void check_telemetry(HANDLE h)
         if (firmware >= 0x13070000)
             wrong |= enabled & (~every_second(v, 16) | every_second(v, 17));
         report(wrong != 0, "Memory start", wrong ? "chips 0x%02x of 0x%02x did not start well"
-               : "chips 0x%02x of 0x%02x failed", wrong, enabled);
+               : "all chips are ready", wrong, enabled);
     }
     if (find_tag(&t, TAG_UNCORRECTED, &v)) {
         unsigned corrected = 0;
@@ -1724,9 +1778,9 @@ static void check_telemetry(HANDLE h)
     }
     if (find_tag(&t, TAG_MRISC_SILENT, &v))
         report(v != 0, "Memory control", v == 0 ? "all answer" :
-               "chips 0x%02x no longer answer. The card works, but takes more power\n"
-               "%28sat rest. Shut the PC down and start it again; a program that does\n"
-               "%28snot know this firmware may have caused it", v, "", "");
+               "chips 0x%02x no longer answer. They take more power at rest and may\n"
+               "%28slose data: see \"ttwind-info bench\". Shut the PC down and start it\n"
+               "%28sagain; a program that does not know this firmware may have caused it", v, "", "");
 
     find_tag(&t, TAG_CHIP_TEMP, &v);
     degrees = (int)v / 65536;
@@ -1738,14 +1792,8 @@ static void check_telemetry(HANDLE h)
         report(v != 0, "Overheated", "%u times", v);
     if (find_tag(&t, TAG_POWER, &v) && find_tag(&t, TAG_POWER_LIMIT, &w))
         report(0, "Power", "%u W, may take %u W", v, w);
-    if (find_tag(&t, TAG_ETH_STATUS, &v) && find_tag(&t, TAG_ENABLED_ETH, &w)) {
-        w &= 0xFFFF;
-        wrong = w & ~v;
-        for (i = 0, w = v >> 16 & w; w != 0; w &= w - 1)
-            i++;
-        report(wrong != 0, "Ethernet", "%s, %u cables or neighbours connected",
-               wrong ? "some of its cores stand still" : "all its cores run", i);
-    }
+    /* Not the Ethernet status, 21: what it means differs between versions of
+     * the firmware, so kmd_triage does not judge it either. */
 }
 
 /*
