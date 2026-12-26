@@ -62,6 +62,14 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS` |
 | Not here | `GET_DRIVER_INFO`, `NOC_READ`, `NOC_WRITE`, `SET_NOC_CLEANUP`, `MAP_PEER_BAR`, `EXPORT_TLB_DMABUF`, `READ_EVENTS`, the firmware's log, telemetry in sysfs | |
 
+## Reaching the card's memory
+
+A p150a has 8 banks of 4 GiB, a p100a has 7. The top 16 MiB of each bank (from `0xFF000000`) cannot be
+reached over the NOC, so not through a window either; 31.875 GiB of a p150a remain
+(tt-isa-documentation, `BlackholeA0/README.md` and `PCIExpressTile/HostToDeviceTLBs.md`). As on Linux, the
+driver does not check addresses inside a window: programs must leave that part alone. tt-metal does,
+its `dram_bank_size` is 4278190080.
+
 ## Window settings that the driver replaces
 
 tt-kmd writes a window's settings into the card as they are. The Linux libraries (tt-umd, luwen,
