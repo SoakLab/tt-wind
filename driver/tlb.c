@@ -2,6 +2,8 @@
 /*
  * tlb.c - Blackhole TLB window allocation, configuration, and mapping.
  *
+ * Changed in the p150 fork, 2026-12-25 and 2026-12-26; the git history says what.
+ *
  * Blackhole exposes 202 2 MiB TLB windows at the bottom of BAR0 (window
  * i covers BAR0 offset i * 2 MiB). Each window is steered by a 12-byte
  * configuration register block at BAR0 + 0x1FC00000 (12 bytes per

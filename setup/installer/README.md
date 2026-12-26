@@ -22,7 +22,7 @@ program after that waits up to 40 seconds for the card.
 | --- | --- |
 | `bin` | The card monitor, ttwind-info and ttwind-taskmgr |
 | `driver` | The driver, the two for Task Manager, and the certificate they are signed with |
-| `tt-smi` | tt-smi and the files it needs |
+| `tt-smi` | tt-smi and the files it needs, with their licences in `THIRD-PARTY.txt` |
 
 Logs of installing are in `C:\ProgramData\Tenstorrent\Logs`.
 
@@ -30,6 +30,8 @@ Logs of installing are in `C:\ProgramData\Tenstorrent\Logs`.
 
 Settings > Apps > Installed apps, Start menu > Tenstorrent, or `Uninstall.exe` in this folder. It removes
 the driver and these files and puts the Windows settings back. Restart the PC to finish.
+
+This software comes without warranty, and nobody is liable for damage from using it (`LICENSE.txt`, sections 7 and 8).
 
 Source code and help: https://github.com/luxlith/tt-wind
 
@@ -58,7 +60,7 @@ tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. `tt-smi 
 | --- | --- |
 | `bin` | 카드 상태 창, ttwind-info, ttwind-taskmgr |
 | `driver` | 드라이버, 작업 관리자용 드라이버, 거기에 서명한 인증서 |
-| `tt-smi` | tt-smi와 거기에 필요한 파일 |
+| `tt-smi` | tt-smi와 거기에 필요한 파일, 그 사용 조건(`THIRD-PARTY.txt`) |
 
 설치 기록은 `C:\ProgramData\Tenstorrent\Logs`에 있습니다.
 
@@ -66,5 +68,7 @@ tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. `tt-smi 
 
 설정 > 앱 > 설치된 앱, 시작 메뉴 > Tenstorrent, 또는 이 폴더의 `Uninstall.exe`에서 제거합니다. 드라이버와 이 파일들을
 지우고 윈도우 설정을 되돌립니다. PC를 다시 시작하면 끝납니다.
+
+이 프로그램에는 보증이 없고, 써서 생긴 손해는 만든 사람들이 책임지지 않습니다(`LICENSE.txt` 7조와 8조).
 
 소스 코드와 도움말: https://github.com/luxlith/tt-wind

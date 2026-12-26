@@ -2,6 +2,8 @@
 /*
  * queue.c - I/O queue and IOCTL dispatch for tt-wind.
  *
+ * Changed in the p150 fork, 2026-12-25 and 2026-12-26; the git history says what.
+ *
  * A single sequential default queue handles IOCTL_TTWIND_* requests.
  * Sequential dispatch keeps the handlers trivially race-free, which is
  * plenty for the low-rate control-plane traffic this interface carries

@@ -3,6 +3,8 @@
  * mapping.c - user-mode mappings of device memory (BAR ranges and TLB
  * windows) for tt-wind.
  *
+ * Changed in the p150 fork, 2026-12-25 and 2026-12-26; the git history says what.
+ *
  * Mapping technique
  * -----------------
  * Device (I/O space) physical memory is handed to user mode via an MDL

@@ -2,6 +2,8 @@
 /*
  * ttwind_ioctl.h - public user/kernel interface of the tt-wind driver.
  *
+ * Changed in the p150 fork, 2026-12-25 and 2026-12-26; the git history says what.
+ *
  * This header is shared between the driver and the Windows backend of
  * tt-kmd-lib (tt-umd). It must compile in both kernel mode (wdm.h) and
  * user mode (windows.h / winioctl.h), so it uses only fixed-width types

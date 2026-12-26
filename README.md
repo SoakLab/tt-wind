@@ -8,7 +8,7 @@ p100 and p150 boards. It is a community project, not made or supported by Tensto
 > the PC slept (S3): four times for some seconds, three of them in the middle of a calculation. This version
 > has not run on a p100, p150b or p300; the p100a and the p300 were only simulated.
 
-[한국어 안내](#한국어-안내)
+**[Download the setup program](../../releases)** · [What has been tested](#what-has-been-tested) · [한국어 안내](#한국어-안내)
 
 ## What this fork changes
 
@@ -87,6 +87,31 @@ The driver now reads which connection the card is on, and leaves that range alon
 - `setup\build.ps1` builds, tests and signs the driver without an installed Windows Driver Kit.
 - `tests/board-sim` runs the whole driver against a simulated card.
 
+## What has been tested
+
+State of 100.4.8.0, 2026-12-26. "Real card" is one p150a with firmware 19.18 (120 cores) in a PCIe Gen4 x4 slot of one PC
+with Windows 11.
+
+| | Tested on | Result |
+|---|---|---|
+| Install with one restart, update, Memory Integrity left on | real card | works |
+| Remove | virtual machine without a card | nothing left after a restart |
+| Card memory: 32.2 GB filled, then read back | real card | no wrong value |
+| tt-umd: 262 tests, most of which use the card | real card | all passed; the reset and power limit tests were left out |
+| tt-metal: 14 example programs | real card | all correct |
+| ttnn: multiplying matrices of 8192 x 8192 | real card | correct against the PC, 120 to 128 TFLOPS in short runs (HiFi4) |
+| An AI model, multilingual-e5-base (turns sentences into numbers) | real card | correct, 3500 to 4100 sentences a second |
+| Program killed in the middle of a calculation | real card | the next calculation is correct |
+| Reset without restarting the PC | real card | worked all ten times |
+| Sleep of the PC (S3) for some seconds | real card | worked four times; a calculation that was running is lost |
+| Rest while nothing uses the card | real card | 93 to 100 W for the whole card |
+| Card monitor, Task Manager (NPU), `tt-smi` | real card | work |
+| p100a, p300, several cards | made-up cards only | not known on real ones |
+| p150b, Windows 10, hibernation, hours of sleep, a Gen5 x16 slot, language models that write text | nothing | not tried |
+
+What does not work: some tools and a few examples of tt-metal that exist for Linux only, PyTorch models without rewriting
+them for ttnn (TT-Forge is not ported), and what is listed [below](#compared-with-the-linux-driver).
+
 ## Results on a p150a
 
 The card was in a slot that gives it PCIe Gen4 x4, 7.9 GB/s. It can do Gen5 x16.
@@ -97,7 +122,7 @@ The card was in a slot that gives it PCIe Gen4 x4, 7.9 GB/s. It can do Gen5 x16.
 | Read 4 bytes | 0.93 to 0.99 us |
 | Aim a memory window | 1.3 to 1.5 us |
 
-Power of the whole card, as it reports it, with firmware 18.10 and nothing running:
+Power of the whole card, as it reports it, with firmware 18.10 and nothing running (at rest with 19.18: 93 to 100 W):
 
 | State | Power |
 |---|---|
@@ -133,7 +158,7 @@ the driver version as 0.0.0 on Windows.
   less secure.
 - A fault in the driver can freeze or restart the PC.
 - `ttwind-info reset` and `tt-smi -r` restart the card without restarting the PC. On a p150a with firmware
-  19.18 that worked all eight times, also right after a program was killed in the middle of a calculation, and
+  19.18 that worked all ten times, also right after a program was killed in the middle of a calculation, and
   calculations were right afterwards. While a program uses the card, the reset is refused and the program goes on.
   The first program after a reset waits up to 40 seconds for the card's Ethernet. On a p300 a reset is always refused.
 - Reset the card, or shut the PC down and start it again, when you change from a tt-metal made before
@@ -145,17 +170,22 @@ the driver version as 0.0.0 on Windows.
 - `ttwind-info arcmsg` passes any message on to the firmware, except a reset. Send only those whose meaning you know.
 - The driver alone does not run models. That also takes Windows ports of tt-umd and tt-metal, both by the
   original author: [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) with the changes that go with
-  this driver, and [tt-metal](https://github.com/InputNamePlz/tt-metal/tree/windows).
+  this driver, and [tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows) with ttnn. Both have to be built.
 
 ## Install
+
+Download `tt-wind-setup.exe` from the [releases](../../releases) and go on with step 3 below. Windows warns about it,
+because it is not signed by a company it knows: "More info", then "Run anyway". The SHA-256 sum is on the release page.
+The setup program makes this PC trust the certificate that this driver is signed with; the private key was deleted
+when it was built. Or build it yourself:
 
 1. Install [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
    with "Desktop development with C++".
 2. In PowerShell, in this folder, run `powershell -ExecutionPolicy Bypass -File setup\build.ps1`.
    It downloads about 310 MB of Microsoft's driver kit from nuget.org, under Microsoft's licence
    terms, and signs the driver with a certificate made on your PC.
-3. Save your work and run `build\package\tt-wind-setup.exe`. It installs to
-   `C:\Program Files\Tenstorrent`. The first time it asks for a restart (Restart, not Shut down:
+3. Turn Secure Boot off in the settings of the mainboard (UEFI), if it is on. Save your work and run
+   `tt-wind-setup.exe` (after step 2 it is in `build\package`). It installs to `C:\Program Files\Tenstorrent`. The first time it asks for a restart (Restart, not Shut down:
    after that, Windows keeps the old setting if its fast startup is on) and goes on by itself once an
    administrator signs in. It ends with the status of the card.
 4. Only if step 3 says that the driver did not load: turn off Memory Integrity in Windows Security >
@@ -173,7 +203,7 @@ C:\Program Files\Tenstorrent\
    README.md, LICENSE.txt, Uninstall.exe
    bin\       ttwind-monitor.exe, ttwind-info.exe, ttwind-taskmgr.exe (the service)
    driver\    the driver and its certificate; taskmgr\ has the one for Task Manager
-   tt-smi\    tt-smi.exe, if it was built in
+   tt-smi\    tt-smi.exe, if it was built in, and THIRD-PARTY.txt, the licences of its parts
 C:\ProgramData\Tenstorrent\Logs\
 ```
 
@@ -226,13 +256,36 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 > **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. PC를 절전(S3)했다가
 > 깨우는 것도 몇 초에서 20초쯤씩 네 번 해 보았고(세 번은 계산하는 도중), 그 뒤의 계산도 맞았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
 
+**어디까지 확인했나** (100.4.8.0, 2026-12-26. "진짜 카드"는 펌웨어 19.18, 코어 120개의 p150a 한 장이고, PC 한 대의
+PCIe Gen4 x4 슬롯에 꽂혀 있습니다)
+
+| 항목 | 어디서 시험했나 | 결과 |
+|---|---|---|
+| 다시 시작 한 번으로 설치, 업데이트, "메모리 무결성"을 켠 채로 | 진짜 카드 | 됨 |
+| 제거 | 카드 없는 가상 컴퓨터 | 다시 시작한 뒤 남은 것 없음 |
+| 카드 메모리 32.2GB를 채운 뒤 모두 되읽기 | 진짜 카드 | 틀린 값 없음 |
+| tt-umd 시험 262개(대부분 카드를 씀) | 진짜 카드 | 모두 통과. 초기화와 전력 한계 시험은 뺌 |
+| tt-metal 예제 14개 | 진짜 카드 | 모두 맞음 |
+| ttnn으로 8192 x 8192 행렬 곱하기 | 진짜 카드 | PC에서 계산한 답과 맞음, 짧게 돌릴 때 120~128 TFLOPS(HiFi4) |
+| AI 모델 multilingual-e5-base(문장을 숫자로 바꾸는 모델) | 진짜 카드 | 맞음, 1초에 3500~4100문장 |
+| 계산 도중 프로그램을 강제로 끊기 | 진짜 카드 | 다음 계산이 맞음 |
+| PC를 끄지 않고 카드만 다시 시작 | 진짜 카드 | 열 번 모두 됨 |
+| PC 절전(S3) 몇 초에서 20초쯤 | 진짜 카드 | 네 번 모두 됨. 돌던 계산은 사라짐 |
+| 카드를 쓰는 프로그램이 없을 때 쉬기 | 진짜 카드 | 카드 전체 93~100W |
+| 상태 창, 작업 관리자(NPU), `tt-smi` | 진짜 카드 | 됨 |
+| p100a, p300, 카드 여러 장 | 흉내 낸 카드 | 진짜 카드에서는 모름 |
+| p150b, 윈도우 10, 최대 절전 모드, 몇 시간 절전, Gen5 x16 슬롯, 글을 쓰는 언어 모델 | 없음 | 해 보지 않음 |
+
+**안 되는 것:** 리눅스에만 있는 tt-metal 도구와 예제 몇 개, PyTorch 모델을 고치지 않고 바로 돌리기(TT-Forge는 윈도우로 옮기지
+않았습니다), 그리고 [위의 비교](#compared-with-the-linux-driver)에 적은 기능입니다.
+
 **p150a에서 확인한 결과**
 
 - PCIe Gen4 x4 슬롯(초당 7.9GB)에서 카드 메모리에 쓰는 속도는 초당 5.5~5.7GB, 4바이트를 읽는 시간은
   0.93~0.99마이크로초였습니다.
 - 100.4.7.0의 부하와 메모리 값: 쉬지 않고 계산하면 97~98%, 32%의 시간만 계산하면 30~31%, 8GB를 올리면 8.0GB로 나왔습니다.
 - 쉴 때 카드 전체 전력이 138~144W에서 111~118W로 내려갔습니다(펌웨어 18.10). 최고 클럭을 켜 놓은 채 끝난 프로그램이
-  있으면 199W에 머물던 것도 저절로 내려갑니다.
+  있으면 199W에 머물던 것도 저절로 내려갑니다. 펌웨어 19.18에서는 93~100W입니다.
 - 계산 도중에 프로그램을 강제로 끊기를 세 번 되풀이했고, 그때마다 카드가 쉬었다가 다시 바르게 계산했습니다
   (100.4.4.0, 100.4.5.0, 100.4.7.0). 상태 창만 켜 두었을 때도 카드는 쉽니다. **100.4.3.0은 쓰지 마세요.** 이런 일을 겪은 뒤 카드가 계산을 못 하게 된 적이 있습니다.
 - "메모리 무결성"을 켜 둔 채로, 다시 시작 한 번으로 설치되었습니다.
@@ -275,10 +328,11 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 
 **설치 전에 알아 둘 점**
 
+- 보증이 없습니다. 이 드라이버를 써서 생긴 손해는 만든 사람들이 책임지지 않습니다([Apache-2.0](LICENSE) 7조와 8조).
 - 보안 부팅을 끄고 "테스트 서명"을 켜야 합니다. 그만큼 PC 보안이 약해집니다.
 - 드라이버에 문제가 있으면 PC가 멈추거나 다시 시작될 수 있습니다.
 - `ttwind-info reset`이나 `tt-smi -r`로 PC를 끄지 않고 카드만 다시 시작할 수 있습니다. 펌웨어 19.18의 p150a에서
-  여덟 번 모두 되었고, 계산 도중 프로그램을 강제로 끊은 직후에도 되었으며, 그 뒤의 계산도 맞았습니다. 다른 프로그램이
+  열 번 모두 되었고, 계산 도중 프로그램을 강제로 끊은 직후에도 되었으며, 그 뒤의 계산도 맞았습니다. 다른 프로그램이
   카드를 쓰고 있으면 거절하고, 그 프로그램은 계속 돕니다. 다시 시작한 뒤 첫 프로그램은 카드의 이더넷이 준비될 때까지
   길게는 40초쯤 기다립니다. p300에서는 항상 거절합니다.
 - 펌웨어 19.12보다 먼저 나온 tt-metal과 그 뒤에 나온 tt-metal을 바꿔 쓸 때는 카드를 다시 시작하거나 PC를 껐다
@@ -287,15 +341,22 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
   [이 드라이버용 tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)을 쓰는 프로그램은 오류를 내고 끝나고, 다른
   프로그램은 끝없이 기다릴 수 있어 직접 끝내야 합니다. 그 뒤 카드는 바로 다시 쓸 수 있습니다.
 - `ttwind-info arcmsg`는 카드 재시작을 뺀 모든 메시지를 펌웨어에 그대로 전합니다. 뜻을 아는 것만 보내세요.
-- 드라이버만으로 AI 모델이 돌지는 않습니다. 원본 제작자의 윈도우용 tt-umd와 tt-metal도 필요합니다.
+- 드라이버만으로 AI 모델이 돌지는 않습니다. 원본 제작자가 윈도우로 옮긴 것을 이 드라이버에 맞춘
+  [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)와 [tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)(ttnn 포함)도
+  필요하고, 둘 다 직접 빌드해야 합니다.
 
 **설치**
+
+[배포판](../../releases)에서 `tt-wind-setup.exe`를 받아 아래 3번부터 하세요. 윈도우가 아는 회사의 서명이 없어서 경고가 나옵니다.
+"추가 정보"를 누르고 "실행"을 누르면 됩니다. 받은 파일이 맞는지 볼 수 있는 SHA-256 값은 배포판 화면에 있습니다. 설치 파일은
+이 드라이버에 서명한 인증서를 PC가 믿도록 등록합니다. 서명에 쓴 비밀 열쇠는 빌드할 때 바로 지웠습니다. 직접 빌드하려면 1번부터 하세요.
 
 1. [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)를
    "C++를 사용한 데스크톱 개발" 항목과 함께 설치합니다.
 2. 이 폴더에서 PowerShell을 열고 `powershell -ExecutionPolicy Bypass -File setup\build.ps1`을 실행합니다.
    Microsoft의 드라이버 개발 도구 약 310MB를 받아 빌드하고, 이 PC에서 만든 인증서로 서명합니다.
-3. 작업하던 것을 저장하고 `build\package\tt-wind-setup.exe`를 실행합니다. `C:\Program Files\Tenstorrent`에 설치됩니다.
+3. 메인보드 설정(UEFI)에서 보안 부팅이 켜져 있으면 끕니다. 작업하던 것을 저장하고 `tt-wind-setup.exe`를 실행합니다(직접
+   빌드했으면 `build\package`에 있습니다). `C:\Program Files\Tenstorrent`에 설치됩니다.
    처음에는 다시 시작하라고 나옵니다. 꼭 "다시 시작"을 고르세요. 윈도우의 빠른 시작이 켜져 있으면, 시스템 종료 후
    켜는 것으로는 적용되지 않습니다. 관리자 계정으로 로그인하면 이어서 설치하고, 카드가 응답하는지 확인합니다.
 4. 3번에서 드라이버가 올라오지 않았다고 나올 때만 Windows 보안 > 장치 보안 > 코어 격리에서 "메모리 무결성"을 끄고, 다시 시작한 뒤
@@ -310,15 +371,15 @@ C:\Program Files\Tenstorrent\
    README.md, LICENSE.txt, Uninstall.exe
    bin\       ttwind-monitor.exe, ttwind-info.exe, ttwind-taskmgr.exe(서비스)
    driver\    드라이버와 인증서. taskmgr\ 에는 작업 관리자용 드라이버
-   tt-smi\    tt-smi.exe (설치 파일에 넣었을 때)
+   tt-smi\    tt-smi.exe (설치 파일에 넣었을 때), 함께 든 부품들의 사용 조건 THIRD-PARTY.txt
 C:\ProgramData\Tenstorrent\Logs\    설치 기록
 ```
 
 **제거하기:** 시작 메뉴에서 "Tenstorrent 드라이버 제거"를 누르고, 끝나면 다시 시작합니다. 윈도우 설정의 "설치된 앱",
 설치 프로그램의 "제거" 단추, 위 폴더의 `Uninstall.exe`도 같은 일을 합니다. 이 드라이버의 모든 버전, 등록한 인증서,
 `C:\Program Files\Tenstorrent` 폴더, Path와 시작 메뉴와 "설치된 앱"에 넣은 항목을 지우고, 테스트 서명과 메모리 무결성을
-처음 상태로 되돌립니다. 그 폴더의 프로그램이 켜져 있으면 아무것도 바꾸지 않고 멈춥니다. 윈도우 명령을 흉내 낸 연습으로
-확인했고, 실제로 설치된 것을 지워 보지는 않았습니다.
+처음 상태로 되돌립니다. 그 폴더의 프로그램이 켜져 있으면 아무것도 바꾸지 않고 멈춥니다. 카드가 없는
+가상 컴퓨터에서 지우고 다시 시작해 보니 남은 것이 없었습니다.
 
 PC가 켜지지 않으면 복구 화면이 나올 때까지 두세 번 껐다 켭니다. 문제 해결 > 고급 옵션 > 명령 프롬프트에서
 `bcdedit /set {default} testsigning off`를 실행하면 윈도우가 이 드라이버 없이 켜지고, 그다음 `Uninstall.exe`로
@@ -369,4 +430,8 @@ installed Windows Driver Kit (WDK), see
 
 Apache-2.0 (matching tt-umd; a Windows driver has no GPL obligation). See [LICENSE](LICENSE).
 The original driver is the work of [InputNamePlz](https://github.com/InputNamePlz/tt-wind); files
-changed in this fork say so at the top.
+changed in this fork say so at the top. It comes without warranty, and nobody is liable for damage from using it
+(sections 7 and 8 of the license). The setup program of the releases also contains Tenstorrent's
+[tt-smi](https://github.com/tenstorrent/tt-smi) (Apache-2.0) and the libraries it needs; their licences are in
+`tt-smi\THIRD-PARTY.txt`. Tenstorrent and Blackhole are names of Tenstorrent, used here only to say which cards
+this driver is for.

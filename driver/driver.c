@@ -2,6 +2,8 @@
 /*
  * driver.c - DriverEntry and device creation for tt-wind.
  *
+ * Changed in the p150 fork, 2026-12-25 and 2026-12-26; the git history says what.
+ *
  * tt-wind is a KMDF PnP function driver for Tenstorrent PCIe accelerators
  * (Blackhole for now). This file wires up the framework driver object and
  * creates the per-device WDFDEVICE with its interface and I/O queue.
