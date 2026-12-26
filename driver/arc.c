@@ -135,6 +135,14 @@
 
 /* The telemetry value with one bit for each working column of cores. */
 #define TTWIND_TELEMETRY_TENSIX_COLUMNS 34u
+#define TTWIND_TELEMETRY_BUNDLE_VERSION 28u
+
+/*
+ * From this firmware on POWER_SETTING also stops the clock of the compute
+ * cores. 18.12 has the message, but only for the clock speed and the GDDR
+ * (tt-system-firmware, bh_arc/power.c of v18.12.2 and v19.0.0).
+ */
+#define TTWIND_ARC_BUNDLE_19_0          0x13000000u
 #define TTWIND_TELEMETRY_MAX_ENTRIES    1024u
 
 /*
@@ -195,6 +203,13 @@ C_ASSERT(ARRAYSIZE(TtWindArcRouteOrder) == 3);
 /* Timeouts (ms), from tt-kmd. */
 #define TTWIND_ARC_READY_TIMEOUT_MS     500u
 #define TTWIND_ARC_MSG_TIMEOUT_MS       1000u
+
+/*
+ * POWER_SETTING may take longer: firmware 19.18 gives the GDDR chips 6 s to
+ * wake up before it answers (tt-system-firmware,
+ * TT_BH_ARC_MRISC_POWER_SETTING_TIMEOUT_MS). Healthy ones need a few ms.
+ */
+#define TTWIND_ARC_POWER_TIMEOUT_MS     7000u
 
 /*
  * How long the start of the device itself waits for the firmware before
@@ -870,8 +885,8 @@ TtWindArcSend(
 }
 
 /*
- * TtWindArcExchange - send one message and wait, at most 1000 ms, for
- * its own reply.
+ * TtWindArcExchange - send one message and wait for its own reply, at most
+ * 1000 ms, or 7000 ms for POWER_SETTING.
  *
  * "Its own" matters after a timeout. The firmware may still answer the
  * old message later, and that must not be taken for the answer to the
@@ -894,6 +909,7 @@ TtWindArcExchange(
     UINT32 position;
     UINT32 replyPosition;
     UINT32 late = 0;
+    const UINT32 type = Msg->Header & 0xFFu;
     ULONG waits = 0;
     UINT64 deadline;
     NTSTATUS status;
@@ -903,7 +919,9 @@ TtWindArcExchange(
         return status;
     }
 
-    deadline = TtWindArcDeadline(TTWIND_ARC_MSG_TIMEOUT_MS);
+    deadline = TtWindArcDeadline(type == TTWIND_ARC_MSG_POWER_SETTING
+                                     ? TTWIND_ARC_POWER_TIMEOUT_MS
+                                     : TTWIND_ARC_MSG_TIMEOUT_MS);
     for (;;) {
         status = TtWindArcTryPop(Ctx, &reply, queueBase, numEntries,
                                  &replyPosition);
@@ -1171,15 +1189,16 @@ TtWindIoctlTelemetry(
 }
 
 /*
- * How many columns of compute cores work, from the firmware's telemetry;
- * 0 when it does not say. Caller holds ArcLock.
+ * One value of the firmware's telemetry; 0 when it does not say. Caller
+ * holds ArcLock.
  */
 static UINT32
-TtWindCoreColumns(
-    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+TtWindTelemetryValue(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ UINT32 Tag
     )
 {
-    UINT32 tags, data, count, entry, mask, columns, i;
+    UINT32 tags, data, count, entry, value, i;
 
     if (!TtWindTelemetryTable(Ctx, &tags, &data, &count)) {
         return 0;
@@ -1188,20 +1207,53 @@ TtWindCoreColumns(
         if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags + 8 + i * 4, &entry))) {
             return 0;
         }
-        if ((entry & 0xFFFF) != TTWIND_TELEMETRY_TENSIX_COLUMNS) {
-            continue;
+        if ((entry & 0xFFFF) == Tag) {
+            return NT_SUCCESS(TtWindArcCsmRead32(
+                       Ctx, data + (entry >> 16) * 4, &value)) ? value : 0;
         }
-        if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, data + (entry >> 16) * 4,
-                                           &mask)) ||
-            (mask >> TTWIND_TENSIX_COLUMNS) != 0) {
-            return 0;
-        }
-        for (columns = 0; mask != 0; mask &= mask - 1) {
-            columns++;
-        }
-        return columns;
     }
     return 0;
+}
+
+/*
+ * How many columns of compute cores work, from the firmware's telemetry;
+ * 0 when it does not say. Caller holds ArcLock.
+ */
+static UINT32
+TtWindCoreColumns(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    UINT32 mask = TtWindTelemetryValue(Ctx, TTWIND_TELEMETRY_TENSIX_COLUMNS);
+    UINT32 columns;
+
+    if ((mask >> TTWIND_TENSIX_COLUMNS) != 0) {
+        return 0;
+    }
+    for (columns = 0; mask != 0; mask &= mask - 1) {
+        columns++;
+    }
+    return columns;
+}
+
+/*
+ * After the message for a rest: does this firmware leave the compute cores
+ * to the driver? One that does not say its version counts as new, so the
+ * driver keeps its hands off cores that may have no clock any more.
+ */
+static BOOLEAN
+TtWindFirmwareLeavesCores(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ UINT32 Answer
+    )
+{
+    UINT32 version;
+
+    if ((Answer & 0xFF) == TTWIND_ARC_ANSWER_UNKNOWN) {
+        return TRUE;
+    }
+    version = TtWindTelemetryValue(Ctx, TTWIND_TELEMETRY_BUNDLE_VERSION);
+    return version != 0 && version < TTWIND_ARC_BUNDLE_19_0;
 }
 
 /*
@@ -1229,7 +1281,7 @@ TtWindCoreRegister(
 
 /*
  * TtWindCoresOff - stop the clock of the compute cores (TILE_CLK_OFF), as
- * firmware from 18.12 on does for POWER_SETTING. For a card at rest with
+ * firmware from 19.0 on does for POWER_SETTING. For a card at rest with
  * older firmware; on a p150a with 18.10 it saves 29 W. The cores keep all
  * their state (tt-isa-documentation, BlackholeA0/NoC/MemoryMap.md, "Tile
  * clock disable").
@@ -1405,8 +1457,8 @@ TtWindArcPowerDown(
  * Rest begins with AICLK_GO_LONG_IDLE. The firmware keeps the highest
  * clock from a program's AICLK_GO_BUSY until it gets this message, and a
  * program that was killed never sent it. (tt-kmd does not do this.) If the
- * firmware then turns out not to know POWER_SETTING, the driver switches
- * the compute cores off by itself, and on again before anything else.
+ * firmware is older than 19.0, the driver then switches the compute cores
+ * off by itself, and on again before anything else.
  *
  * Handles from before a reset or a sleep do not count. Nothing is sent
  * while the card starts, stops or resets; TtWindArcBringUp comes back
@@ -1463,7 +1515,7 @@ TtWindPowerUpdate(
         status = TtWindArcMsgSendLocked(Ctx, &msg);
     }
     if (wanted == 0 && NT_SUCCESS(status) &&
-        (msg.Header & 0xFF) == TTWIND_ARC_ANSWER_UNKNOWN) {
+        TtWindFirmwareLeavesCores(Ctx, msg.Header)) {
         TtWindCoresOff(Ctx);
     }
 

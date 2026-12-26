@@ -59,7 +59,7 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Host memory for the card | `PIN_PAGES`, `UNPIN_PAGES`, `ALLOCATE_DMA_BUF`, `FREE_DMA_BUF` | one buffer of up to 1 GiB: `QUERY_SYSMEM`, `MAP_SYSMEM` |
 | Firmware messages | `SMC_MSG`: post, poll, abandon | `SMC_MSG`: one call, which waits up to a second for its own reply; the reset message (0x56) only through `RESET_DEVICE` |
 | Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back. Not on a p300, whose two chips would both go: `ERROR_NOT_SUPPORTED` |
-| Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message: the driver then stops the clock of the compute cores by itself and starts it again before an open returns. The cores keep their state. It does so only when the processors of all cores are stopped already, so not after a program was killed. The GDDR interface stays on. tt-kmd does nothing with such firmware |
+| Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message, and 18.12 leaves the compute cores alone: before 19.0 the driver stops the clock of the compute cores by itself and starts it again before an open returns. The cores keep their state. It does so only when the processors of all cores are stopped already, so not after a program was killed. The GDDR interface stays on. tt-kmd does nothing with such firmware |
 | Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |
 | A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED` |
 | Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS` |
@@ -81,7 +81,7 @@ It leaves out broken columns first, then the last working ones until two are off
 `harvesting.c` and `tensix_col_disable_count` in the board's `fw_table.txt`). The coordinates that
 programs use are translated so that the missing columns come last. tt-umd and tt-metal read the entry
 too; tt-metal keeps one column for itself, so programs compute on 13x10, 12x10 or 11x10 cores. The
-driver needs the number only to rest the cores with firmware before 18.12, and counts the same bits.
+driver needs the number only to rest the cores with firmware before 19.0, and counts the same bits.
 
 ## From chip to chip over Ethernet
 

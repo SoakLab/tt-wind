@@ -132,6 +132,8 @@ static struct {
     UINT32  Messages[64];     /* headers it received, in order             */
     UINT32  MessageCount;
     BOOLEAN OldFirmware;      /* before 18.12: no message 0x21           */
+    BOOLEAN Firmware1812;     /* has it, but leaves the cores alone      */
+    BOOLEAN NoVersion;        /* telemetry without the bundle version    */
     BOOLEAN Busy;             /* 0x52 came, and no 0x54 since            */
     UINT32  Power;            /* flags of the last 0x21                  */
     struct { UINT32 Niu, Reset; } Cores[14][10];
@@ -234,7 +236,10 @@ static void ChipReset(void)
     Card.TimerTarget = 0;
     Card.Csm[(TELEMETRY - CSM) / 4] =
         Card.Board.Telemetry ? Card.Board.Telemetry : 0x10000;
-    Card.Csm[(TELEMETRY - CSM) / 4 + 1] = 3;
+    Card.Csm[(TELEMETRY - CSM) / 4 + 1] = Card.NoVersion ? 3 : 4;
+    Card.Csm[(TELEMETRY - CSM) / 4 + 5] = 0x0008001C; /* tag 28, value 8 */
+    Card.Csm[(TELEMETRY_AT - CSM) / 4 + 8] = Card.OldFirmware ? 0x120A0000
+        : Card.Firmware1812 ? 0x120C0200 : 0x13000000;
     Card.Csm[(TELEMETRY - CSM) / 4 + 2] = 0x00000001;
     Card.Csm[(TELEMETRY - CSM) / 4 + 3] = 0x00070022; /* tag 34, value 7 */
     Card.Csm[(TELEMETRY - CSM) / 4 + 4] = 0x00020023;
@@ -2128,7 +2133,7 @@ static void TestResetNoAnswer(void)
 
     Start(&P150);
     CHECK(AllocateTlb(B, &id) == STATUS_SUCCESS);
-    Card.Board.AnswerUs = 5000000;
+    Card.Board.AnswerUs = 8000000;
     CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
     CHECK((Config16(COMMAND) & 0x40) == 0 && Card.ResetAt == 0);
     CHECK(ConfigureTlb(B, id, 0) == STATUS_SUCCESS); /* nothing has changed */
@@ -2366,7 +2371,7 @@ static void TestDoesNotWake(void)
     Close(B);
     Advance(6000);
     CHECK(Card.Power == 0);
-    Card.Board.AnswerUs = 5000000;
+    Card.Board.AnswerUs = 8000000;
     Open(A);
     CheckRefused(STATUS_DEVICE_NOT_READY);
     CHECK(ArcStatus().Stage == TTWIND_ARC_STAGE_QUEUE_OK);
@@ -2384,7 +2389,7 @@ static void TestDoesNotWake(void)
     Advance(6000);
     CHECK(Card.Power == 0);
     CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS && !LastQueued);
-    Card.Board.AnswerUs = 5000000;
+    Card.Board.AnswerUs = 8000000;
     CHECK(!NT_SUCCESS(SetPower(A, TTWIND_POWER_DEFAULT)));
     CHECK(ConfigureTlb(A, id, 0) == STATUS_DEVICE_NOT_READY);
     Card.Board.AnswerUs = 50;
@@ -2398,13 +2403,16 @@ static void TestDoesNotWake(void)
  * Firmware 18.10 has no power message, but it keeps the clock up as well.
  * The driver switches the cores off by itself.
  */
-static void RestOldFirmware(const BOARD *Board)
+static void RestOlderFirmware(const BOARD *Board, BOOLEAN Knows0x21)
 {
     UINT32 cores = 140 - 10 * Board->LostColumns;
     UINT32 answer, id;
 
     Install(Board);
-    Card.OldFirmware = TRUE;
+    Card.OldFirmware = !Knows0x21;
+    Card.Firmware1812 = Knows0x21;
+    ChipReset();
+    ConfigByWindows();
     CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
     PowerUp(TRUE);
     Open(A);
@@ -2468,6 +2476,46 @@ static void RestOldFirmware(const BOARD *Board)
         CHECK(CoresRunning() == 0); /* A is from before the reset */
         Open(A);
     }
+    Stop();
+}
+
+static void RestOldFirmware(const BOARD *Board)
+{
+    RestOlderFirmware(Board, FALSE);
+}
+
+static void TestRestFirmware1812(void) { RestOlderFirmware(&P150, TRUE); }
+
+/* Firmware that does not tell its version: the driver leaves the cores. */
+static void TestRestNoVersion(void)
+{
+    Install(&P150);
+    Card.NoVersion = TRUE;
+    Card.Firmware1812 = TRUE;
+    ChipReset();
+    ConfigByWindows();
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(TRUE);
+    Advance(6000);
+    CHECK(Card.Power == 0 && Card.CoreWrites == 0);
+    Stop();
+}
+
+/* GDDR that takes its time to wake up: firmware 19.18 allows it 6 s. */
+static void TestSlowWake(void)
+{
+    UINT32 id;
+
+    Start(&P150);
+    Close(A);
+    Close(B);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+    Card.Board.AnswerUs = 6100000;
+    Open(A);
+    Card.Board.AnswerUs = 50;
+    CHECK(Card.Power == 0x7FFE);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
     Stop();
 }
 
@@ -2579,7 +2627,7 @@ static void TestMonitor(void)
     CHECK(Telemetry(A, &t) == STATUS_SUCCESS);
     CHECK(t.Flags == 0 && t.ProcessCount == 2);
     CHECK(t.ProcessIds[0] == 1001 && t.ProcessIds[1] == 1002);
-    CHECK(t.Valid == (1ull << 1 | 1ull << 34 | 1ull << 35));
+    CHECK(t.Valid == (1ull << 1 | 1ull << 28 | 1ull << 34 | 1ull << 35));
     CHECK(t.Values[34] == 0x3FFF && t.Values[33] == 0);
     Open(M); /* the same program as B, a second time */
     CHECK(Telemetry(A, &t) == STATUS_SUCCESS && t.ProcessCount == 2);
@@ -2749,6 +2797,9 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "rest while nobody needs the card",               TestRest },
     { "p150a: rest with a firmware from before 18.12",  TestRestOldFirmware150 },
     { "p100a: rest with a firmware from before 18.12",  TestRestOldFirmware100 },
+    { "p150a: rest with firmware 18.12",                TestRestFirmware1812 },
+    { "rest with a firmware that hides its version",    TestRestNoVersion },
+    { "card that wakes up slowly",                      TestSlowWake },
     { "p150a with 120 cores: rest, from before 18.12",  TestRest120Cores },
     { "p150a with 130 cores: rest, from before 18.12",  TestRest130Cores },
     { "cores that are not as expected",                 TestCoresLeftAlone },

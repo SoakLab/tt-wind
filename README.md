@@ -49,7 +49,7 @@ The driver now reads which connection the card is on, and leaves that range alon
 
 - Five seconds after the last program has closed the card, the driver puts it to rest, as Tenstorrent's
   Linux driver does. The card is awake again before the next open returns.
-- Firmware before 18.12 cannot switch off the compute cores. With such firmware the driver does it,
+- Firmware before 19.0 does not switch off the compute cores. With such firmware the driver does it,
   but only when their processors are stopped, so not after a program was killed.
 - A program that was killed no longer leaves the card at its highest clock.
 
@@ -236,8 +236,8 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
   거절하지 않고 가장 가까운 안전한 설정으로 바꿔 넣습니다. 전원 플러그가 덜 꽂힌 것도 알려 줍니다.
 - **더 빠릅니다.** 카드가 PC 메모리를 한 번에 512바이트가 아니라 4096바이트씩 읽고, 자주 쓰는 명령은 줄을 서지
   않고 바로 처리하며, 펌웨어의 답을 기다릴 때 최대 15ms씩 쉬던 것을 없앴습니다.
-- **쉴 때 전기를 덜 씁니다.** 카드를 쓰는 프로그램이 없으면 5초 뒤에 재우고, 다시 열면 먼저 깨웁니다. 18.12보다 오래된
-  펌웨어는 계산 코어를 끄는 기능이 없어서 드라이버가 대신 끕니다.
+- **쉴 때 전기를 덜 씁니다.** 카드를 쓰는 프로그램이 없으면 5초 뒤에 재우고, 다시 열면 먼저 깨웁니다. 19.0보다 오래된
+  펌웨어는 계산 코어를 끄지 않아서 드라이버가 대신 끕니다.
 - **파일 하나로 설치합니다.** `tt-wind-setup.exe`가 설치, 업데이트, 제거를 모두 합니다. 처음 한 번만 다시 시작합니다.
   설치 창과 상태 창은 윈도우 표시 언어를 따라 영어, 한국어, 일본어, 중국어(간체, 번체), 독일어, 프랑스어, 스페인어로 나옵니다.
 - **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 부하, 메모리 사용량, 전력, 클럭, 온도, 전류와
