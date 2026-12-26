@@ -371,10 +371,26 @@ sealed class Setup
         {
             if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException || e is System.ComponentModel.Win32Exception)) throw;
             Write(e.Message);
-            Write(Say("Close tt-smi and other programs that use the card, then try again."));
+            if (e is InUse || e is IOException) Write(Say("Close tt-smi and other programs that use the card, then try again."));
+            Keep(e);
             code = 1;
         }
         window.Dispatcher.BeginInvoke((Action)(() => Finish(code)));
+    }
+
+    // Only for programs that use our files; the words that go with it say so.
+    sealed class InUse : InvalidOperationException { public InUse(string who) : base(who) { } }
+
+    // setup.ps1 writes its own log. What goes wrong before it starts is kept here.
+    static void Keep(Exception e)
+    {
+        try
+        {
+            Directory.CreateDirectory(Logs);
+            File.WriteAllText(Path.Combine(Logs, "error-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt"), e.ToString());
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     void At(int step) { window.Dispatcher.BeginInvoke((Action)(() => Reach(step))); }
@@ -395,7 +411,15 @@ sealed class Setup
         var stop = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "net.exe"), "stop ttwind-taskmgr") { UseShellExecute = false, CreateNoWindow = true };
         using (var p = Process.Start(stop)) p.WaitForExit();
         foreach (var p in Own.SelectMany(Process.GetProcessesByName))
-            using (p) { p.Kill(); p.WaitForExit(5000); }
+            using (p)
+            {
+                // The service says it has stopped while its program still ends. Killing it at
+                // that moment is an error ("access denied" or "has exited"), but not a problem.
+                try { if (!p.WaitForExit(3000)) p.Kill(); }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (InvalidOperationException) { }
+                if (!p.WaitForExit(5000)) throw new InUse(p.ProcessName + ".exe");
+            }
     }
 
     // Files of a running program can be neither replaced nor deleted. Better to
@@ -413,7 +437,7 @@ sealed class Setup
                 catch (System.ComponentModel.Win32Exception) { }   // a protected process of Windows
                 catch (InvalidOperationException) { }              // it has just ended
             }
-        if (names.Count > 0) throw new InvalidOperationException(string.Join(", ", names.Distinct()));
+        if (names.Count > 0) throw new InUse(string.Join(", ", names.Distinct()));
     }
 
     void Unpack()
