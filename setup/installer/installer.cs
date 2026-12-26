@@ -10,115 +10,323 @@
 //   /uninstall  removes everything ("Installed apps" calls this)
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
-using System.Windows.Forms;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("tt-wind setup")]
 [assembly: AssemblyProduct("tt-wind (community driver)")]
 
-sealed class SetupForm : Form
+sealed class Setup
 {
-    static readonly bool Korean = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ko";
-    static string Say(string english, string korean) { return Korean ? korean : english; }
+    static string Say(string english, params object[] values) { return Words.Of(english, values); }
 
-    const int RestartNeeded = 3010;
+    const int RestartNeeded = 3010, CardSilent = 2;   // exit codes of setup.ps1
     static readonly string Target = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tenstorrent");
     static readonly string Self = Assembly.GetExecutingAssembly().Location;
     static readonly string Installed = Path.Combine(Target, "tt-wind-setup.exe");
     static readonly string[] Folders = { "driver", "symbols", "tt-smi" };   // replaced as a whole
 
-    readonly bool uninstall;
-    readonly TextBox log = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Visible = false, BorderStyle = BorderStyle.FixedSingle };
-    readonly Label heading = new Label { AutoSize = false }, text = new Label { AutoSize = false };
-    readonly Button go = new Button(), close = new Button();
+    readonly Window window;
+    readonly bool uninstall, update = File.Exists(Installed);
+    readonly string version = "";
+    readonly bool hasTtSmi;
+    readonly List<Shape> cores = new List<Shape>();
+    readonly List<Tuple<TextBlock, TextBlock>> steps = new List<Tuple<TextBlock, TextBlock>>();
+    readonly DispatcherTimer pulse = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
+    readonly Random random = new Random(7);
     bool busy, deleteSelf;
+    Action next;
 
-    SetupForm(bool uninstall, bool start)
+    T Find<T>(string name) where T : class { return (T)window.FindName(name); }
+    TextBlock Label(string name) { return Find<TextBlock>(name); }
+    static Brush Paint(string color) { var b = (Brush)new BrushConverter().ConvertFromString(color); b.Freeze(); return b; }
+
+    [DllImport("dwmapi")] static extern int DwmSetWindowAttribute(IntPtr w, int attribute, ref int value, int size);
+    [DllImport("cfgmgr32", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_ID_List_SizeW(out uint length, string filter, uint flags);
+    [DllImport("cfgmgr32", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_ID_ListW(string filter, char[] buffer, uint length, uint flags);
+
+    Setup(bool uninstall, bool start)
     {
         this.uninstall = uninstall;
-        bool update = File.Exists(Installed);
-        string font = Say("Segoe UI", "맑은 고딕");
-        float scale;
-        using (var g = CreateGraphics()) scale = g.DpiX / 96f;
-        Func<int, int> s = v => (int)(v * scale);
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("installer.xaml")) window = (Window)XamlReader.Load(s);
+        using (var zip = Payload())
+        {
+            hasTtSmi = zip.Entries.Any(e => e.FullName.Replace('\\', '/') == "tt-smi/tt-smi.exe");
+            var inf = zip.Entries.First(e => e.Name == "ttwind.inf");
+            using (var r = new StreamReader(inf.Open())) version = Regex.Match(r.ReadToEnd(), @"DriverVer\s*=\s*[^,]+,\s*([\d.]+)").Groups[1].Value;
+        }
 
-        Text = Say("tt-wind setup", "tt-wind 설치");
-        AutoScaleMode = AutoScaleMode.None;
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.White;
-        Font = new Font(font, 9.75f);
-        ClientSize = new Size(s(660), s(470));
-        Icon = Icon.ExtractAssociatedIcon(Self);
+        bool light = !0.Equals(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1));
+        window.Resources["Page"] = Paint(light ? "#FFFFFF" : "#17161C");
+        window.Resources["Raised"] = Paint(light ? "#F2F0FA" : "#24222D");
+        window.Resources["Ink"] = Paint(light ? "#202020" : "#F3F2F7");
+        window.Resources["Soft"] = Paint(light ? "#625F6E" : "#A9A6B5");
+        window.Resources["Accent"] = Paint(light ? "#6A54F0" : "#A293FF");
 
-        heading.Font = new Font(font, 16f);
-        heading.SetBounds(s(20), s(16), s(620), s(38));
-        text.SetBounds(s(22), s(62), s(616), s(330));
-        log.SetBounds(s(22), s(100), s(616), s(296));
-        log.Font = new Font("Consolas", 9f);
-        go.SetBounds(s(412), s(416), s(110), s(34));
-        close.SetBounds(s(530), s(416), s(110), s(34));
-        close.Text = Say("Close", "닫기");
-        close.Click += (o, e) => Close();
-        go.Click += Start;
-        Controls.AddRange(new Control[] { heading, text, log, go, close });
-        AcceptButton = go;
+        window.FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, " + Words.Font);
+        Label("Heading").FontFamily = new FontFamily("Segoe UI Variable Display, Segoe UI, " + Words.Font);
+        window.Title = Say("tt-wind setup");
+        window.Icon = Imaging.CreateBitmapSourceFromHIcon(System.Drawing.Icon.ExtractAssociatedIcon(Self).Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+        window.SourceInitialized += (o, e) =>
+        {
+            int round = 2, dark = light ? 0 : 1;   // ignored by Windows 10
+            var handle = new WindowInteropHelper(window).Handle;
+            DwmSetWindowAttribute(handle, 33, ref round, 4);
+            DwmSetWindowAttribute(handle, 20, ref dark, 4);
+        };
+        window.Closing += (o, e) => e.Cancel = busy;
+        window.Closed += (o, e) => { pulse.Stop(); if (deleteSelf) DeleteSelf(); };
+
+        DrawCube();
+        Light(0.12);
+        pulse.Tick += (o, e) => Twinkle();
+        pulse.Start();
+
+        Label("Brand").Text = "tt-wind";
+        Label("Unofficial").Text = Say("An unofficial community driver.\nNot made or supported by Tenstorrent.");
+        Find<Button>("Minimize").Click += (o, e) => window.WindowState = WindowState.Minimized;
+        Find<Button>("Quit").Click += (o, e) => window.Close();
+        Find<Button>("Go").Click += (o, e) => next();
+        Find<Button>("Second").Click += (o, e) => window.Close();
+        Find<Button>("Details").Click += (o, e) => ShowLog(Find<Border>("LogBox").Visibility != Visibility.Visible);
+        Welcome();
+        if (start) window.Loaded += (o, e) => Start();
+    }
+
+    static ZipArchive Payload() { return new ZipArchive(Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")); }
+
+    static string Card()
+    {
+        uint length;
+        if (CM_Get_Device_ID_List_SizeW(out length, "PCI", 0x101) != 0) return null;   // of this bus, present
+        var buffer = new char[length];
+        if (CM_Get_Device_ID_ListW("PCI", buffer, length, 0x101) != 0) return null;
+        string id = new string(buffer).Split('\0').FirstOrDefault(x => x.StartsWith(@"PCI\VEN_1E52&DEV_B140", StringComparison.OrdinalIgnoreCase));
+        if (id == null) return null;
+        string board = Regex.Match(id, "SUBSYS_(....)").Groups[1].Value;
+        return "Blackhole" + (board == "0040" ? " p150a" : board == "0041" ? " p150b" : board == "0043" ? " p100a" : "");
+    }
+
+    static bool TestSigning()
+    {
+        return (Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control", "SystemStartOptions", "") as string ?? "").ToUpperInvariant().Contains("TESTSIGNING");
+    }
+
+    // ---- pages ----
+
+    void Welcome()
+    {
+        string card = Card();
+        Find<Ellipse>("CardDot").Fill = Paint(card != null ? "#2FB673" : "#E0912B");
+        Label("CardText").Text = card != null ? Say("{0} found", card) : Say("No card found");
 
         if (uninstall)
         {
-            heading.Text = Say("Remove the tt-wind driver", "tt-wind 드라이버 제거");
-            text.Text = Say("This removes the driver, the card monitor, tt-smi and the certificate, and puts test signing back as it was. The card cannot be used afterwards.",
-                "드라이버, 상태 창, tt-smi와 인증서를 지우고 테스트 서명을 처음 상태로 되돌립니다. 지우고 나면 카드를 쓸 수 없습니다.");
-            go.Text = Say("Remove", "제거");
+            Label("Heading").Text = Say("Remove the driver");
+            Label("Sub").Text = Say("The card cannot be used afterwards.");
+            Feature("\uE74D", Say("Driver and tools"), Say("Deletes everything in {0}", Target));
+            Feature("\uE7A7", Say("Windows settings"), Say("Test signing goes back to what it was, and the certificate is removed."));
+            Find<Border>("Notice").Visibility = Visibility.Collapsed;
+            Button("Go", Say("Remove"));
         }
         else
         {
-            heading.Text = update ? Say("Update the Tenstorrent card driver", "Tenstorrent 카드 드라이버 업데이트") : Say("Install the Tenstorrent card driver", "Tenstorrent 카드 드라이버 설치");
-            text.Text = Say(
-                "For p100a, p150a and p150b. A community driver, not made or supported by Tenstorrent.\n\n" +
-                "What will be done:\n" +
-                "  •  Install the driver, the card monitor and the command-line tools in " + Target + "\n" +
-                "  •  Trust the certificate that this driver is signed with\n" +
-                "  •  Turn on the \"test signing\" mode of Windows, if it is off\n\n" +
-                "Good to know:\n" +
-                "  •  Microsoft has not signed this driver. That is why it needs test signing, which makes this PC less secure: Windows then loads any driver that is signed with a trusted test certificate.\n" +
-                "  •  Secure Boot must be off in the BIOS.\n" +
-                "  •  The first installation needs one restart, and goes on by itself after you sign in.\n" +
-                "  •  \"Installed apps\" in the Windows settings removes everything again.\n\n" +
-                "Save your work and close programs that use the card first.",
-                "p100a, p150a, p150b용입니다. 개인이 만드는 드라이버이며, Tenstorrent가 만들거나 지원하지 않습니다.\n\n" +
-                "하는 일\n" +
-                "  •  드라이버, 카드 상태 창, 명령 창용 도구를 " + Target + " 에 설치합니다.\n" +
-                "  •  이 드라이버를 서명한 인증서를 믿도록 윈도우에 등록합니다.\n" +
-                "  •  윈도우의 \"테스트 서명\" 모드가 꺼져 있으면 켭니다.\n\n" +
-                "알아 둘 점\n" +
-                "  •  마이크로소프트의 서명을 받지 않은 드라이버라서 테스트 서명이 필요합니다. 믿도록 등록한 시험용 인증서의 드라이버를 윈도우가 받아들이게 되므로 PC 보안이 그만큼 약해집니다.\n" +
-                "  •  BIOS에서 보안 부팅이 꺼져 있어야 합니다.\n" +
-                "  •  처음 설치할 때는 한 번 다시 시작해야 하고, 로그인하면 이어서 설치합니다.\n" +
-                "  •  윈도우 설정의 \"설치된 앱\"에서 모두 지울 수 있습니다.\n\n" +
-                "먼저 작업을 저장하고, 카드를 쓰는 프로그램을 닫아 주세요.");
-            go.Text = update ? Say("Update", "업데이트") : Say("Install", "설치");
+            Label("Heading").Text = Say("Tenstorrent card driver");
+            Label("Sub").Text = Say("Version {0}", version) + "  ·  Windows 10, 11";
+            Feature("\uE950", Say("Driver"), Say("For p100a, p150a and p150b"));
+            Feature("\uE9D9", Say("Card monitor"), Say("Power, clock and temperatures as graphs"));
+            Feature("\uE756", Say("Command-line tools"), Say("{0}, from any folder", hasTtSmi ? "tt-smi, ttwind-info" : "ttwind-info"));
+            var notice = Label("NoticeText");
+            notice.Inlines.Add(new System.Windows.Documents.Run(Say("Lowers the security of this PC.") + " ") { FontWeight = FontWeights.SemiBold });
+            notice.Inlines.Add(Say("Microsoft has not signed this driver, so Windows has to run in test signing mode and trust the certificate of this driver."));
+            if (1.Equals(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecureBoot\State", "UEFISecureBootEnabled", 0)))
+                notice.Inlines.Add(" " + Say("Turn off Secure Boot in the BIOS first."));
+            else if (!TestSigning())
+                notice.Inlines.Add(" " + Say("Needs one restart."));
+            Button("Go", update ? Say("Update") : Say("Install"));
         }
-        if (start) Shown += Start;
+        next = Start;
     }
 
-    void Start(object sender, EventArgs e)
+    void Button(string name, string words) { var b = Find<Button>(name); b.Content = words; b.Visibility = Visibility.Visible; b.IsEnabled = true; }
+
+    static TextBlock Glyph(string glyph, double size) { return new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = size, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }; }
+
+    void Feature(string glyph, string title, string words)
+    {
+        var icon = Glyph(glyph, 18);
+        icon.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+        var tile = new Border { Width = 42, Height = 42, CornerRadius = new CornerRadius(10), Child = icon, Margin = new Thickness(0, 0, 16, 0) };
+        tile.SetResourceReference(Border.BackgroundProperty, "Raised");
+        var soft = new TextBlock { Text = words, FontSize = 12.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
+        soft.SetResourceReference(TextBlock.ForegroundProperty, "Soft");
+        var both = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        both.Children.Add(new TextBlock { Text = title, FontSize = 14.5, FontWeight = FontWeights.SemiBold });
+        both.Children.Add(soft);
+        var row = new DockPanel { Margin = new Thickness(0, 0, 0, 13) };
+        row.Children.Add(tile);
+        row.Children.Add(both);
+        Find<StackPanel>("Features").Children.Add(row);
+    }
+
+    void Start()
     {
         busy = true;
-        go.Enabled = close.Enabled = false;
-        text.Text = Say("Working. This takes about a minute...", "진행하고 있습니다. 1분쯤 걸립니다...");
-        log.Visible = true;
+        Find<DockPanel>("Welcome").Visibility = Visibility.Collapsed;
+        Find<DockPanel>("Progress").Visibility = Visibility.Visible;
+        Find<Button>("Quit").IsEnabled = false;
+        Find<Button>("Go").Visibility = Visibility.Collapsed;
+        Label("Heading").Text = uninstall ? Say("Removing") : Say("Installing");
+        Label("Sub").Text = Say("This takes about a minute.");
+        Button("Details", Say("Show details"));
+        foreach (string name in uninstall
+            ? new[] { Say("Remove the driver"), Say("Remove the files") }
+            : new[] { Say("Copy the files"), Say("Prepare Windows"), Say("Install the driver"), Say("Check the card") })
+        {
+            var mark = Glyph("", 15);
+            mark.Width = 34;
+            mark.TextAlignment = TextAlignment.Left;
+            var words = new TextBlock { Text = name, FontSize = 14.5 };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
+            row.Children.Add(mark);
+            row.Children.Add(words);
+            Find<StackPanel>("Steps").Children.Add(row);
+            steps.Add(Tuple.Create(mark, words));
+        }
+        Reach(0);
         new Thread(Work) { IsBackground = true }.Start();
     }
+
+    // The steps before this one are done, this one is running.
+    int reached;
+    void Reach(int step, bool failed = false)
+    {
+        reached = step;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var mark = steps[i].Item1;
+            mark.Text = i < step ? "\uE73E" : i > step ? "\uECCA" : failed ? "\uE711" : "\uE72A";
+            mark.SetResourceReference(TextBlock.ForegroundProperty, i > step ? "Soft" : "Accent");
+            if (i == step && failed) mark.Foreground = Paint("#E5484D");
+            steps[i].Item2.SetResourceReference(TextBlock.ForegroundProperty, i > step ? "Soft" : "Ink");
+            steps[i].Item2.FontWeight = i == step ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+        Light(0.12 + 0.88 * step / steps.Count);
+    }
+
+    void ShowLog(bool on)
+    {
+        Find<Border>("LogBox").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        Find<StackPanel>("Steps").Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+        Button("Details", on ? Say("Hide details") : Say("Show details"));
+        Find<TextBox>("Log").ScrollToEnd();
+    }
+
+    void Finish(int code)
+    {
+        busy = false;
+        Find<Button>("Quit").IsEnabled = true;
+        if (code == RestartNeeded || code == CardSilent)
+        {
+            if (code == CardSilent) Reach(steps.Count - 1, true);
+            Label("Heading").Text = Say("Restart the PC");
+            Label("Sub").Text = code == CardSilent
+                ? Say("The driver is installed, but the card did not answer everything. A restart usually helps. Save your work first.")
+                : Say("Setup finishes after that. Choose Restart, not Shut down, and save your work first.");
+            Button("Second", Say("Later"));
+            Button("Go", Say("Restart now"));
+            next = () => { Process.Start(Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /t 0"); window.Close(); };
+        }
+        else if (code == 0)
+        {
+            Reach(steps.Count);
+            Label("Heading").Text = uninstall ? Say("Removed") : Say("Ready");
+            Label("Sub").Text = uninstall ? Say("Restart the PC when it suits you, to finish.") : Say("The card answers. The monitor is also in the Start menu.");
+            Button("Go", uninstall ? Say("Close") : Say("Open the monitor"));
+            next = window.Close;
+            if (!uninstall)
+            {
+                Button("Second", Say("Close"));
+                // through Explorer, so that the monitor does not run as administrator
+                next = () => { Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + Path.Combine(Target, "ttwind-monitor.exe") + "\""); window.Close(); };
+            }
+        }
+        else
+        {
+            Reach(reached, true);
+            Label("Heading").Text = Say("It did not work");
+            Label("Sub").Text = Say("The reason is at the end of the text below.");
+            ShowLog(true);
+            Button("Go", Say("Close"));
+            next = window.Close;
+        }
+    }
+
+    // ---- the picture: a cube of cores that light up as the work goes on ----
+
+    void DrawCube()
+    {
+        const int N = 6;
+        const double Edge = 172, X = 174, Y = 282, Gap = 0.07;
+        double c = Math.Cos(Math.PI / 6) * Edge / N, s = 0.5 * Edge / N, h = (double)Edge / N;
+        var right = new Vector(c, s); var left = new Vector(-c, s); var down = new Vector(0, h);
+        var top = new Point(X, Y - Edge);
+        var middle = new Point(X, Y);
+        var faces = new[] {
+            Tuple.Create(top, right, left, "#CFC7FF"),
+            Tuple.Create(middle, -right, down, "#9C8DFF"),
+            Tuple.Create(middle, -left, down, "#3A28AC") };
+        foreach (var f in faces)
+        {
+            for (int i = 0; i < N; i++)
+                for (int j = 0; j < N; j++)
+                {
+                    Point a = f.Item1 + f.Item2 * (i + Gap) + f.Item3 * (j + Gap);
+                    Vector u = f.Item2 * (1 - 2 * Gap), v = f.Item3 * (1 - 2 * Gap);
+                    var tile = new Polygon { Points = new PointCollection { a, a + u, a + u + v, a + v }, Fill = Paint(f.Item4), Opacity = 0.34 };
+                    Find<Canvas>("Art").Children.Add(tile);
+                    cores.Add(tile);
+                }
+        }
+        // light them in a random but fixed order
+        var order = new Random(3);
+        for (int i = cores.Count - 1; i > 0; i--) { int k = order.Next(i + 1); var t = cores[i]; cores[i] = cores[k]; cores[k] = t; }
+    }
+
+    int lit;
+    void Light(double part)
+    {
+        lit = (int)Math.Round(cores.Count * Math.Min(1, part));
+        for (int i = 0; i < cores.Count; i++) Fade(cores[i], i < lit ? 1 : 0.34, 350 + i % 9 * 60);
+    }
+    static void Fade(Shape s, double to, int milliseconds) { s.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(milliseconds))); }
+    void Twinkle()
+    {
+        if (lit == cores.Count || !SystemParameters.ClientAreaAnimation) return;
+        var s = cores[random.Next(lit, cores.Count)];
+        s.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.34, busy ? 1 : 0.7, TimeSpan.FromMilliseconds(500)) { AutoReverse = true });
+    }
+
+    // ---- the work ----
 
     void Work()
     {
@@ -129,7 +337,7 @@ sealed class SetupForm : Form
             {
                 StopMonitor();
                 code = RunScript("remove");
-                if (code == 0) RemoveFiles();
+                if (code == 0) { At(1); RemoveFiles(); }
             }
             else
             {
@@ -140,31 +348,21 @@ sealed class SetupForm : Form
         catch (Exception e)
         {
             if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException || e is System.ComponentModel.Win32Exception)) throw;
-            Log(e.Message);
-            Log(Say("Close tt-smi and other programs that use the card, then try again.", "tt-smi처럼 카드를 쓰는 프로그램을 닫고 다시 해 주세요."));
+            Write(e.Message);
+            Write(Say("Close tt-smi and other programs that use the card, then try again."));
             code = 1;
         }
-        BeginInvoke((Action)(() => Finish(code)));
+        window.Dispatcher.BeginInvoke((Action)(() => Finish(code)));
     }
 
-    void Finish(int code)
+    void At(int step) { window.Dispatcher.BeginInvoke((Action)(() => Reach(step))); }
+
+    void Write(string line)
     {
-        busy = false;
-        close.Enabled = true;
-        if (code == RestartNeeded)
-        {
-            text.Text = Say("Restart the PC now. Choose Restart, not Shut down.", "이제 PC를 다시 시작해 주세요. \"시스템 종료\"가 아니라 \"다시 시작\"이어야 합니다.");
-            close.Text = Say("Later", "나중에");
-            go.Text = Say("Restart", "다시 시작");
-            go.Click -= Start;
-            go.Click += (o, e) => { Process.Start(Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /t 0"); Close(); };
-            go.Enabled = true;
-        }
-        else if (code == 0) { text.Text = uninstall ? Say("Removed. A restart finishes it.", "제거했습니다. PC를 다시 시작하면 끝납니다.") : Say("Done. The card monitor is in the Start menu.", "설치가 끝났습니다. 시작 메뉴에서 카드 상태 창을 열 수 있습니다."); }
-        else text.Text = Say("It did not work. The reason is at the end of the text below.", "끝내지 못했습니다. 아래 글의 끝에 이유가 있습니다.");
+        var step = Regex.Match(line, @"^@@(\d)$");   // where setup.ps1 is
+        if (step.Success) { At(int.Parse(step.Groups[1].Value)); return; }
+        window.Dispatcher.BeginInvoke((Action)(() => { var log = Find<TextBox>("Log"); log.AppendText(line + "\r\n"); log.ScrollToEnd(); }));
     }
-
-    void Log(string line) { BeginInvoke((Action)(() => log.AppendText(line + "\r\n"))); }
 
     static void StopMonitor()
     {
@@ -174,12 +372,11 @@ sealed class SetupForm : Form
 
     void Unpack()
     {
-        Log(Say("Copying files to ", "파일 복사: ") + Target);
+        Write(Say("Copying files to {0}", Target));
         StopMonitor();
         Directory.CreateDirectory(Target);
         foreach (string folder in Folders.Select(f => Path.Combine(Target, f)).Where(Directory.Exists)) Directory.Delete(folder, true);
-        using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
-        using (var zip = new ZipArchive(stream))
+        using (var zip = Payload())
             foreach (var entry in zip.Entries.Where(x => x.Name != ""))
             {
                 string path = Path.Combine(Target, entry.FullName.Replace('/', '\\'));
@@ -196,13 +393,13 @@ sealed class SetupForm : Form
     int RunScript(string step)
     {
         string script = Path.Combine(Target, "setup.ps1");
-        if (!File.Exists(script)) throw new IOException(Say("Missing: ", "파일이 없습니다: ") + script);
+        if (!File.Exists(script)) throw new IOException(Say("Missing: {0}", script));
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '" + script.Replace("'", "''") + "' -Step " + step + "; exit $LASTEXITCODE\"")
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Target };
         using (var p = new Process { StartInfo = info })
         {
-            DataReceivedEventHandler show = (o, e) => { if (e.Data != null) Log(e.Data); };
+            DataReceivedEventHandler show = (o, e) => { if (e.Data != null) Write(e.Data); };
             p.OutputDataReceived += show;
             p.ErrorDataReceived += show;
             p.Start();
@@ -220,17 +417,9 @@ sealed class SetupForm : Form
         deleteSelf = true;
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    // A running program cannot delete itself. The folder goes only if it is empty.
+    static void DeleteSelf()
     {
-        if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
-        base.OnFormClosing(e);
-    }
-
-    protected override void OnFormClosed(FormClosedEventArgs e)
-    {
-        base.OnFormClosed(e);
-        if (!deleteSelf) return;
-        // A running program cannot delete itself. The folder goes only if it is empty.
         Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
             "/c ping -n 3 127.0.0.1 >nul & del \"" + Installed + "\" & rmdir \"" + Target + "\"")
         { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory });
@@ -239,8 +428,7 @@ sealed class SetupForm : Form
     [STAThread]
     static void Main(string[] args)
     {
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new SetupForm(args.Contains("/uninstall"), args.Contains("/continue")));
+        var setup = new Setup(args.Contains("/uninstall"), args.Contains("/continue"));
+        new Application().Run(setup.window);
     }
 }

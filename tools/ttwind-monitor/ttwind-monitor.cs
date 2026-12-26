@@ -15,7 +15,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -26,12 +25,6 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Tenstorrent card monitor (tt-wind)")]
 [assembly: AssemblyProduct("tt-wind (community driver)")]
-
-static class Words
-{
-    static readonly bool Korean = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ko";
-    public static string Of(string english, string korean) { return Korean ? korean : english; }
-}
 
 // The firmware's telemetry tags that are shown (tt-umd: TelemetryTag).
 static class Tags
@@ -114,7 +107,7 @@ sealed class Card : IDisposable
         {
             int error = Marshal.GetLastWin32Error();
             if (error == InvalidFunction)
-                throw new NotSupportedException(Words.Of("This needs driver 100.4.5.0 or newer.", "드라이버 100.4.5.0 이상이 필요합니다."));
+                throw new NotSupportedException(Words.Of("This needs driver {0} or newer.", "100.4.5.0"));
             throw new System.ComponentModel.Win32Exception(error);
         }
         return output;
@@ -146,11 +139,11 @@ sealed class MonitorForm : Form
 {
     const int Seconds = 60;
     static readonly Metric[] Metrics = {
-        new Metric { Name = Words.Of("Power", "전력"), Unit = "W", Tag = Tags.BoardPower, LimitTag = Tags.BoardPowerLimit, Top = 350, LimitIsLine = true, LimitText = Words.Of("limit {0:0} W", "한계 {0:0} W") },
-        new Metric { Name = Words.Of("Clock", "클럭"), Unit = "MHz", Tag = Tags.Clock, LimitTag = Tags.ClockLimit, Top = 1500, LimitIsLine = true, LimitText = Words.Of("highest {0:0} MHz", "최고 {0:0} MHz") },
-        new Metric { Name = Words.Of("Chip temperature", "칩 온도"), Unit = "°C", Tag = Tags.ChipTemperature, LimitTag = Tags.ThrottleTemperature, Top = 110, LimitIsLine = true, LimitText = Words.Of("slows down from {0:0} °C", "{0:0} °C부터 느려짐") },
-        new Metric { Name = Words.Of("Memory temperature", "메모리 온도"), Unit = "°C", Tag = Tags.MemoryTemperature, Top = 110 },
-        new Metric { Name = Words.Of("Chip current", "칩 전류"), Unit = "A", Tag = Tags.ChipCurrent, LimitTag = Tags.CurrentLimit, Top = 250, LimitIsLine = true, LimitText = Words.Of("limit {0:0} A", "한계 {0:0} A") },
+        new Metric { Name = Words.Of("Power"), Unit = "W", Tag = Tags.BoardPower, LimitTag = Tags.BoardPowerLimit, Top = 350, LimitIsLine = true, LimitText = "limit {0:0} {1}" },
+        new Metric { Name = Words.Of("Clock"), Unit = "MHz", Tag = Tags.Clock, LimitTag = Tags.ClockLimit, Top = 1500, LimitIsLine = true, LimitText = "highest {0:0} {1}" },
+        new Metric { Name = Words.Of("Chip temperature"), Unit = "°C", Tag = Tags.ChipTemperature, LimitTag = Tags.ThrottleTemperature, Top = 110, LimitIsLine = true, LimitText = "slows down from {0:0} {1}" },
+        new Metric { Name = Words.Of("Memory temperature"), Unit = "°C", Tag = Tags.MemoryTemperature, Top = 110 },
+        new Metric { Name = Words.Of("Chip current"), Unit = "A", Tag = Tags.ChipCurrent, LimitTag = Tags.CurrentLimit, Top = 250, LimitIsLine = true, LimitText = "limit {0:0} {1}" },
     };
 
     readonly List<Sample> history = new List<Sample>();   // one a second, null while there is no card
@@ -159,7 +152,7 @@ sealed class MonitorForm : Form
     volatile bool closing;
     int selected;
     Point? mouse;
-    string problem = Words.Of("Looking for the card...", "카드를 찾는 중입니다...");
+    string problem = Words.Of("Looking for the card...");
     bool dark;
     Color surface, page, ink, secondInk, grid, axis, series, hover;
     Font small, normal, title, big;
@@ -171,7 +164,7 @@ sealed class MonitorForm : Form
     {
         this.demo = demo;
         selected = metric;
-        base.Text = Words.Of("Tenstorrent card monitor", "Tenstorrent 카드 상태");
+        base.Text = Words.Of("Tenstorrent card monitor");
         AutoScaleMode = AutoScaleMode.None;
         DoubleBuffered = true;
         ResizeRedraw = true;
@@ -186,7 +179,7 @@ sealed class MonitorForm : Form
         reader = new Thread(ReadLoop) { IsBackground = true };
     }
 
-    static Font MakeFont(float points) { return new Font(Words.Of("Segoe UI", "맑은 고딕"), points); }
+    static Font MakeFont(float points) { return new Font(Words.Font, points); }
     static readonly float Scale96 = MeasureScale();
     static float MeasureScale() { SetProcessDPIAware(); using (var g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f; }
     static int S(double v) { return (int)Math.Round(v * Scale96); }
@@ -200,7 +193,7 @@ sealed class MonitorForm : Form
         Func<string, string, Color> pick = (l, d) => ColorTranslator.FromHtml(dark ? d : l);
         surface = pick("#ffffff", "#191919"); page = pick("#f9f9f9", "#0b0b0b"); ink = pick("#191919", "#efefef");
         secondInk = pick("#666666", "#9c9c9c"); grid = pick("#e7e7e7", "#303030"); axis = pick("#c2c2c2", "#474747");
-        series = pick("#257de0", "#338ced"); hover = pick("#efefef", "#262626");
+        series = pick("#6A54F0", "#9484FC"); hover = pick("#efefef", "#262626");
         BackColor = page;
         if (IsHandleCreated) DarkTitle();
     }
@@ -235,7 +228,7 @@ sealed class MonitorForm : Form
                     if (card == null)
                     {
                         string path = Card.Paths().FirstOrDefault();
-                        if (path == null) trouble = Words.Of("No Tenstorrent card with the tt-wind driver was found.", "tt-wind 드라이버로 작동하는 Tenstorrent 카드가 없습니다.");
+                        if (path == null) trouble = Words.Of("No Tenstorrent card with the tt-wind driver was found.");
                         else card = new Card(path);
                     }
                     if (card != null) sample = card.Read();
@@ -244,7 +237,7 @@ sealed class MonitorForm : Form
             catch (Exception e)
             {
                 if (!(e is System.ComponentModel.Win32Exception || e is NotSupportedException)) throw;
-                trouble = Words.Of("The card does not answer: ", "카드가 답하지 않습니다: ") + e.Message;
+                trouble = e is NotSupportedException ? e.Message : Words.Of("The card does not answer: {0}", e.Message);
                 tooOld = e is NotSupportedException;
                 if (card != null) { card.Dispose(); card = null; }   // after a reset it has to be opened again
             }
@@ -372,11 +365,11 @@ sealed class MonitorForm : Form
         {
             float y = Y(plot, limit.Value, top);
             using (var p = new Pen(secondInk, Scale96) { DashStyle = DashStyle.Dash }) g.DrawLine(p, plot.X, y, plot.Right, y);
-            Write(g, string.Format(metric.LimitText, limit), small, secondInk, plot.X + S(6), y - S(20));
+            Write(g, Words.Of(metric.LimitText, limit, metric.Unit), small, secondInk, plot.X + S(6), y - S(20));
         }
         using (var p = new Pen(axis)) g.DrawRectangle(p, plot);
-        Write(g, Words.Of("60 seconds", "60초 전"), small, secondInk, left - S(2), plot.Bottom + S(4));
-        Write(g, Words.Of("now", "지금"), small, secondInk, right, plot.Bottom + S(4), StringAlignment.Far);
+        Write(g, Words.Of("60 seconds"), small, secondInk, left - S(2), plot.Bottom + S(4));
+        Write(g, Words.Of("now"), small, secondInk, right, plot.Bottom + S(4), StringAlignment.Far);
         if (problem != null) Write(g, problem, normal, ink, plot.X + S(14), plot.Y + S(12));
 
         Hover(g, plot, metric, top);
@@ -400,7 +393,7 @@ sealed class MonitorForm : Form
         using (var p = new Pen(secondInk)) g.DrawLine(p, x, plot.Y, x, plot.Bottom);
         using (var b = new SolidBrush(surface)) g.FillEllipse(b, x - dot - S(2), y - dot - S(2), 2 * (dot + S(2)), 2 * (dot + S(2)));
         using (var b = new SolidBrush(series)) g.FillEllipse(b, x - dot, y - dot, 2 * dot, 2 * dot);
-        string value = Show(history[i].Get(m.Tag), m.Unit), when = back == 0 ? Words.Of("now", "지금") : string.Format(Words.Of("{0} s ago", "{0}초 전"), back);
+        string value = Show(history[i].Get(m.Tag), m.Unit), when = back == 0 ? Words.Of("now") : Words.Of("{0} s ago", back);
         float width = Math.Max(g.MeasureString(value, big).Width, g.MeasureString(when, small).Width) + S(16), height = S(54);
         float bx = x + S(12) + width > plot.Right ? x - S(12) - width : x + S(12), by = Math.Max(plot.Y + S(4), Math.Min(y - height / 2, plot.Bottom - height - S(4)));
         using (var b = new SolidBrush(surface)) g.FillRectangle(b, bx, by, width, height);
@@ -427,10 +420,10 @@ sealed class MonitorForm : Form
         foreach (uint gone in names.Keys.Where(k => !s.ProcessIds.Contains(k)).ToArray()) names.Remove(gone);
         double? bundle = s.Get(Tags.FirmwareBundle), clock = s.Get(Tags.MemorySpeed), rpm = s.Get(Tags.FanRpm);
         var large = new List<string[]> {
-            new[] { Words.Of("State", "상태"), s.AtRest ? Words.Of("At rest", "쉬는 중") : s.ProcessIds.Length > 0 ? Words.Of("In use", "사용 중") : Words.Of("Awake", "깨어 있음") },
-            new[] { Words.Of("Power", "전력"), Show(s.Get(Tags.BoardPower), "W") },
-            new[] { Words.Of("Clock", "클럭"), Show(s.Get(Tags.Clock), "MHz") },
-            new[] { Words.Of("Chip", "칩 온도"), Show(s.Get(Tags.ChipTemperature), "°C") },
+            new[] { Words.Of("State"), s.AtRest ? Words.Of("At rest") : s.ProcessIds.Length > 0 ? Words.Of("In use") : Words.Of("Awake") },
+            new[] { Words.Of("Power"), Show(s.Get(Tags.BoardPower), "W") },
+            new[] { Words.Of("Clock"), Show(s.Get(Tags.Clock), "MHz") },
+            new[] { Words.Of("Chip"), Show(s.Get(Tags.ChipTemperature), "°C") },
         };
         int step = Math.Min(S(150), (right - x) / 4);
         for (int i = 0; i < large.Count; i++)
@@ -438,17 +431,17 @@ sealed class MonitorForm : Form
             Write(g, large[i][0], small, secondInk, x + i * step, y);
             Write(g, large[i][1], big, ink, x - S(2) + i * step, y + S(18));
         }
-        string programs = s.ProcessIds.Length == 0 ? Words.Of("none", "없음") : string.Join(", ", s.ProcessIds.Select(NameOf).Distinct());
+        string programs = s.ProcessIds.Length == 0 ? Words.Of("none") : string.Join(", ", s.ProcessIds.Select(NameOf).Distinct());
         var rows = new List<string[]> {
-            new[] { Words.Of("Programs using it", "쓰는 프로그램"), programs },
-            new[] { Words.Of("Compute cores", "계산 코어"), Bits(s.Get(Tags.Columns)) * 10 + Words.Of("", "개") },
-            new[] { Words.Of("Memory", "카드 메모리"), Bits(s.Get(Tags.MemoryChannels)) * 4 + " GB" + (clock == null ? "" : string.Format(", {0:0.#} GT/s", clock / 1000)) },
-            new[] { Words.Of("Memory errors", "메모리 오류"), Show(s.Get(Tags.MemoryErrors), "").Trim() },
-            new[] { Words.Of("Chip power", "칩 전력"), Show(s.Get(Tags.ChipPower), "W") + ", " + Show(s.Get(Tags.Vcore), "mV") },
-            new[] { Words.Of("Connection", "연결"), s.Link },
-            new[] { Words.Of("Firmware", "펌웨어"), bundle == null ? "-" : string.Format("{0}.{1}.{2}", (uint)bundle >> 24, (uint)bundle >> 16 & 255, (uint)bundle >> 8 & 255) },
+            new[] { Words.Of("Programs using it"), programs },
+            new[] { Words.Of("Compute cores"), Bits(s.Get(Tags.Columns)) * 10 + "" },
+            new[] { Words.Of("Memory"), Bits(s.Get(Tags.MemoryChannels)) * 4 + " GB" + (clock == null ? "" : string.Format(", {0:0.#} GT/s", clock / 1000)) },
+            new[] { Words.Of("Memory errors"), Show(s.Get(Tags.MemoryErrors), "").Trim() },
+            new[] { Words.Of("Chip power"), Show(s.Get(Tags.ChipPower), "W") + ", " + Show(s.Get(Tags.Vcore), "mV") },
+            new[] { Words.Of("Connection"), s.Link },
+            new[] { Words.Of("Firmware"), bundle == null ? "-" : string.Format("{0}.{1}.{2}", (uint)bundle >> 24, (uint)bundle >> 16 & 255, (uint)bundle >> 8 & 255) },
         };
-        if (rpm != null && rpm > 0) rows.Add(new[] { Words.Of("Fan", "팬"), Show(rpm, "rpm") });
+        if (rpm != null && rpm > 0) rows.Add(new[] { Words.Of("Fan"), Show(rpm, "rpm") });
         int half = (right - x) / 2;
         for (int i = 0; i < rows.Count; i++)
         {

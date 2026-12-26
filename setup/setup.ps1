@@ -16,6 +16,7 @@
     setup          prepare, then install, plus the PATH, the Start menu and
                    "Installed apps". Exit code 3010: restart the PC; the
                    setup program then goes on by itself after sign-in.
+                   2: installed, but the card did not answer everything.
     remove         undo, and takes those entries away again
 #>
 param([Parameter(Mandatory)][ValidateSet('prepare', 'install', 'coreisolation', 'undo', 'setup', 'remove')][string]$Step)
@@ -79,6 +80,8 @@ function Show-Info([string[]]$Command) {
     $LASTEXITCODE
 }
 
+# Tells the setup program which of its steps is running.
+function Show-Progress([int]$Number) { if ($Step -eq 'setup') { Write-Host "@@$Number" } }
 function Set-SearchPath([string[]]$Add) {
     # raw, so that entries like %SystemRoot% stay as they are
     $old = @((Get-Item $envKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { $_ })
@@ -140,6 +143,7 @@ try {
     }
 
     if ($Step -in 'prepare', 'setup') {
+        Show-Progress 1
         if (-not (Get-Card)) {
             throw (Say 'No Blackhole card found (VEN_1E52, DEV_B140).' 'Blackhole 카드(VEN_1E52, DEV_B140)가 보이지 않습니다.')
         }
@@ -173,6 +177,7 @@ try {
             throw (Say 'This build is not trusted yet: the driver was rebuilt. Run 1_prepare.cmd again.' `
                        '드라이버를 새로 만든 뒤라 아직 신뢰하도록 등록되지 않았습니다. 1_prepare.cmd 를 다시 실행하세요.')
         }
+        Show-Progress 2
         pnputil /add-driver "$PSScriptRoot\driver\ttwind.inf" /install | Out-Host
         $pnputil = $LASTEXITCODE
         Write-Host "pnputil exit code: $pnputil"
@@ -182,11 +187,13 @@ try {
                                '카드를 쓰는 프로그램이 있어서, 새 드라이버는 PC를 다시 시작한 뒤에 올라옵니다.')
             $script:exitCode = 3010
         }
+        Show-Progress 3
         $card = Get-Card
         $card | Format-List FriendlyName, Status, Problem, InstanceId | Out-Host
         if ($card -and $card.Status -eq 'OK') {
             $codes = @(Show-Info) + (Show-Info 'arcstatus') + (Show-Info 'sysmem')
             if ($codes | Where-Object { $_ -ne 0 }) {
+                if ($script:exitCode -eq 0) { $script:exitCode = 2 }
                 Write-Warning (Say 'The driver loaded, but the card did not answer as expected. See the exit codes above.' `
                                    '드라이버는 올라왔지만 카드가 예상대로 응답하지 않았습니다. 위에서 exit code 가 0이 아닌 항목을 확인하세요.')
             } else {

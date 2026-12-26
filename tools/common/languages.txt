@@ -1,0 +1,84 @@
+# The words of tt-wind-setup.exe and ttwind-monitor.exe. One row for each text, UTF-8. The first column is the key in the source.
+en|ko|ja|zh-Hans|zh-Hant|de|fr|es
+@font|Malgun Gothic|Yu Gothic UI|Microsoft YaHei UI|Microsoft JhengHei UI|Segoe UI|Segoe UI|Segoe UI
+tt-wind setup|tt-wind 설치|tt-wind セットアップ|tt-wind 安装程序|tt-wind 安裝程式|tt-wind-Setup|Installation de tt-wind|Instalación de tt-wind
+An unofficial community driver.\nNot made or supported by Tenstorrent.|개인이 만드는 비공식 드라이버입니다.\nTenstorrent가 만들거나 지원하지 않습니다.|個人が開発する非公式ドライバーです。\nTenstorrent の製品ではなく、サポートもありません。|非官方的社区驱动程序。\n并非由 Tenstorrent 制作或提供支持。|非官方的社群驅動程式。\n並非由 Tenstorrent 製作或提供支援。|Inoffizieller Community-Treiber. Nicht von Tenstorrent entwickelt oder unterstützt.|Pilote communautaire non officiel. Ni créé ni pris en charge par Tenstorrent.|Controlador no oficial de la comunidad. Ni creado ni respaldado por Tenstorrent.
+{0} found|{0} 카드를 찾았습니다|{0} が見つかりました|已找到 {0}|已找到 {0}|{0} gefunden|{0} détectée|{0} detectada
+No card found|카드를 찾지 못했습니다|カードが見つかりません|未找到加速卡|找不到加速卡|Keine Karte gefunden|Aucune carte détectée|No se encontró ninguna tarjeta
+Remove the driver|드라이버 제거|ドライバーを削除|移除驱动程序|移除驅動程式|Treiber entfernen|Supprimer le pilote|Quitar el controlador
+The card cannot be used afterwards.|제거하면 이 카드를 쓸 수 없습니다.|削除するとカードは使えなくなります。|移除后将无法使用该加速卡。|移除後將無法使用此加速卡。|Danach kann die Karte nicht mehr verwendet werden.|La carte ne pourra plus être utilisée ensuite.|Después no se podrá usar la tarjeta.
+Driver and tools|드라이버와 도구|ドライバーとツール|驱动程序和工具|驅動程式與工具|Treiber und Werkzeuge|Pilote et outils|Controlador y herramientas
+Deletes everything in {0}|{0} 에 있는 것을 모두 지웁니다.|{0} の中身をすべて削除します。|删除 {0} 中的所有内容。|刪除 {0} 中的所有內容。|Löscht alles in {0}|Supprime tout le contenu de {0}|Elimina todo el contenido de {0}
+Windows settings|윈도우 설정|Windows の設定|Windows 设置|Windows 設定|Windows-Einstellungen|Paramètres de Windows|Configuración de Windows
+Test signing goes back to what it was, and the certificate is removed.|테스트 서명을 처음 상태로 되돌리고, 등록한 인증서를 지웁니다.|テスト署名を元の状態に戻し、証明書を削除します。|将测试签名恢复到原来的状态，并删除证书。|將測試簽章恢復到原來的狀態，並刪除憑證。|Der Testsignaturmodus wird zurückgesetzt und das Zertifikat entfernt.|Le mode de signature de test est rétabli et le certificat supprimé.|El modo de firma de prueba vuelve a su estado anterior y se elimina el certificado.
+Remove|제거|削除|移除|移除|Entfernen|Supprimer|Quitar
+Tenstorrent card driver|Tenstorrent 카드 드라이버|Tenstorrent カードドライバー|Tenstorrent 加速卡驱动程序|Tenstorrent 加速卡驅動程式|Treiber für Tenstorrent-Karten|Pilote pour cartes Tenstorrent|Controlador para Tenstorrent
+Version {0}|버전 {0}|バージョン {0}|版本 {0}|版本 {0}|Version {0}|Version {0}|Versión {0}
+Driver|드라이버|ドライバー|驱动程序|驅動程式|Treiber|Pilote|Controlador
+For p100a, p150a and p150b|p100a, p150a, p150b를 윈도우에서 씁니다.|p100a、p150a、p150b に対応|适用于 p100a、p150a 和 p150b|適用於 p100a、p150a 和 p150b|Für p100a, p150a und p150b|Pour p100a, p150a et p150b|Para p100a, p150a y p150b
+Card monitor|카드 상태 창|カードモニター|加速卡监视器|加速卡監視器|Kartenmonitor|Moniteur de carte|Monitor de la tarjeta
+Power, clock and temperatures as graphs|전력, 클럭, 온도를 그래프로 봅니다.|電力、クロック、温度をグラフで表示|以图表显示功耗、频率和温度|以圖表顯示功耗、時脈和溫度|Leistung, Takt und Temperaturen als Diagramme|Puissance, fréquence et températures en graphiques|Potencia, frecuencia y temperaturas en gráficos
+Command-line tools|명령 창 도구|コマンドラインツール|命令行工具|命令列工具|Befehlszeilenwerkzeuge|Outils en ligne de commande|Herramientas de línea de comandos
+{0}, from any folder|{0}를 어느 폴더에서나 실행합니다.|{0} をどのフォルダーからでも実行|可在任何文件夹中运行 {0}|可在任何資料夾中執行 {0}|{0}, aus jedem Ordner|{0}, depuis n’importe quel dossier|{0}, desde cualquier carpeta
+Lowers the security of this PC.|PC 보안이 약해집니다.|PC のセキュリティが低下します。|会降低此电脑的安全性。|會降低此電腦的安全性。|Verringert die Sicherheit dieses PCs.|Réduit la sécurité de ce PC.|Reduce la seguridad de este PC.
+Microsoft has not signed this driver, so Windows has to run in test signing mode and trust the certificate of this driver.|마이크로소프트의 서명이 없는 드라이버라서, 윈도우를 "테스트 서명" 모드로 쓰고 이 드라이버의 인증서를 믿도록 등록합니다.|Microsoft の署名がないドライバーのため、Windows をテスト署名モードで使い、このドライバーの証明書を信頼済みとして登録します。|此驱动程序没有 Microsoft 签名，因此 Windows 必须以测试签名模式运行，并信任此驱动程序的证书。|此驅動程式沒有 Microsoft 簽章，因此 Windows 必須以測試簽章模式執行，並信任此驅動程式的憑證。|Microsoft hat diesen Treiber nicht signiert. Windows muss daher im Testsignaturmodus laufen und dem Zertifikat dieses Treibers vertrauen.|Microsoft n’a pas signé ce pilote : Windows doit donc fonctionner en mode de signature de test et approuver le certificat de ce pilote.|Microsoft no ha firmado este controlador, así que Windows debe funcionar en modo de firma de prueba y confiar en su certificado.
+Turn off Secure Boot in the BIOS first.|먼저 BIOS에서 보안 부팅을 꺼 주세요.|先に BIOS でセキュアブートを無効にしてください。|请先在 BIOS 中关闭安全启动。|請先在 BIOS 中關閉安全開機。|Schalten Sie zuerst Secure Boot im BIOS aus.|Désactivez d’abord le démarrage sécurisé dans le BIOS.|Desactive antes el arranque seguro en el BIOS.
+Needs one restart.|한 번 다시 시작해야 합니다.|再起動が 1 回必要です。|需要重新启动一次。|需要重新啟動一次。|Ein Neustart ist nötig.|Un redémarrage est nécessaire.|Requiere un reinicio.
+Update|업데이트|更新|更新|更新|Aktualisieren|Mettre à jour|Actualizar
+Install|설치|インストール|安装|安裝|Installieren|Installer|Instalar
+Removing|제거하고 있습니다|削除しています|正在移除|正在移除|Wird entfernt|Suppression en cours|Quitando
+Installing|설치하고 있습니다|インストールしています|正在安装|正在安裝|Wird installiert|Installation en cours|Instalando
+This takes about a minute.|1분쯤 걸립니다.|1 分ほどかかります。|大约需要一分钟。|大約需要一分鐘。|Das dauert etwa eine Minute.|Cela prend environ une minute.|Tarda aproximadamente un minuto.
+Show details|자세히 보기|詳細を表示|显示详细信息|顯示詳細資料|Details anzeigen|Afficher les détails|Mostrar detalles
+Hide details|간단히 보기|詳細を隠す|隐藏详细信息|隱藏詳細資料|Details ausblenden|Masquer les détails|Ocultar detalles
+Remove the files|파일 정리|ファイルを削除|删除文件|刪除檔案|Dateien entfernen|Supprimer les fichiers|Quitar los archivos
+Copy the files|파일 복사|ファイルをコピー|复制文件|複製檔案|Dateien kopieren|Copier les fichiers|Copiar los archivos
+Prepare Windows|윈도우 준비|Windows を準備|准备 Windows|準備 Windows|Windows vorbereiten|Préparer Windows|Preparar Windows
+Install the driver|드라이버 설치|ドライバーをインストール|安装驱动程序|安裝驅動程式|Treiber installieren|Installer le pilote|Instalar el controlador
+Check the card|카드 확인|カードを確認|检查加速卡|檢查加速卡|Karte prüfen|Vérifier la carte|Comprobar la tarjeta
+Restart the PC|PC를 다시 시작해 주세요|PC を再起動してください|请重新启动电脑|請重新啟動電腦|Starten Sie den PC neu|Redémarrez le PC|Reinicie el PC
+The driver is installed, but the card did not answer everything. A restart usually helps. Save your work first.|드라이버는 설치되었지만 카드가 일부 확인에 답하지 않았습니다. 다시 시작하면 대개 풀립니다. 다른 창의 작업을 먼저 저장하세요.|ドライバーはインストールされましたが、カードが一部の確認に応答しませんでした。通常は再起動で解決します。先に作業を保存してください。|驱动程序已安装，但加速卡没有回应全部检查。重新启动通常可以解决。请先保存您的工作。|驅動程式已安裝，但加速卡沒有回應全部檢查。重新啟動通常可以解決。請先儲存您的工作。|Der Treiber ist installiert, aber die Karte hat nicht auf alles geantwortet. Meist hilft ein Neustart. Speichern Sie zuerst Ihre Arbeit.|Le pilote est installé, mais la carte n’a pas répondu à tout. Un redémarrage suffit en général. Enregistrez d’abord votre travail.|El controlador está instalado, pero la tarjeta no respondió a todo. Normalmente basta con reiniciar. Guarde antes su trabajo.
+Setup finishes after that. Choose Restart, not Shut down, and save your work first.|그다음에 마저 적용됩니다. "시스템 종료"가 아니라 "다시 시작"이어야 합니다. 다른 창의 작업을 먼저 저장하세요.|再起動後に完了します。「シャットダウン」ではなく「再起動」を選んでください。先に作業を保存してください。|重新启动后安装将完成。请选择“重启”而不是“关机”，并先保存您的工作。|重新啟動後安裝將完成。請選擇「重新啟動」而不是「關機」，並先儲存您的工作。|Danach wird die Einrichtung abgeschlossen. Wählen Sie „Neu starten“, nicht „Herunterfahren“, und speichern Sie zuerst Ihre Arbeit.|L’installation se termine ensuite. Choisissez Redémarrer, pas Arrêter, et enregistrez d’abord votre travail.|La instalación termina después. Elija Reiniciar, no Apagar, y guarde antes su trabajo.
+Later|나중에|後で|稍后|稍後|Später|Plus tard|Más tarde
+Restart now|지금 다시 시작|今すぐ再起動|立即重启|立即重新啟動|Jetzt neu starten|Redémarrer|Reiniciar ahora
+Removed|제거했습니다|削除しました|已移除|已移除|Entfernt|Pilote supprimé|Controlador quitado
+Ready|설치가 끝났습니다|インストールが完了しました|安装完成|安裝完成|Fertig|Installation terminée|Instalación completada
+Restart the PC when it suits you, to finish.|편할 때 PC를 다시 시작하면 모두 끝납니다.|都合のよいときに PC を再起動すると完了します。|请在方便时重新启动电脑以完成移除。|請在方便時重新啟動電腦以完成移除。|Starten Sie den PC bei Gelegenheit neu, um den Vorgang abzuschließen.|Redémarrez le PC quand vous le souhaitez pour terminer.|Reinicie el PC cuando le convenga para terminar.
+The card answers. The monitor is also in the Start menu.|카드가 정상으로 답합니다. 상태 창은 시작 메뉴에도 있습니다.|カードは正常に応答しています。モニターはスタートメニューからも開けます。|加速卡响应正常。也可以从“开始”菜单打开监视器。|加速卡回應正常。也可以從「開始」功能表開啟監視器。|Die Karte antwortet. Den Monitor finden Sie auch im Startmenü.|La carte répond. Le moniteur se trouve aussi dans le menu Démarrer.|La tarjeta responde. El monitor también está en el menú Inicio.
+Close|닫기|閉じる|关闭|關閉|Schließen|Fermer|Cerrar
+Open the monitor|상태 창 열기|モニターを開く|打开监视器|開啟監視器|Monitor öffnen|Ouvrir le moniteur|Abrir el monitor
+It did not work|끝내지 못했습니다|完了できませんでした|未能完成|未能完成|Es hat nicht geklappt|Échec de l’opération|No se pudo completar
+The reason is at the end of the text below.|아래 글의 끝에 이유가 있습니다.|理由は下の文章の最後にあります。|原因在下方文本的末尾。|原因在下方文字的末尾。|Der Grund steht am Ende des folgenden Texts.|La raison figure à la fin du texte ci-dessous.|El motivo está al final del texto siguiente.
+Close tt-smi and other programs that use the card, then try again.|tt-smi처럼 카드를 쓰는 프로그램을 닫고 다시 해 주세요.|tt-smi など、カードを使うプログラムを閉じてからもう一度お試しください。|请关闭 tt-smi 和其他使用加速卡的程序，然后重试。|請關閉 tt-smi 和其他使用加速卡的程式，然後再試一次。|Schließen Sie tt-smi und andere Programme, die die Karte verwenden, und versuchen Sie es erneut.|Fermez tt-smi et les autres programmes qui utilisent la carte, puis réessayez.|Cierre tt-smi y los demás programas que usan la tarjeta e inténtelo de nuevo.
+Missing: {0}|파일이 없습니다: {0}|ファイルがありません: {0}|缺少文件：{0}|缺少檔案：{0}|Fehlt: {0}|Fichier manquant : {0}|Falta: {0}
+Copying files to {0}|파일 복사: {0}|ファイルのコピー先: {0}|正在将文件复制到 {0}|正在將檔案複製到 {0}|Dateien werden kopiert nach {0}|Copie des fichiers vers {0}|Copiando archivos en {0}
+Tenstorrent card monitor|Tenstorrent 카드 상태|Tenstorrent カードモニター|Tenstorrent 加速卡监视器|Tenstorrent 加速卡監視器|Tenstorrent-Kartenmonitor|Moniteur de carte Tenstorrent|Monitor de tarjeta Tenstorrent
+This needs driver {0} or newer.|드라이버 {0} 이상이 필요합니다.|ドライバー {0} 以降が必要です。|需要 {0} 或更高版本的驱动程序。|需要 {0} 或更新版本的驅動程式。|Dafür ist der Treiber {0} oder neuer nötig.|Le pilote {0} ou plus récent est requis.|Se necesita el controlador {0} o posterior.
+Looking for the card...|카드를 찾는 중입니다...|カードを探しています...|正在查找加速卡...|正在尋找加速卡...|Karte wird gesucht...|Recherche de la carte...|Buscando la tarjeta...
+No Tenstorrent card with the tt-wind driver was found.|tt-wind 드라이버로 작동하는 Tenstorrent 카드가 없습니다.|tt-wind ドライバーで動作する Tenstorrent カードが見つかりません。|未找到使用 tt-wind 驱动程序的 Tenstorrent 加速卡。|找不到使用 tt-wind 驅動程式的 Tenstorrent 加速卡。|Keine Tenstorrent-Karte mit dem tt-wind-Treiber gefunden.|Aucune carte Tenstorrent avec le pilote tt-wind n’a été détectée.|No se encontró ninguna tarjeta Tenstorrent con el controlador tt-wind.
+The card does not answer: {0}|카드가 답하지 않습니다: {0}|カードが応答しません: {0}|加速卡没有响应：{0}|加速卡沒有回應：{0}|Die Karte antwortet nicht: {0}|La carte ne répond pas : {0}|La tarjeta no responde: {0}
+Power|전력|電力|功耗|功耗|Leistung|Puissance|Potencia
+Clock|클럭|クロック|频率|時脈|Takt|Fréquence|Frecuencia
+Chip temperature|칩 온도|チップ温度|芯片温度|晶片溫度|Chiptemperatur|Temp. de la puce|Temp. del chip
+Memory temperature|메모리 온도|メモリ温度|显存温度|記憶體溫度|Speichertemp.|Temp. mémoire|Temp. de memoria
+Chip current|칩 전류|チップ電流|芯片电流|晶片電流|Chipstrom|Courant de la puce|Corriente del chip
+limit {0:0} {1}|한계 {0:0} {1}|上限 {0:0} {1}|上限 {0:0} {1}|上限 {0:0} {1}|Grenze {0:0} {1}|limite {0:0} {1}|límite {0:0} {1}
+highest {0:0} {1}|최고 {0:0} {1}|最大 {0:0} {1}|最高 {0:0} {1}|最高 {0:0} {1}|höchstens {0:0} {1}|maximum {0:0} {1}|máximo {0:0} {1}
+slows down from {0:0} {1}|{0:0} {1}부터 느려짐|{0:0} {1} から減速|{0:0} {1} 起降频|{0:0} {1} 起降頻|wird ab {0:0} {1} langsamer|ralentit dès {0:0} {1}|se ralentiza desde {0:0} {1}
+60 seconds|60초 전|60 秒前|60 秒前|60 秒前|vor 60 s|il y a 60 s|hace 60 s
+{0} s ago|{0}초 전|{0} 秒前|{0} 秒前|{0} 秒前|vor {0} s|il y a {0} s|hace {0} s
+now|지금|現在|现在|現在|jetzt|maintenant|ahora
+State|상태|状態|状态|狀態|Zustand|État|Estado
+At rest|쉬는 중|休止中|休眠|休眠|Ruht|Au repos|En reposo
+In use|사용 중|使用中|使用中|使用中|In Verwendung|Utilisée|En uso
+Awake|깨어 있음|待機中|待机|待機|Wach|Active|Activa
+Chip|칩 온도|チップ温度|芯片温度|晶片溫度|Chip|Puce|Chip
+none|없음|なし|无|無|keine|aucun|ninguno
+Programs using it|쓰는 프로그램|使用中のプログラム|使用它的程序|使用它的程式|Programme|Programmes|Programas
+Compute cores|계산 코어|演算コア|计算核心|運算核心|Rechenkerne|Cœurs de calcul|Núcleos
+Memory|카드 메모리|カードのメモリ|显存|卡上記憶體|Speicher|Mémoire|Memoria
+Memory errors|메모리 오류|メモリエラー|显存错误|記憶體錯誤|Speicherfehler|Erreurs mémoire|Errores memoria
+Chip power|칩 전력|チップ電力|芯片功耗|晶片功耗|Chipleistung|Puissance puce|Potencia chip
+Connection|연결|接続|连接|連線|Verbindung|Connexion|Conexión
+Firmware|펌웨어|ファームウェア|固件|韌體|Firmware|Micrologiciel|Firmware
+Fan|팬|ファン|风扇|風扇|Lüfter|Ventilateur|Ventilador

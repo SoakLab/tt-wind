@@ -56,6 +56,9 @@ The driver now reads which connection the card is on, and leaves that range alon
 **Tools**
 
 - `tt-wind-setup.exe` installs, updates and removes everything: one file, one restart the first time.
+  It and the monitor follow the display language of Windows: English, Korean, Japanese, Chinese
+  (simplified and traditional), German, French and Spanish (`tools/common/languages.txt`). The details
+  that the setup program can show are in English or Korean.
 - `ttwind-monitor` shows power, clock, temperatures and current as graphs, like the Performance tab of
   Task Manager, and which programs use the card. `ttwind-info status` prints the same in a terminal.
   Neither wakes a card at rest. Task Manager itself cannot show the card: as far as we know, it lists only
@@ -138,6 +141,8 @@ the driver version as 0.0.0 on Windows.
 Add `-TtSmi <folder with tt-smi.exe>` in step 2 to put [tt-smi](https://github.com/tenstorrent/tt-smi)
 into the setup program too. `1_prepare.cmd` and `2_install.cmd` still install the driver alone.
 
+![The setup program](docs/images/tt-wind-setup.png)
+
 ![The card monitor, with made-up numbers](docs/images/ttwind-monitor.png)
 
 When all is well, step 3 shows `3 (message queue located)`, `Firmware errors : none` and
@@ -204,6 +209,7 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 - **쉴 때 전기를 덜 씁니다.** 카드를 쓰는 프로그램이 없으면 5초 뒤에 재우고, 다시 열면 먼저 깨웁니다. 18.12보다 오래된
   펌웨어는 계산 코어를 끄는 기능이 없어서 드라이버가 대신 끕니다.
 - **파일 하나로 설치합니다.** `tt-wind-setup.exe`가 설치, 업데이트, 제거를 모두 합니다. 처음 한 번만 다시 시작합니다.
+  설치 창과 상태 창은 윈도우 표시 언어를 따라 영어, 한국어, 일본어, 중국어(간체, 번체), 독일어, 프랑스어, 스페인어로 나옵니다.
 - **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 전력, 클럭, 온도, 전류와 카드를 쓰는
   프로그램을 보여 줍니다. 명령 창에서는 `ttwind-info status`로 봅니다. 둘 다 쉬는 카드를 깨우지 않습니다.
   작업 관리자에는 이 카드가 나오지 않습니다. 우리가 아는 한, 윈도우의 그래픽 체계(WDDM, MCDM)를 거치는 장치만 나옵니다.
