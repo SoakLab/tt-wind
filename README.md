@@ -4,8 +4,8 @@ Windows driver for Tenstorrent Blackhole PCIe cards. This is a fork of
 [InputNamePlz/tt-wind](https://github.com/InputNamePlz/tt-wind) in which one driver serves both
 p100 and p150 boards. It is a community project, not made or supported by Tenstorrent.
 
-> **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). Sleep of the PC
-> has not been tried on it. This version has not run on a p100, p150b or p300; the p100a and
+> **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). It also worked after
+> the PC slept (S3), tried once while no program used the card. This version has not run on a p100, p150b or p300; the p100a and
 > the p300 were only simulated.
 
 [한국어 안내](#한국어-안내)
@@ -220,8 +220,8 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 [원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 모두 쓰게 했습니다.
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
-> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. PC 절전은
-> 해 보지 않았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
+> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. 카드를 쓰는 프로그램이
+> 없을 때 PC를 절전(S3)했다가 깨우는 것도 한 번 해 보았고, 그 뒤의 계산도 맞았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
 
 **p150a에서 확인한 결과**
 
