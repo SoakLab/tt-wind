@@ -134,7 +134,7 @@ Copy-Item "$repo\LICENSE" "$Out\LICENSE.txt" -Force
 $payload = "$obj\payload"
 if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
 New-Item -ItemType Directory $payload | Out-Null
-Copy-Item "$Out\driver", "$Out\driver-sign.cer", "$Out\setup.ps1", "$Out\ttwind-info.exe", "$Out\ttwind-monitor.exe", "$Out\LICENSE.txt" $payload -Recurse
+Copy-Item "$Out\driver", "$Out\driver-sign.cer", "$Out\setup.ps1", "$Out\ttwind-info.exe", "$Out\ttwind-monitor.exe", "$Out\LICENSE.txt", "$PSScriptRoot\installer\tt-wind-uninstall.cmd" $payload -Recurse
 if ($TtSmi) {
     if (-not (Test-Path "$TtSmi\tt-smi.exe")) { throw "No tt-smi.exe in $TtSmi" }
     Copy-Item $TtSmi "$payload\tt-smi" -Recurse

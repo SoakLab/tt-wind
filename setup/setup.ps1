@@ -35,9 +35,15 @@ $program  = "$PSScriptRoot\tt-wind-setup.exe"
 $appKey   = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tenstorrent tt-wind'
 $envKey   = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 $menu     = [Environment]::GetFolderPath('CommonPrograms')
-$links    = "$menu\Tenstorrent 카드 상태.lnk", "$menu\Tenstorrent card monitor.lnk"
+$monitor  = "$menu\Tenstorrent card monitor.lnk", "$menu\Tenstorrent 카드 상태.lnk"
+$remover  = "$menu\Remove the Tenstorrent driver.lnk", "$menu\Tenstorrent 드라이버 제거.lnk"
 $pathDirs = $PSScriptRoot, "$PSScriptRoot\tt-smi"
 $goOnTask = 'tt-wind setup'
+
+# What Windows keeps when a driver is removed.
+$service  = 'HKLM:\SYSTEM\CurrentControlSet\Services\ttwind'
+$runOnce  = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+$cleanup  = 'tt-wind cleanup'
 $script:exitCode = 0
 
 function Say([string]$English, [string]$Korean) {
@@ -49,13 +55,16 @@ function Get-Card {
 function Test-SigningOn {
     (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -match 'TESTSIGNING'
 }
+# The setting for the next start; Test-SigningOn tells about this one. They
+# differ between removing the driver and the restart after it.
+function Test-SigningSet { [bool](bcdedit /enum '{current}' | Select-String '^testsigning\s') }
 function Get-Hvci {
     (Get-ItemProperty $hvci -ErrorAction SilentlyContinue).Enabled
 }
 # Remembers the original settings once, for undo.
 function Save-State {
     if (-not (Test-Path $state)) {
-        @{ TestSigningWasOn = [bool](Test-SigningOn); CoreIsolationWas = (Get-Hvci) } | ConvertTo-Json | Set-Content $state -Encoding UTF8
+        @{ TestSigningWasOn = (Test-SigningOn) -and (Test-SigningSet); CoreIsolationWas = (Get-Hvci) } | ConvertTo-Json | Set-Content $state -Encoding UTF8
     }
 }
 # BitLocker checks the test signing setting at every start. If it changes
@@ -68,7 +77,9 @@ function Assert-BitLockerOff {
     }
 }
 function Set-TestSigning([ValidateSet('on', 'off')][string]$Value) {
-    bcdedit /set '{current}' testsigning $Value | Out-Host
+    if ($Value -eq 'on') { bcdedit /set '{current}' testsigning on | Out-Host }
+    elseif (Test-SigningSet) { bcdedit /deletevalue '{current}' testsigning | Out-Host }
+    else { return }
     if ($LASTEXITCODE -ne 0) { throw (Say 'Could not change the test signing setting.' '테스트 서명 설정을 바꾸지 못했습니다.') }
 }
 # Runs one ttwind-info command, shows and logs its output, returns its exit code.
@@ -107,14 +118,20 @@ function Register-Program {
     Set-ItemProperty $appKey -Name EstimatedSize -Value $size -Type DWord
     Set-SearchPath ($pathDirs | Where-Object { Test-Path $_ })
 
-    $links | Where-Object { Test-Path $_ } | Remove-Item
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Say $links[1] $links[0]))
-    $link.TargetPath = "$PSScriptRoot\ttwind-monitor.exe"
+    Remove-Links
+    Add-Link (Say $monitor[0] $monitor[1]) "$PSScriptRoot\ttwind-monitor.exe" ''
+    Add-Link (Say $remover[0] $remover[1]) $program '/uninstall'
+}
+function Add-Link([string]$Path, [string]$Target, [string]$Arguments) {
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+    $link.TargetPath = $Target
+    $link.Arguments = $Arguments
     $link.Save()
 }
+function Remove-Links { $monitor + $remover | Where-Object { Test-Path $_ } | Remove-Item }
 function Unregister-Program {
     Set-SearchPath @()
-    $links | Where-Object { Test-Path $_ } | Remove-Item
+    Remove-Links
     if (Test-Path $appKey) { Remove-Item $appKey -Recurse }
     Remove-GoOnTask
 }
@@ -130,6 +147,17 @@ function Remove-GoOnTask {
     Get-ScheduledTask -TaskName $goOnTask -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
 }
 
+# Windows leaves the driver's service entry behind. While the driver is still
+# loaded, the entry can only go after the restart, and so can the folder if
+# a command window is open in it (rmdir takes empty folders only).
+function Remove-Rest {
+    if ((Test-Path $service) -and (Get-Service ttwind -ErrorAction SilentlyContinue).Status -ne 'Running') { sc.exe delete ttwind | Out-Host }
+    $later = @(if (Test-Path $service) { 'sc.exe delete ttwind' }; if ($Step -eq 'remove') { "rmdir `"$PSScriptRoot`"" })
+    if ($later) { Set-ItemProperty $runOnce -Name $cleanup -Value "cmd.exe /c $($later -join ' & ')" }
+}
+# A new installation must not lose its service entry at the next start.
+function Stop-Cleanup { Remove-ItemProperty $runOnce -Name $cleanup -ErrorAction SilentlyContinue }
+
 $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw (Say 'Run this as administrator, through the .cmd files.' '관리자 권한이 필요합니다. 같은 폴더의 .cmd 파일로 실행하세요.')
@@ -137,6 +165,7 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 
 Start-Transcript -Path ("$PSScriptRoot\log-{0}-{1}.txt" -f $Step, (Get-Date -Format 'yyyyMMdd-HHmmss')) | Out-Null
 try {
+    if ($Step -in 'prepare', 'install', 'setup') { Stop-Cleanup }
     if ($Step -eq 'setup') {
         Remove-GoOnTask
         Register-Program
@@ -219,19 +248,21 @@ try {
     }
 
     if ($Step -in 'undo', 'remove') {
+        # Everything that can stop this comes before the first change.
+        $old = if (Test-Path $state) { Get-Content $state -Raw -Encoding UTF8 | ConvertFrom-Json }
+        if ($old -and -not $old.TestSigningWasOn -and (Test-SigningSet)) { Assert-BitLockerOff }
+
         foreach ($driver in (Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -match '\\ttwind\.inf_' })) {
             pnputil /delete-driver $driver.Driver /uninstall /force | Out-Host
+            if ($LASTEXITCODE -notin 0, 3010) { throw (Say "Windows could not remove $($driver.Driver) (code $LASTEXITCODE)." "윈도우가 $($driver.Driver) 를 지우지 못했습니다(코드 $LASTEXITCODE).") }
         }
+        Remove-Rest
         foreach ($store in $stores) { Get-ChildItem $store | Where-Object Subject -eq $subject | Remove-Item }
-        if (Test-Path $state) {
-            $old = Get-Content $state -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($old) {
             if ($old.CoreIsolationWas -eq 1 -and (Get-Hvci) -ne 1) {
                 Set-ItemProperty $hvci -Name Enabled -Value 1 -Type DWord
             }
-            if (-not $old.TestSigningWasOn) {
-                Assert-BitLockerOff
-                Set-TestSigning off
-            }
+            if (-not $old.TestSigningWasOn) { Set-TestSigning off }
         } else {
             Write-Warning (Say 'state.json is missing, so test signing and Memory Integrity were left as they are.' `
                                '처음 상태를 적어 둔 state.json 이 없어 테스트 서명과 메모리 무결성은 그대로 두었습니다.')

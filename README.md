@@ -5,7 +5,7 @@ Windows driver for Tenstorrent Blackhole PCIe cards. This is a fork of
 p100 and p150 boards. It is a community project, not made or supported by Tenstorrent.
 
 > **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). Restarting the card
-> (`ttwind-info reset`), sleep of the PC and running models have not been tried on it. This version has
+> (`ttwind-info reset`) and sleep of the PC have not been tried on it. This version has
 > not run on a p100 or p150b; the p100a was only simulated.
 
 [한국어 안내](#한국어-안내)
@@ -98,7 +98,8 @@ compute units of the p150a stopped answering: every calculation hung, while copy
 The likely cause, not proven yet, is that this version stopped the processors of cores that were still
 calculating for a killed program. 100.4.4.0 never stops them. On the p150a, a program was killed three
 times in the middle of a calculation; each time the card rested (113 to 114 W) and then calculated again
-with the right result. Large matrix multiplications with ttnn, checked against the PC, ran at up to
+with the right result. 100.4.5.0 passed the same test, with the card monitor open; the card also rests
+while only the monitor is open. Large matrix multiplications with ttnn, checked against the PC, ran at up to
 300 W, and 5.4 GB written behind the first 24 GB of the card's memory came back without an error.
 
 262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed.
@@ -150,8 +151,13 @@ When all is well, step 3 shows `3 (message queue located)`, `Firmware errors : n
 Then, while no other program uses the card, `ttwind-info bench` measures its speed. It takes about
 a second and puts back the 2 MiB of card memory that it uses.
 
-To go back, remove "Tenstorrent driver for Windows" in Settings > Apps > Installed apps (or run `undo.cmd`)
-and restart.
+To go back, choose "Remove the Tenstorrent driver" in the Start menu and restart. The same is in
+Settings > Apps > Installed apps, in the setup program, and behind the command `tt-wind-uninstall`.
+It removes every version of this driver, its certificates, `C:\Program Files\Tenstorrent`, and its entries
+in the Path, the Start menu and Installed apps. Test signing and Memory Integrity go back to what they
+were. If a program from that folder is still open, it stops before it changes anything. Removing has been
+rehearsed with stand-ins for the Windows commands, not yet on a real installation. If you installed
+with the `.cmd` files, run `undo.cmd` instead.
 
 If the PC no longer starts, switch it off and on until Windows shows its recovery screen (two or
 three times). In Troubleshoot > Advanced options > Command Prompt, run
@@ -182,7 +188,7 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
 > **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. 카드 재시작(`ttwind-info reset`),
-> PC 절전, AI 모델 실행은 해 보지 않았습니다. 이 버전을 p100과 p150b에서 돌려 본 적은 없습니다.
+> PC 절전은 해 보지 않았습니다. 이 버전을 p100과 p150b에서 돌려 본 적은 없습니다.
 
 **p150a에서 확인한 결과**
 
@@ -191,7 +197,7 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 - 쉴 때 카드 전체 전력이 138~144W에서 111~118W로 내려갔습니다(펌웨어 18.10). 최고 클럭을 켜 놓은 채 끝난 프로그램이
   있으면 199W에 머물던 것도 저절로 내려갑니다.
 - 계산 도중에 프로그램을 강제로 끊기를 세 번 되풀이했고, 그때마다 카드가 쉬었다가 다시 바르게 계산했습니다
-  (100.4.4.0). **100.4.3.0은 쓰지 마세요.** 이런 일을 겪은 뒤 카드가 계산을 못 하게 된 적이 있습니다.
+  (100.4.4.0과 100.4.5.0). 상태 창만 켜 두었을 때도 카드는 쉽니다. **100.4.3.0은 쓰지 마세요.** 이런 일을 겪은 뒤 카드가 계산을 못 하게 된 적이 있습니다.
 - "메모리 무결성"을 켜 둔 채로, 다시 시작 한 번으로 설치되었습니다.
 - [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)의 시험 262개를 통과했고 실패는 없었습니다. 카드 없이 도는
   시험도 일부 있습니다. 카드를 재시작하거나 전력 한계를 바꾸는 시험은 뺐습니다. RISC-V 코어에서 작은 프로그램을
@@ -241,7 +247,11 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 2번에 `-TtSmi <tt-smi.exe가 있는 폴더>`를 붙이면 [tt-smi](https://github.com/tenstorrent/tt-smi)도 설치 파일에 들어갑니다.
 드라이버만 설치하려면 전처럼 `1_prepare.cmd`와 `2_install.cmd`를 써도 됩니다.
 
-되돌리려면 윈도우 설정의 "설치된 앱"에서 "Tenstorrent driver for Windows"를 제거하고(또는 `undo.cmd`를 실행하고) 다시 시작합니다.
+**제거하기:** 시작 메뉴에서 "Tenstorrent 드라이버 제거"를 누르고, 끝나면 다시 시작합니다. 윈도우 설정의 "설치된 앱",
+설치 프로그램의 "제거" 단추, 명령 창의 `tt-wind-uninstall`도 같은 일을 합니다. 이 드라이버의 모든 버전, 등록한 인증서,
+`C:\Program Files\Tenstorrent` 폴더, Path와 시작 메뉴와 "설치된 앱"에 넣은 항목을 지우고, 테스트 서명과 메모리 무결성을
+처음 상태로 되돌립니다. 그 폴더의 프로그램이 켜져 있으면 아무것도 바꾸지 않고 멈춥니다. 윈도우 명령을 흉내 낸 연습으로
+확인했고, 실제로 설치된 것을 지워 보지는 않았습니다. `.cmd` 파일로 설치했으면 `undo.cmd`를 실행합니다.
 
 PC가 켜지지 않으면 복구 화면이 나올 때까지 두세 번 껐다 켭니다. 문제 해결 > 고급 옵션 > 명령 프롬프트에서
 `bcdedit /set {default} testsigning off`를 실행하면 윈도우가 이 드라이버 없이 켜지고, 그다음 `undo.cmd`로

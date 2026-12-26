@@ -54,7 +54,7 @@ sealed class Setup
     readonly DispatcherTimer pulse = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
     readonly Random random = new Random(7);
     bool busy, deleteSelf;
-    Action next;
+    Action next, second;
 
     T Find<T>(string name) where T : class { return (T)window.FindName(name); }
     TextBlock Label(string name) { return Find<TextBlock>(name); }
@@ -106,7 +106,8 @@ sealed class Setup
         Find<Button>("Minimize").Click += (o, e) => window.WindowState = WindowState.Minimized;
         Find<Button>("Quit").Click += (o, e) => window.Close();
         Find<Button>("Go").Click += (o, e) => next();
-        Find<Button>("Second").Click += (o, e) => window.Close();
+        second = window.Close;
+        Find<Button>("Second").Click += (o, e) => second();
         Find<Button>("Details").Click += (o, e) => ShowLog(Find<Border>("LogBox").Visibility != Visibility.Visible);
         Welcome();
         if (start) window.Loaded += (o, e) => Start();
@@ -163,6 +164,11 @@ sealed class Setup
             else if (!TestSigning())
                 notice.Inlines.Add(" " + Say("Needs one restart."));
             Button("Go", update ? Say("Update") : Say("Install"));
+            if (update)
+            {
+                Button("Second", Say("Remove"));
+                second = () => { Process.Start(Self, "/uninstall"); window.Close(); };
+            }
         }
         next = Start;
     }
@@ -195,6 +201,8 @@ sealed class Setup
         Find<DockPanel>("Progress").Visibility = Visibility.Visible;
         Find<Button>("Quit").IsEnabled = false;
         Find<Button>("Go").Visibility = Visibility.Collapsed;
+        Find<Button>("Second").Visibility = Visibility.Collapsed;
+        second = window.Close;
         Label("Heading").Text = uninstall ? Say("Removing") : Say("Installing");
         Label("Sub").Text = Say("This takes about a minute.");
         Button("Details", Say("Show details"));
@@ -333,9 +341,10 @@ sealed class Setup
         int code;
         try
         {
+            StopMonitor();
+            CheckInUse();
             if (uninstall)
             {
-                StopMonitor();
                 code = RunScript("remove");
                 if (code == 0) { At(1); RemoveFiles(); }
             }
@@ -370,10 +379,27 @@ sealed class Setup
             using (p) { p.Kill(); p.WaitForExit(5000); }
     }
 
+    // Files of a running program can be neither replaced nor deleted. Better to
+    // find out before the first of them is gone.
+    static void CheckInUse()
+    {
+        var names = new List<string>();
+        foreach (var p in Process.GetProcesses())
+            using (p)
+            {
+                try
+                {
+                    if (p.Id != Process.GetCurrentProcess().Id && p.MainModule.FileName.StartsWith(Target + "\\", StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName + ".exe");
+                }
+                catch (System.ComponentModel.Win32Exception) { }   // a protected process of Windows
+                catch (InvalidOperationException) { }              // it has just ended
+            }
+        if (names.Count > 0) throw new InvalidOperationException(string.Join(", ", names.Distinct()));
+    }
+
     void Unpack()
     {
         Write(Say("Copying files to {0}", Target));
-        StopMonitor();
         Directory.CreateDirectory(Target);
         foreach (string folder in Folders.Select(f => Path.Combine(Target, f)).Where(Directory.Exists)) Directory.Delete(folder, true);
         using (var zip = Payload())
