@@ -126,8 +126,9 @@ Copy-Item "$PSScriptRoot\setup.ps1", "$PSScriptRoot\*.cmd" $Out -Force
 # ---- card monitor and setup program ----
 $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" # part of Windows
 $cs  = '/nologo', '/warnaserror', '/optimize', '/codepage:65001', '/utf8output', '/target:winexe', "/win32icon:$PSScriptRoot\installer\ttwind.ico",
-    "/resource:$repo\tools\common\languages.txt,languages.txt", "$repo\tools\common\words.cs"
-Invoke-Tool $csc ($cs + "/out:$Out\ttwind-monitor.exe" + "$repo\tools\ttwind-monitor\ttwind-monitor.cs")
+    "/resource:$repo\tools\common\languages.txt,languages.txt"
+$words = "$repo\tools\common\words.cs"
+Invoke-Tool $csc ($cs + "/out:$Out\ttwind-monitor.exe" + $words + "$repo\tools\ttwind-monitor\ttwind-monitor.cs")
 
 Copy-Item "$repo\LICENSE" "$Out\LICENSE.txt" -Force
 $payload = "$obj\payload"
@@ -143,6 +144,6 @@ if (Test-Path "$obj\payload.zip") { Remove-Item "$obj\payload.zip" }
 Invoke-Tool $csc ($cs + "/out:$Out\tt-wind-setup.exe" + "/win32manifest:$PSScriptRoot\installer\installer.manifest" + "/resource:$obj\payload.zip,payload.zip" +
     "/resource:$PSScriptRoot\installer\installer.xaml,installer.xaml" + "/lib:$(Split-Path $csc)\WPF" +
     '/r:PresentationFramework.dll' + '/r:PresentationCore.dll' + '/r:WindowsBase.dll' + '/r:System.Xaml.dll' +
-    '/r:System.IO.Compression.dll' + '/r:System.IO.Compression.FileSystem.dll' + "$PSScriptRoot\installer\installer.cs")
+    '/r:System.IO.Compression.dll' + '/r:System.IO.Compression.FileSystem.dll' + $words + "$PSScriptRoot\installer\installer.cs")
 
 Write-Host "`nDone. To install, run tt-wind-setup.exe in $Out" -ForegroundColor Green
