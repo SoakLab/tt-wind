@@ -5,8 +5,8 @@
 ## Without the Windows Driver Kit
 
 `setup\build.ps1` needs only the Build Tools. It fetches the driver kit from nuget.org,
-runs `tests/board-sim`, builds and signs the driver, and puts it in `build\package`
-together with the install scripts. The rest of this page is for an installed WDK.
+runs `tests/board-sim`, builds and signs both drivers, and puts `tt-wind-setup.exe` in
+`build\package`. The rest of this page is for an installed WDK.
 
 ## Prerequisites
 

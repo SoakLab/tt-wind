@@ -354,8 +354,8 @@ sealed class Setup
         int code;
         try
         {
-            StopMonitor();
             CheckInUse();
+            StopOwn();
             if (uninstall)
             {
                 code = RunScript("remove");
@@ -386,9 +386,15 @@ sealed class Setup
         window.Dispatcher.BeginInvoke((Action)(() => { var log = Find<TextBox>("Log"); log.AppendText(line + "\r\n"); log.ScrollToEnd(); }));
     }
 
-    static void StopMonitor()
+    // The programs that setup.ps1 or a click starts again.
+    static readonly string[] Own = { "ttwind-monitor", "ttwind-taskmgr" };
+
+    static void StopOwn()
     {
-        foreach (var p in Process.GetProcessesByName("ttwind-monitor"))
+        // The service that keeps the cards in Task Manager; an error if there is none.
+        var stop = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "net.exe"), "stop ttwind-taskmgr") { UseShellExecute = false, CreateNoWindow = true };
+        using (var p = Process.Start(stop)) p.WaitForExit();
+        foreach (var p in Own.SelectMany(Process.GetProcessesByName))
             using (p) { p.Kill(); p.WaitForExit(5000); }
     }
 
@@ -402,7 +408,7 @@ sealed class Setup
             {
                 try
                 {
-                    if (p.Id != Process.GetCurrentProcess().Id && p.MainModule.FileName.StartsWith(Target + "\\", StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName + ".exe");
+                    if (p.Id != Process.GetCurrentProcess().Id && !Own.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase) && p.MainModule.FileName.StartsWith(Target + "\\", StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName + ".exe");
                 }
                 catch (System.ComponentModel.Win32Exception) { }   // a protected process of Windows
                 catch (InvalidOperationException) { }              // it has just ended

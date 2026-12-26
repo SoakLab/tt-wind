@@ -38,7 +38,8 @@ $pathDirs = "$Root\bin", "$Root\tt-smi"
 $goOnTask = 'tt-wind setup'
 
 # What Windows keeps when a driver is removed.
-$service  = 'HKLM:\SYSTEM\CurrentControlSet\Services\ttwind'
+$services = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$viewService = 'ttwind-taskmgr'
 $runOnce  = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
 $cleanup  = 'tt-wind cleanup'
 $script:exitCode = 0
@@ -108,6 +109,37 @@ function Show-Info([string[]]$Command) {
     $LASTEXITCODE
 }
 
+# The cards in Task Manager: a second driver, and the service that makes a
+# device for each card. Only an extra: trouble here does not stop the setup.
+# From build 26100 (Windows 11 24H2) on; it was tried on 26300.
+function Add-TaskManagerView {
+    if ([Environment]::OSVersion.Version.Build -lt 26100) { return }
+    try {
+        pnputil /add-driver "$Root\driver\taskmgr\ttwindtm.inf" /install | Out-Host
+        if ($LASTEXITCODE -notin 0, 259, 3010) { throw "pnputil: $LASTEXITCODE" }   # 259: no device has it yet
+        if (-not (Get-Service $viewService -ErrorAction SilentlyContinue)) {
+            New-Service $viewService "`"$Root\bin\ttwind-taskmgr.exe`"" -DisplayName 'Tenstorrent cards in Task Manager (tt-wind)' -StartupType Automatic | Out-Null
+            sc.exe failure $viewService reset= 86400 actions= restart/5000 | Out-Host
+        }
+        Start-Service $viewService
+    } catch {
+        Write-Warning (Say "The card will not be shown in Task Manager: $_" "작업 관리자에는 카드가 나오지 않습니다: $_")
+    }
+}
+function Remove-TaskManagerView {
+    if (Get-Service $viewService -ErrorAction SilentlyContinue) {
+        Stop-Service $viewService
+        sc.exe delete $viewService | Out-Host
+    }
+    if (Test-Path "$Root\bin\ttwind-taskmgr.exe") { & "$Root\bin\ttwind-taskmgr.exe" remove | Out-Host }
+}
+function Remove-DriverPackage([string]$Inf) {
+    foreach ($driver in (Get-WindowsDriver -Online | Where-Object { (Split-Path $_.OriginalFileName -Leaf) -eq $Inf })) {
+        pnputil /delete-driver $driver.Driver /uninstall /force | Out-Host
+        if ($LASTEXITCODE -notin 0, 3010) { throw (Say "Windows could not remove $($driver.Driver) (code $LASTEXITCODE)." "윈도우가 $($driver.Driver) 를 지우지 못했습니다(코드 $LASTEXITCODE).") }
+    }
+}
+
 # Tells the setup program which of its steps is running.
 function Show-Progress([int]$Number) { Write-Host "@@$Number" }
 function Set-SearchPath([string[]]$Add) {
@@ -174,8 +206,11 @@ function Remove-GoOnTask {
 # loaded, the entry can only go after the restart, and so can the folder if
 # a command window is open in it (rmdir takes empty folders only).
 function Remove-Rest {
-    if ((Test-Path $service) -and (Get-Service ttwind -ErrorAction SilentlyContinue).Status -ne 'Running') { sc.exe delete ttwind | Out-Host }
-    $later = @(if (Test-Path $service) { 'sc.exe delete ttwind' }) + "rmdir `"$Root`""
+    $later = foreach ($name in 'ttwind', 'ttwindtm') {
+        if ((Test-Path "$services\$name") -and (Get-Service $name -ErrorAction SilentlyContinue).Status -ne 'Running') { sc.exe delete $name | Out-Host }
+        if (Test-Path "$services\$name") { "sc.exe delete $name" }
+    }
+    $later = @($later) + "rmdir `"$Root`"" | Where-Object { $_ }
     Set-ItemProperty $runOnce -Name $cleanup -Value "cmd.exe /c $($later -join ' & ')"
 }
 # A new installation must not lose its service entry at the next start.
@@ -230,6 +265,7 @@ try {
                                '카드를 쓰는 프로그램이 있어서, 새 드라이버는 PC를 다시 시작한 뒤에 올라옵니다.')
             $script:exitCode = 3010
         }
+        Add-TaskManagerView
         Show-Progress 3
         $cards = @(Get-Card)
         $cards | Format-List FriendlyName, Status, Problem, InstanceId | Out-Host
@@ -258,10 +294,9 @@ try {
         $old = Get-State
         if ($old -and -not $old.TestSigningWasOn -and (Test-SigningSet)) { Assert-BitLockerOff }
 
-        foreach ($driver in (Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -match '\\ttwind\.inf_' })) {
-            pnputil /delete-driver $driver.Driver /uninstall /force | Out-Host
-            if ($LASTEXITCODE -notin 0, 3010) { throw (Say "Windows could not remove $($driver.Driver) (code $LASTEXITCODE)." "윈도우가 $($driver.Driver) 를 지우지 못했습니다(코드 $LASTEXITCODE).") }
-        }
+        Remove-TaskManagerView
+        Remove-DriverPackage 'ttwindtm.inf'
+        Remove-DriverPackage 'ttwind.inf'
         Remove-Rest
         foreach ($store in $stores) { Get-ChildItem $store | Where-Object Subject -eq $subject | Remove-Item }
         if ($old) {

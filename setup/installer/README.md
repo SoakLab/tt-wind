@@ -10,6 +10,7 @@ Not made or supported by Tenstorrent.
 | Card monitor | Power, clock and temperatures as graphs | Start menu > Tenstorrent, or `ttwind-monitor` |
 | tt-smi | Tenstorrent's status program | `tt-smi` in any command window |
 | ttwind-info | Checks the driver and the card | `ttwind-info` in any command window |
+| ttwind-taskmgr | Shows the cards in Task Manager as NPUs. The percentage is power, as a share of the limit | Runs by itself, on Windows 11 24H2 and later |
 
 tt-smi is there only if it was built into the setup program. On p150 cards do not use `tt-smi -r` or
 the commands `reset`, `arcmsg` and `sysmemtest` of ttwind-info: they have not been tried there.
@@ -18,8 +19,8 @@ the commands `reset`, `arcmsg` and `sysmemtest` of ttwind-info: they have not be
 
 | Folder | Contents |
 | --- | --- |
-| `bin` | The card monitor and ttwind-info |
-| `driver` | The driver, and the certificate it is signed with |
+| `bin` | The card monitor, ttwind-info and ttwind-taskmgr |
+| `driver` | The driver, the one for Task Manager, and the certificate they are signed with |
 | `tt-smi` | tt-smi and the files it needs |
 
 Logs of installing are in `C:\ProgramData\Tenstorrent\Logs`.
@@ -45,6 +46,7 @@ Tenstorrent가 만들거나 지원하지 않습니다.
 | 카드 상태 창 | 전력, 클럭, 온도를 그래프로 보여 줍니다 | 시작 메뉴 > Tenstorrent, 또는 `ttwind-monitor` |
 | tt-smi | Tenstorrent가 만든 상태 확인 프로그램 | 아무 명령 창에서나 `tt-smi` |
 | ttwind-info | 드라이버와 카드를 점검합니다 | 아무 명령 창에서나 `ttwind-info` |
+| ttwind-taskmgr | 작업 관리자에 카드를 NPU로 보여 줍니다. 퍼센트는 전력 한계에 대한 지금 전력의 비율입니다 | 윈도우 11 24H2부터 저절로 돕니다 |
 
 tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. p150에서는 `tt-smi -r`과 ttwind-info의 `reset`,
 `arcmsg`, `sysmemtest` 명령을 쓰지 마세요. 아직 시험해 보지 않았습니다.
@@ -53,8 +55,8 @@ tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. p150에�
 
 | 폴더 | 들어 있는 것 |
 | --- | --- |
-| `bin` | 카드 상태 창과 ttwind-info |
-| `driver` | 드라이버와, 드라이버에 서명한 인증서 |
+| `bin` | 카드 상태 창, ttwind-info, ttwind-taskmgr |
+| `driver` | 드라이버, 작업 관리자용 드라이버, 거기에 서명한 인증서 |
 | `tt-smi` | tt-smi와 거기에 필요한 파일 |
 
 설치 기록은 `C:\ProgramData\Tenstorrent\Logs`에 있습니다.

@@ -1,0 +1,59 @@
+; ttwindtm.inf - shows a Tenstorrent card in the Windows Task Manager
+; SPDX-License-Identifier: Apache-2.0
+;
+; For devices without hardware; ttwind-taskmgr.exe makes one per card. See ttwindtm.c.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ComputeAccelerator
+ClassGuid   = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Provider    = %ProviderName%
+CatalogFile = ttwindtm.cat
+DriverVer   = ; stamped at build time
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ttwindtm.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$.10.0...19041
+
+[Standard.NT$ARCH$.10.0...19041]
+%DeviceDesc% = View, TTWindTaskManager
+
+[View.NT]
+CopyFiles = View_Files
+AddReg    = View_Names
+
+; "Registering Hardware Information" in Microsoft's documentation.
+[View_Names]
+HKR,,HardwareInformation.AdapterString,,%DeviceDesc%
+HKR,,HardwareInformation.ChipType,,"Blackhole"
+; "DXCore adapter attribute GUIDs": a compute accelerator.
+HKR,,DXAttributes,0x00010000,"{e0b195da-58ef-4a22-90f1-1f28169cab8d}"
+
+[View_Files]
+ttwindtm.sys
+
+[View.NT.Services]
+AddService = ttwindtm, 0x00000002, View_Service
+
+[View_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ttwindtm.sys
+
+[Strings]
+ProviderName     = "tt-wind (community driver)"
+ManufacturerName = "Tenstorrent"
+DiskName         = "tt-wind Installation Disk"
+DeviceDesc       = "Tenstorrent Blackhole (Task Manager view)"
+ServiceDesc      = "tt-wind Task Manager view"

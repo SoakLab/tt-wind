@@ -38,7 +38,7 @@ $Out      = (Get-FullPath $Out).TrimEnd('\')
 $Packages = (Get-FullPath $Packages).TrimEnd('\')
 $files = "$Out\files"    # what ends up in C:\Program Files\Tenstorrent
 if (Test-Path $files) { Remove-Item $files -Recurse -Force }
-New-Item -ItemType Directory -Force $Packages, "$files\bin", "$files\driver", "$Out\symbols", "$obj\sim", "$obj\driver", "$obj\info" | Out-Null
+New-Item -ItemType Directory -Force $Packages, "$files\bin", "$files\driver\taskmgr", "$Out\symbols", "$obj\sim", "$obj\driver", "$obj\taskmgr", "$obj\info" | Out-Null
 
 # ---- compiler ----
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -89,33 +89,49 @@ Invoke-Tool "$obj\sim\board_sim.exe"
 $project = ([xml](Get-Content "$repo\driver\ttwind.vcxproj" -Raw)).Project
 $sources = $project.ItemGroup.ClCompile.Include | Where-Object { $_ }
 $stamp   = $project.ItemDefinitionGroup.Inf
-Invoke-Tool $cl (@('/nologo', '/c', '/MP', '/FS', '/Zi', '/W4', '/WX', '/wd4324', '/wd4201', '/wd4214', '/O2', '/Oi', '/Gy', '/GF', '/GS',
-    '/guard:cf', '/Qspectre', '/kernel', '/Zp8', '/Zc:wchar_t', '/Zc:inline', "/Fo$obj\driver/", "/Fd$obj\driver\ttwind.pdb",
+$kernelCompile = '/nologo', '/c', '/MP', '/FS', '/Zi', '/W4', '/WX', '/wd4324', '/wd4201', '/wd4214', '/O2', '/Oi', '/Gy', '/GF', '/GS',
+    '/guard:cf', '/Qspectre', '/kernel', '/Zp8', '/Zc:wchar_t', '/Zc:inline',
     '/D_WIN64', '/D_AMD64_', '/DAMD64', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', '/DWINNT=1', '/DNTDDI_VERSION=0x0A00000C',
-    '/DKMDF_VERSION_MAJOR=1', '/DKMDF_VERSION_MINOR=33', '/DPOOL_NX_OPTIN=1', '/DNDEBUG', '/DDEPRECATE_DDK_FUNCTIONS=1',
+    '/DPOOL_NX_OPTIN=1', '/DNDEBUG',
     "/I$wdk\Include\$kit\km\crt", "/I$wdk\Include\$kit\km", "/I$wdk\Include\$kit\shared", "/I$sdk\Include\$kit\shared",
-    "/I$sdk\Include\$kit\um", "/I$wdk\Include\wdf\kmdf\1.33", "/I$vc\include") + ($sources | ForEach-Object { "$repo\driver\$_" }))
-Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" (@('/nologo', '/WX', "/OUT:$files\driver\ttwind.sys", '/DEBUG', "/PDB:$Out\symbols\ttwind.pdb",
-    '/PDBALTPATH:ttwind.pdb', '/RELEASE', '/MACHINE:X64', '/DRIVER', '/KERNEL', '/SUBSYSTEM:NATIVE,10.00', '/VERSION:10.0',
-    '/ENTRY:FxDriverEntry', '/NODEFAULTLIB', '/MANIFEST:NO', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', '/DYNAMICBASE', '/NXCOMPAT',
-    '/GUARD:CF', '/CETCOMPAT', '/MERGE:_TEXT=.text', '/MERGE:_PAGE=PAGE', '/SECTION:INIT,d',
-    "/LIBPATH:$wdk\Lib\$kit\km\x64", "/LIBPATH:$wdk\Lib\wdf\kmdf\x64\1.33",
-    'BufferOverflowFastFailK.lib', 'ntoskrnl.lib', 'hal.lib', 'wmilib.lib', 'WdfLdr.lib', 'WdfDriverEntry.lib') +
+    "/I$sdk\Include\$kit\um", "/I$wdk\Include\wdf\kmdf\1.33", "/I$vc\include"
+$kernelLink = '/nologo', '/WX', '/DEBUG', '/RELEASE', '/MACHINE:X64', '/DRIVER', '/KERNEL', '/SUBSYSTEM:NATIVE,10.00', '/VERSION:10.0',
+    '/NODEFAULTLIB', '/MANIFEST:NO', '/INCREMENTAL:NO', '/OPT:REF', '/OPT:ICF', '/DYNAMICBASE', '/NXCOMPAT',
+    '/GUARD:CF', '/CETCOMPAT', '/SECTION:INIT,d', "/LIBPATH:$wdk\Lib\$kit\km\x64", "/LIBPATH:$wdk\Lib\wdf\kmdf\x64\1.33",
+    'BufferOverflowFastFailK.lib', 'ntoskrnl.lib', 'hal.lib', 'wmilib.lib'
+Invoke-Tool $cl ($kernelCompile + '/DKMDF_VERSION_MAJOR=1' + '/DKMDF_VERSION_MINOR=33' + '/DDEPRECATE_DDK_FUNCTIONS=1' +
+    "/Fo$obj\driver/" + "/Fd$obj\driver\ttwind.pdb" + ($sources | ForEach-Object { "$repo\driver\$_" }))
+Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" ($kernelLink + "/OUT:$files\driver\ttwind.sys" + "/PDB:$Out\symbols\ttwind.pdb" + '/PDBALTPATH:ttwind.pdb' +
+    '/ENTRY:FxDriverEntry' + '/MERGE:_TEXT=.text' + '/MERGE:_PAGE=PAGE' + 'WdfLdr.lib' + 'WdfDriverEntry.lib' +
     ($sources | ForEach-Object { "$obj\driver\" + [IO.Path]::ChangeExtension($_, 'obj') }))
+
+# ---- the cards in Task Manager: driver and service ----
+# WDDM 2.6 is the first version with compute-only drivers. The service asks
+# for them with D3DKMTEnumAdapters3, which is declared from 2.7 on.
+Invoke-Tool $cl ($kernelCompile + '/wd4115' + '/std:c17' + '/DDXGKDDI_INTERFACE_VERSION=0xB004' + "/Fo$obj\taskmgr/" + "/Fd$obj\taskmgr\ttwindtm.pdb" + "$repo\taskmgr\ttwindtm.c")
+Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" ($kernelLink + "/OUT:$files\driver\taskmgr\ttwindtm.sys" + "/PDB:$Out\symbols\ttwindtm.pdb" + '/PDBALTPATH:ttwindtm.pdb' +
+    '/ENTRY:GsDriverEntry' + 'displib.lib' + 'ntstrsafe.lib' + "$obj\taskmgr\ttwindtm.obj")
+Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4204', '/wd4221', '/wd4115', '/O2', '/MT', '/std:c17', '/DUNICODE', '/D_UNICODE',
+    '/DDXGKDDI_INTERFACE_VERSION=0xC004', "/Fo$obj\taskmgr/", "/Fe$files\bin\ttwind-taskmgr.exe") + $userInc +
+    "$repo\taskmgr\ttwind-taskmgr.c" + '/link' + $userLib + 'gdi32.lib' + 'setupapi.lib' + 'newdev.lib' + 'cfgmgr32.lib' + 'advapi32.lib')
 
 # ---- ttwind-info ----
 Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', "/Fo$obj\info/", "/Fe$files\bin\ttwind-info.exe") + $userInc +
     "$repo\tools\ttwind-info\ttwind-info.c" + '/link' + $userLib + 'cfgmgr32.lib')
 
-# ---- driver package ----
+# ---- driver packages ----
+Copy-Item "$repo\taskmgr\ttwindtm.inf" "$files\driver\taskmgr"
+Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\taskmgr\ttwindtm.inf", '-a', 'amd64', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
 Copy-Item "$repo\driver\ttwind.inf" "$files\driver\ttwind.inf"
 Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\ttwind.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
+# makes the catalogs of both folders
 Invoke-Tool "$wdk\bin\$kit\x86\Inf2Cat.exe" "/driver:$files\driver", '/os:10_X64', '/uselocaltime'
 
 # ---- signature ----
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=tt-wind local test signing' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(10)
 try {
-    Invoke-Tool "$sdk\bin\$kit\x64\signtool.exe" 'sign', '/fd', 'sha256', '/sha1', $cert.Thumbprint, '/s', 'My', "$files\driver\ttwind.sys", "$files\driver\ttwind.cat"
+    Invoke-Tool "$sdk\bin\$kit\x64\signtool.exe" 'sign', '/fd', 'sha256', '/sha1', $cert.Thumbprint, '/s', 'My',
+        "$files\driver\ttwind.sys", "$files\driver\ttwind.cat", "$files\driver\taskmgr\ttwindtm.sys", "$files\driver\taskmgr\ttwindtm.cat"
     Export-Certificate -Cert $cert -FilePath "$files\driver\ttwind.cer" | Out-Null
 } finally {
     Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey

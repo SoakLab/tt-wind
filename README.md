@@ -61,8 +61,13 @@ The driver now reads which connection the card is on, and leaves that range alon
   that the setup program can show are in English or Korean.
 - `ttwind-monitor` shows power, clock, temperatures and current as graphs, like the Performance tab of
   Task Manager, and which programs use the card. `ttwind-info status` prints the same in a terminal.
-  Neither wakes a card at rest. Task Manager itself cannot show the card: as far as we know, it lists only
-  devices whose driver goes through the graphics kernel of Windows (WDDM or MCDM), and this one does not.
+  Neither wakes a card at rest.
+- Task Manager shows each card as an NPU, with its temperature (Windows 11 24H2 and later). The percentage
+  is the board's power as a share of its limit, not the use of the compute cores: work for the card does not
+  pass through the graphics kernel of Windows, which is what Task Manager watches. A second, small driver
+  and a service (`taskmgr/`) pass the numbers on. Neither touches the card.
+- With several cards, the monitor has a numbered field for each, `ttwind-info card=2 status` asks the
+  second one, and the setup program checks them all. This was tried with made-up cards only.
 - Device Manager lists the card under "Neural processors", the class of Windows for compute
   accelerators, instead of "System devices".
 - `ttwind-info` shows the speed of the PCIe slot and what the firmware could not start.
@@ -145,8 +150,8 @@ into the setup program too. This is what it installs:
 ```
 C:\Program Files\Tenstorrent\
    README.md, LICENSE.txt, Uninstall.exe
-   bin\       ttwind-monitor.exe, ttwind-info.exe
-   driver\    the driver and its certificate
+   bin\       ttwind-monitor.exe, ttwind-info.exe, ttwind-taskmgr.exe (the service)
+   driver\    the driver and its certificate; taskmgr\ has the one for Task Manager
    tt-smi\    tt-smi.exe, if it was built in
 C:\ProgramData\Tenstorrent\Logs\
 ```
@@ -166,8 +171,8 @@ To go back, choose "Remove the Tenstorrent driver" in the Start menu and restart
 Settings > Apps > Installed apps, in the setup program, and in `Uninstall.exe` in the folder above.
 It removes every version of this driver, its certificates, `C:\Program Files\Tenstorrent`, and its entries
 in the Path, the Start menu and Installed apps. Test signing and Memory Integrity go back to what they
-were. If a program from that folder is still open, it stops before it changes anything. Removing has been
-rehearsed with stand-ins for the Windows commands, not yet on a real installation.
+were. If a program from that folder is still open, it stops before it changes anything. In a virtual
+machine without a card, nothing was left after removing and a restart.
 
 If the PC no longer starts, switch it off and on until Windows shows its recovery screen (two or
 three times). In Troubleshoot > Advanced options > Command Prompt, run
@@ -228,7 +233,11 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
   설치 창과 상태 창은 윈도우 표시 언어를 따라 영어, 한국어, 일본어, 중국어(간체, 번체), 독일어, 프랑스어, 스페인어로 나옵니다.
 - **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 전력, 클럭, 온도, 전류와 카드를 쓰는
   프로그램을 보여 줍니다. 명령 창에서는 `ttwind-info status`로 봅니다. 둘 다 쉬는 카드를 깨우지 않습니다.
-  작업 관리자에는 이 카드가 나오지 않습니다. 우리가 아는 한, 윈도우의 그래픽 체계(WDDM, MCDM)를 거치는 장치만 나옵니다.
+- **작업 관리자에도 나옵니다.** 윈도우 11 24H2부터 카드마다 NPU로 나오고 온도도 보입니다. 퍼센트는 계산 코어를 쓰는
+  비율이 아니라 전력 한계에 대한 지금 전력의 비율입니다. 카드가 하는 일은 작업 관리자가 지켜보는 윈도우 그래픽 체계를
+  거치지 않기 때문입니다. 작은 드라이버와 서비스(`taskmgr/`)가 숫자만 전해 주고, 카드는 건드리지 않습니다.
+- **카드를 여러 장 꽂을 수 있게 준비했습니다.** 상태 창에 카드마다 번호 칸이 생기고, `ttwind-info card=2 status`처럼
+  고를 수 있으며, 설치 프로그램은 모든 카드를 확인합니다. 지어낸 카드로만 시험했고, 진짜 여러 장으로는 해 보지 못했습니다.
 - **장치 관리자에서 찾기 쉽습니다.** "시스템 장치"가 아니라 윈도우의 AI 계산 장치 분류("Neural processors")에 나옵니다.
 - **`ttwind-info`가 더 많이 알려 줍니다.** PCIe 슬롯의 속도와 펌웨어 오류를 보여 주고, `ttwind-info bench`로
   속도를 잴 수 있습니다.
@@ -260,8 +269,8 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
 ```
 C:\Program Files\Tenstorrent\
    README.md, LICENSE.txt, Uninstall.exe
-   bin\       ttwind-monitor.exe, ttwind-info.exe
-   driver\    드라이버와 인증서
+   bin\       ttwind-monitor.exe, ttwind-info.exe, ttwind-taskmgr.exe(서비스)
+   driver\    드라이버와 인증서. taskmgr\ 에는 작업 관리자용 드라이버
    tt-smi\    tt-smi.exe (설치 파일에 넣었을 때)
 C:\ProgramData\Tenstorrent\Logs\    설치 기록
 ```
