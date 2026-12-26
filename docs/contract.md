@@ -62,6 +62,23 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS` |
 | Not here | `GET_DRIVER_INFO`, `NOC_READ`, `NOC_WRITE`, `SET_NOC_CLEANUP`, `MAP_PEER_BAR`, `EXPORT_TLB_DMABUF`, `READ_EVENTS`, the firmware's log, telemetry in sysfs | |
 
+## How many compute cores a card has
+
+Never a fixed number. The firmware decides at its start and says so in telemetry entry 34
+(`TAG_ENABLED_TENSIX_COL`, one bit for each of the 14 columns of 10 cores):
+
+| Card | Firmware | Cores |
+|---|---|---|
+| p150a, p150b | before 19.5.0 | up to 140 |
+| p150a, p150b | 19.5.0 and later | 120, also on cards that had 140 |
+| p100a | any | 120 |
+
+It leaves out broken columns first, then the last working ones until two are off (tt-system-firmware,
+`harvesting.c` and `tensix_col_disable_count` in the board's `fw_table.txt`). The coordinates that
+programs use are translated so that the missing columns come last. tt-umd and tt-metal read the entry
+too; tt-metal keeps one column for itself, so programs compute on 13x10, 12x10 or 11x10 cores. The
+driver needs the number only to rest the cores with firmware before 18.12, and counts the same bits.
+
 ## Reaching the card's memory
 
 A p150a has 8 banks of 4 GiB, a p100a has 7. The top 16 MiB of each bank (from `0xFF000000`) cannot be

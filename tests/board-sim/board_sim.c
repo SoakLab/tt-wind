@@ -86,13 +86,18 @@ typedef struct {
     BOOLEAN BadWindow;   /* the window leads somewhere else in host memory */
     BOOLEAN CableFault;
     BOOLEAN OtherOrder;  /* Windows lists the BARs in another order       */
-    UINT32  LostColumns; /* broken columns of compute cores               */
+    UINT32  LostColumns; /* columns of compute cores that are off         */
+    UINT32  LostMask;    /* which ones, for the telemetry; 0 = 3 and 9    */
     BOOLEAN NoTranslate; /* the NOC does not translate coordinates        */
     UINT32  Telemetry;   /* version of the table; 0 = 1.0.0               */
 } BOARD;
 
 /*                          x       subsys n  queue  ready  answer                        */
 static const BOARD P150 = { P150_X, 0x40,  4, 0,     0,     50 };
+/* From firmware 19.5 on, a p150 has 120 cores: if none is broken, the last two
+   columns are off (tt-system-firmware, harvesting.c, CalculateHarvesting). */
+static const BOARD P150_120 = { P150_X, 0x40, 4, 0,   0,     50, .LostColumns = 2, .LostMask = 0x3000 };
+static const BOARD P150_130 = { P150_X, 0x40, 4, 0,   0,     50, .LostColumns = 1, .LostMask = 0x0010 };
 static const BOARD P100 = { P100_X, 0x43,  4, 0,     0,     50, .LostColumns = 2 };
 
 /* --- Card ------------------------------------------------------------------ */
@@ -230,7 +235,8 @@ static void ChipReset(void)
     Card.Csm[(TELEMETRY - CSM) / 4 + 3] = 0x00070022; /* tag 34, value 7 */
     Card.Csm[(TELEMETRY - CSM) / 4 + 4] = 0x00020023;
     Card.Csm[(TELEMETRY_AT - CSM) / 4 + 7] =
-        Card.Board.LostColumns ? 0x3FFF & ~0x208u : 0x3FFF;
+        Card.Board.LostMask ? 0x3FFF & ~Card.Board.LostMask
+        : Card.Board.LostColumns ? 0x3FFF & ~0x208u : 0x3FFF;
     for (x = 0; x < 14; x++) {
         for (y = 0; y < 10; y++) {
             Card.Cores[x][y].Niu =
@@ -2425,6 +2431,8 @@ static void RestOldFirmware(const BOARD *Board)
 
 static void TestRestOldFirmware150(void) { RestOldFirmware(&P150); }
 static void TestRestOldFirmware100(void) { RestOldFirmware(&P100); }
+static void TestRest120Cores(void) { RestOldFirmware(&P150_120); }
+static void TestRest130Cores(void) { RestOldFirmware(&P150_130); }
 
 /* Anything unexpected about the cores: they are left alone. */
 static void TestCoresLeftAlone(void)
@@ -2541,6 +2549,8 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "rest while nobody needs the card",               TestRest },
     { "p150a: rest with a firmware from before 18.12",  TestRestOldFirmware150 },
     { "p100a: rest with a firmware from before 18.12",  TestRestOldFirmware100 },
+    { "p150a with 120 cores: rest, from before 18.12",  TestRest120Cores },
+    { "p150a with 130 cores: rest, from before 18.12",  TestRest130Cores },
     { "cores that are not as expected",                 TestCoresLeftAlone },
     { "core that stays without a clock",                TestCoreStaysOff },
     { "programs that say what they need",               TestPowerRequests },
