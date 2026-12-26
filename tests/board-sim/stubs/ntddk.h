@@ -280,6 +280,7 @@ typedef struct SIM_REQUEST {
     int           Completed;
     NTSTATUS      Status;
     ULONG_PTR     Information;
+    ULONG         ProcessId;
 } *WDFREQUEST;
 typedef struct SIM_RESOURCES {
     ULONG Count;
@@ -442,6 +443,15 @@ NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST Request, size_t Minimum,
                                         PVOID *Buffer, size_t *Length);
 #define WdfRequestGetFileObject(r) ((r)->File)
 #define WdfRequestWdmGetIrp(r)     ((PIRP)(r))
+#define IoGetRequestorProcessId(i) (((WDFREQUEST)(i))->ProcessId)
+PUNICODE_STRING WdfFileObjectGetFileName(WDFFILEOBJECT File);
+#ifndef RTL_CONSTANT_STRING
+#define RTL_CONSTANT_STRING(s) \
+    { sizeof(s) - sizeof((s)[0]), sizeof(s), (PWSTR)(s) }
+#endif
+#define RtlEqualUnicodeString(a, b, fold) \
+    ((void)(fold), (a)->Length == (b)->Length && \
+     _wcsnicmp((a)->Buffer, (b)->Buffer, (a)->Length / 2) == 0)
 BOOLEAN WdfRequestIsCanceled(WDFREQUEST Request);
 VOID WdfRequestComplete(WDFREQUEST Request, NTSTATUS Status);
 VOID WdfRequestCompleteWithInformation(WDFREQUEST Request, NTSTATUS Status,

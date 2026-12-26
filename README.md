@@ -55,6 +55,13 @@ The driver now reads which connection the card is on, and leaves that range alon
 
 **Tools**
 
+- `tt-wind-setup.exe` installs, updates and removes everything: one file, one restart the first time.
+- `ttwind-monitor` shows power, clock, temperatures and current as graphs, like the Performance tab of
+  Task Manager, and which programs use the card. `ttwind-info status` prints the same in a terminal.
+  Neither wakes a card at rest. Task Manager itself cannot show the card: as far as we know, it lists only
+  devices whose driver goes through the graphics kernel of Windows (WDDM or MCDM), and this one does not.
+- Device Manager lists the card under "Neural processors", the class of Windows for compute
+  accelerators, instead of "System devices".
 - `ttwind-info` shows the speed of the PCIe slot and what the firmware could not start.
   `ttwind-info bench` measures how fast data gets into the card's memory.
 - Device Manager shows the board as p100a, p150a or p150b. Other Blackhole boards get a general
@@ -117,30 +124,37 @@ the driver version as 0.0.0 on Windows.
 2. In PowerShell, in this folder, run `powershell -ExecutionPolicy Bypass -File setup\build.ps1`.
    It downloads about 310 MB of Microsoft's driver kit from nuget.org, under Microsoft's licence
    terms, and signs the driver with a certificate made on your PC.
-3. In `build\package`, run `1_prepare.cmd` and restart the PC. Choose Restart: after Shut down,
-   Windows keeps the old setting if its fast startup is on.
-4. Save your work, then run `2_install.cmd`. It installs the driver and asks the card for its
-   status.
-5. Only if step 4 says that the driver did not load: run `3_core_isolation_off.cmd`, restart the PC
-   and repeat step 4. This turns off Memory Integrity, a protection of Windows. Microsoft's
+3. Save your work and run `build\package\tt-wind-setup.exe`. It installs to
+   `C:\Program Files\Tenstorrent`. The first time it asks for a restart (Restart, not Shut down:
+   after that, Windows keeps the old setting if its fast startup is on) and goes on by itself once an
+   administrator signs in. It ends with the status of the card.
+4. Only if step 3 says that the driver did not load: run `3_core_isolation_off.cmd` in the same folder,
+   restart the PC and run the setup program again. This turns off Memory Integrity, a protection of
+   Windows. Microsoft's
    [documentation](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)
    says that a driver signed like this one loads with it on, but one PC refused another such driver
    until it was off.
 
-When all is well, step 4 shows `3 (message queue located)`, `Firmware errors : none` and
+Add `-TtSmi <folder with tt-smi.exe>` in step 2 to put [tt-smi](https://github.com/tenstorrent/tt-smi)
+into the setup program too. `1_prepare.cmd` and `2_install.cmd` still install the driver alone.
+
+![The card monitor, with made-up numbers](docs/images/ttwind-monitor.png)
+
+When all is well, step 3 shows `3 (message queue located)`, `Firmware errors : none` and
 `6 (verified - sysmem armed)`. The PCIe tile is `x = 2` on p150 boards and `x = 11` on p100 boards.
 Then, while no other program uses the card, `ttwind-info bench` measures its speed. It takes about
 a second and puts back the 2 MiB of card memory that it uses.
 
-To go back, run `undo.cmd` and restart.
+To go back, remove "Tenstorrent driver for Windows" in Settings > Apps > Installed apps (or run `undo.cmd`)
+and restart.
 
 If the PC no longer starts, switch it off and on until Windows shows its recovery screen (two or
 three times). In Troubleshoot > Advanced options > Command Prompt, run
 `bcdedit /set {default} testsigning off`. Windows then starts without the driver, and `undo.cmd`
 removes it. Or switch the PC off, take the card out, start it and run `undo.cmd`.
 
-If you try this on a card, please [open an issue](../../issues) with the output of step 4. It is
-also in the `log-install` file next to the scripts; delete the PC and account names at the top of
+If you try this on a card, please [open an issue](../../issues) with the output of step 3. It is
+also in the `log-setup` file in `C:\Program Files\Tenstorrent`; delete the PC and account names at the top of
 that file first.
 
 ## Compared with the Linux driver
@@ -189,6 +203,11 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
   않고 바로 처리하며, 펌웨어의 답을 기다릴 때 최대 15ms씩 쉬던 것을 없앴습니다.
 - **쉴 때 전기를 덜 씁니다.** 카드를 쓰는 프로그램이 없으면 5초 뒤에 재우고, 다시 열면 먼저 깨웁니다. 18.12보다 오래된
   펌웨어는 계산 코어를 끄는 기능이 없어서 드라이버가 대신 끕니다.
+- **파일 하나로 설치합니다.** `tt-wind-setup.exe`가 설치, 업데이트, 제거를 모두 합니다. 처음 한 번만 다시 시작합니다.
+- **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 전력, 클럭, 온도, 전류와 카드를 쓰는
+  프로그램을 보여 줍니다. 명령 창에서는 `ttwind-info status`로 봅니다. 둘 다 쉬는 카드를 깨우지 않습니다.
+  작업 관리자에는 이 카드가 나오지 않습니다. 우리가 아는 한, 윈도우의 그래픽 체계(WDDM, MCDM)를 거치는 장치만 나옵니다.
+- **장치 관리자에서 찾기 쉽습니다.** "시스템 장치"가 아니라 윈도우의 AI 계산 장치 분류("Neural processors")에 나옵니다.
 - **`ttwind-info`가 더 많이 알려 줍니다.** PCIe 슬롯의 속도와 펌웨어 오류를 보여 주고, `ttwind-info bench`로
   속도를 잴 수 있습니다.
 
@@ -206,14 +225,17 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
    "C++를 사용한 데스크톱 개발" 항목과 함께 설치합니다.
 2. 이 폴더에서 PowerShell을 열고 `powershell -ExecutionPolicy Bypass -File setup\build.ps1`을 실행합니다.
    Microsoft의 드라이버 개발 도구 약 310MB를 받아 빌드하고, 이 PC에서 만든 인증서로 서명합니다.
-3. `build\package` 폴더에서 `1_prepare.cmd`를 실행하고 PC를 다시 시작합니다. 꼭 "다시 시작"을 고르세요. 윈도우의
-   빠른 시작이 켜져 있으면, 시스템 종료 후 켜는 것으로는 적용되지 않습니다.
-4. 작업하던 것을 저장하고 `2_install.cmd`를 실행합니다. 드라이버를 설치하고 카드가 응답하는지 확인합니다.
-5. 4번에서 드라이버가 올라오지 않았다고 나올 때만 `3_core_isolation_off.cmd`를 실행하고, 다시 시작한 뒤 4번을
-   반복합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계이고, [마이크로소프트 문서](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)에는
+3. 작업하던 것을 저장하고 `build\package\tt-wind-setup.exe`를 실행합니다. `C:\Program Files\Tenstorrent`에 설치됩니다.
+   처음에는 다시 시작하라고 나옵니다. 꼭 "다시 시작"을 고르세요. 윈도우의 빠른 시작이 켜져 있으면, 시스템 종료 후
+   켜는 것으로는 적용되지 않습니다. 관리자 계정으로 로그인하면 이어서 설치하고, 카드가 응답하는지 확인합니다.
+4. 3번에서 드라이버가 올라오지 않았다고 나올 때만 같은 폴더의 `3_core_isolation_off.cmd`를 실행하고, 다시 시작한 뒤
+   설치 파일을 다시 실행합니다. 윈도우의 "메모리 무결성" 보호를 끄는 단계입니다. [마이크로소프트 문서](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)에는
    켜 둔 채로도 이런 서명의 드라이버가 올라간다고 되어 있지만, 비슷한 드라이버가 막힌 PC도 있었습니다.
 
-되돌리려면 `undo.cmd`를 실행하고 다시 시작합니다.
+2번에 `-TtSmi <tt-smi.exe가 있는 폴더>`를 붙이면 [tt-smi](https://github.com/tenstorrent/tt-smi)도 설치 파일에 들어갑니다.
+드라이버만 설치하려면 전처럼 `1_prepare.cmd`와 `2_install.cmd`를 써도 됩니다.
+
+되돌리려면 윈도우 설정의 "설치된 앱"에서 "Tenstorrent driver for Windows"를 제거하고(또는 `undo.cmd`를 실행하고) 다시 시작합니다.
 
 PC가 켜지지 않으면 복구 화면이 나올 때까지 두세 번 껐다 켭니다. 문제 해결 > 고급 옵션 > 명령 프롬프트에서
 `bcdedit /set {default} testsigning off`를 실행하면 윈도우가 이 드라이버 없이 켜지고, 그다음 `undo.cmd`로
@@ -222,7 +244,7 @@ PC가 켜지지 않으면 복구 화면이 나올 때까지 두세 번 껐다 �
 설치가 잘 되었으면 카드를 쓰는 다른 프로그램이 없을 때 `ttwind-info bench`로 속도를 재 볼 수 있습니다. 1초쯤
 걸리고, 쓴 자리는 원래 내용으로 되돌려 놓습니다.
 
-실제 카드에서 써 보셨다면 4번의 결과를 [이슈](../../issues)로 알려 주세요. 같은 폴더의 `log-install` 파일에도
+실제 카드에서 써 보셨다면 3번의 결과를 [이슈](../../issues)로 알려 주세요. `C:\Program Files\Tenstorrent`의 `log-setup` 파일에도
 남아 있습니다. 파일 맨 위에 PC와 계정 이름이 적혀 있으니 지우고 올려 주세요.
 
 ## Position in the stack

@@ -15,7 +15,8 @@
  * numbers (as this header always said), RESET_DEVICE uses the firmware's
  * own reset on p150 boards, and a TLB window can be declared for reads or
  * for writes (Direction, a reserved byte before). No structure changed
- * its size. SET_POWER_STATE is new in 100.4.3.0.
+ * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
+ * only watch in 100.4.5.0.
  */
 
 #pragma once
@@ -78,6 +79,18 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x80E, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_TTWIND_SET_POWER_STATE \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define IOCTL_TTWIND_TELEMETRY \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*
+ * A handle that only watches. Add this to the symbolic link of the device
+ * and open that. Such a handle does not wake a card at rest and does not
+ * keep it awake, so a monitor can stay open all day. It can send
+ * GET_DEVICE_INFO, LINK_STATUS and TELEMETRY; everything else fails with
+ * STATUS_ACCESS_DENIED.
+ */
+#define TTWIND_MONITOR_SUFFIX L"\\monitor"
 
 /* A PCI device decodes at most six 32-bit BARs. */
 #define TTWIND_MAX_BARS 6u
@@ -679,6 +692,28 @@ typedef struct _TTWIND_LINK_STATUS_OUT {
     unsigned short CapabilityOffset;   /* where the capability starts    */
 } TTWIND_LINK_STATUS_OUT;
 
+/*
+ * Output of IOCTL_TTWIND_TELEMETRY. No input buffer.
+ *
+ * What the firmware says about the card (clock, power, temperatures), read
+ * from its telemetry table without a message to it. Values[] is indexed by
+ * the firmware's own tag numbers (tt-umd's TelemetryTag); bit n of Valid is
+ * set when the firmware reports tag n. ProcessIds[] are the programs that
+ * have the card open, each once, without handles that only watch.
+ */
+#define TTWIND_TELEMETRY_TAGS      64u
+#define TTWIND_TELEMETRY_PROCESSES 16u
+
+#define TTWIND_TELEMETRY_AT_REST   0x1u /* Flags: the card is at rest */
+
+typedef struct _TTWIND_TELEMETRY_OUT {
+    unsigned __int64 Valid;
+    unsigned int     Flags;        /* TTWIND_TELEMETRY_AT_REST          */
+    unsigned int     ProcessCount; /* entries of ProcessIds[] in use    */
+    unsigned int     ProcessIds[TTWIND_TELEMETRY_PROCESSES];
+    unsigned int     Values[TTWIND_TELEMETRY_TAGS];
+} TTWIND_TELEMETRY_OUT;
+
 #ifdef __cplusplus
 static_assert(sizeof(TTWIND_DEVICE_INFO_OUT) == 120,
               "TTWIND_DEVICE_INFO_OUT wire size changed");
@@ -702,6 +737,7 @@ static_assert(sizeof(TTWIND_RESET_DEVICE_IN) == 8, "wire size");
 static_assert(sizeof(TTWIND_POST_RESET_IN) == 8, "wire size");
 static_assert(sizeof(TTWIND_ARC_STATUS_OUT) == 40, "wire size");
 static_assert(sizeof(TTWIND_LINK_STATUS_OUT) == 16, "wire size");
+static_assert(sizeof(TTWIND_TELEMETRY_OUT) == 336, "wire size");
 #else
 C_ASSERT(sizeof(TTWIND_DEVICE_INFO_OUT) == 120);
 C_ASSERT(sizeof(TTWIND_MAP_BAR_IN) == 24);
@@ -724,4 +760,5 @@ C_ASSERT(sizeof(TTWIND_RESET_DEVICE_IN) == 8);
 C_ASSERT(sizeof(TTWIND_POST_RESET_IN) == 8);
 C_ASSERT(sizeof(TTWIND_ARC_STATUS_OUT) == 40);
 C_ASSERT(sizeof(TTWIND_LINK_STATUS_OUT) == 16);
+C_ASSERT(sizeof(TTWIND_TELEMETRY_OUT) == 336);
 #endif

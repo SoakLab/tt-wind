@@ -49,6 +49,8 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Finding a card | `/dev/tenstorrent/N`, created once the firmware is ready | device interface `GUID_DEVINTERFACE_TTWIND`, there at once; until the firmware is ready, calls that need the card fail with `ERROR_NOT_READY` |
 | Identity | `GET_DEVICE_INFO`, sysfs | `GET_DEVICE_INFO`; the PCI domain is always 0 |
 | PCIe link | sysfs | `LINK_STATUS` |
+| Clock, power, temperatures | sysfs, hwmon | `TELEMETRY`: the firmware's table, and whether the card rests |
+| Watching without waking the card | sysfs files need no open device | open the device with `\monitor` after its name; only `GET_DEVICE_INFO`, `LINK_STATUS` and `TELEMETRY` work on such a handle |
 | BARs | `QUERY_MAPPINGS`, then `mmap` | `MAP_BAR`, `UNMAP_BAR`; at most 8 MiB per call |
 | Open handles when the PC sleeps | kept; Linux freezes the programs first | ended, and their mappings of the card taken away, because Windows lets the programs run on; requests fail with `ERROR_DEVICE_REMOVED`, as after a reset, until the program opens the card again |
 | TLB windows | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `mmap`, `FREE_TLB`; 2 MiB and 4 GiB | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `MAP_TLB`, `FREE_TLB`; 2 MiB |

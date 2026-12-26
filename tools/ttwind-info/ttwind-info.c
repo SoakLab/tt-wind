@@ -26,6 +26,8 @@
  *                          routes, selected route, QCB pointer, queue
  *                          geometry, firmware errors). Exit 0 when the
  *                          queue is there and nothing failed, else 1.
+ *   status                 Clock, power, temperatures and the programs that
+ *                          use the card, without waking it when it rests.
  *   sysmem                 QUERY_SYSMEM: print the host sysmem buffer's
  *                          size/NOC address/PCIe tile (or "unavailable").
  *   sysmemtest             MAP_SYSMEM the first 1 MiB, write a pattern
@@ -1358,6 +1360,64 @@ out_close:
     return rc;
 }
 
+/* One telemetry value, or "-" when the firmware does not report it. */
+static void print_value(const TTWIND_TELEMETRY_OUT *t, unsigned tag,
+                        double scale, const char *name, const char *unit)
+{
+    if ((t->Valid >> tag & 1) == 0 || t->Values[tag] == 0xFFFFFFFF)
+        printf("%-16s: -\n", name);
+    else
+        printf("%-16s: %.0f %s\n", name, (int)t->Values[tag] / scale, unit);
+}
+
+static int cmd_status(void)
+{
+    wchar_t *list = get_interface_list();
+    wchar_t path[512];
+    TTWIND_TELEMETRY_OUT t;
+    DWORD returned;
+    HANDLE h;
+    unsigned i;
+
+    if (list == NULL)
+        return 2;
+    if (*list == L'\0') {
+        fprintf(stderr, "No tt-wind devices found.\n");
+        free(list);
+        return 1;
+    }
+    swprintf(path, ARRAYSIZE(path), L"%ls%ls", list, TTWIND_MONITOR_SUFFIX);
+    free(list);
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        print_win32_error("CreateFile failed", GetLastError());
+        return 1;
+    }
+    if (!DeviceIoControl(h, IOCTL_TTWIND_TELEMETRY, NULL, 0, &t, sizeof(t),
+                         &returned, NULL)) {
+        print_win32_error("IOCTL_TTWIND_TELEMETRY failed", GetLastError());
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+
+    /* Tag numbers: tt-umd, TelemetryTag. */
+    printf("%-16s: %s\n", "State",
+           t.Flags & TTWIND_TELEMETRY_AT_REST ? "at rest" : "awake");
+    print_value(&t, 54, 1, "Board power", "W");
+    print_value(&t, 7, 1, "Chip power", "W");
+    print_value(&t, 14, 1, "Clock", "MHz");
+    print_value(&t, 11, 65536, "Chip temp.", "C");
+    print_value(&t, 51, 1, "Memory temp.", "C");
+    printf("%-16s:", "Used by process");
+    for (i = 0; i < t.ProcessCount && i < TTWIND_TELEMETRY_PROCESSES; i++)
+        printf(" %u", t.ProcessIds[i]);
+    printf("%s\n", t.ProcessCount == 0 ? " none" : "");
+    return 0;
+}
+
 static int usage(void)
 {
     fprintf(stderr,
@@ -1369,6 +1429,7 @@ static int usage(void)
             "                                         read u32, every TLB field settable\n"
             "       ttwind-info arcmsg <hdr> [w1..w7] send raw ARC/SMC message\n"
             "       ttwind-info arcstatus             probe ARC queue discovery\n"
+            "       ttwind-info status                clock, power, temperatures\n"
             "       ttwind-info sysmem                query host sysmem buffer\n"
             "       ttwind-info sysmemtest            sysmem write + NOC-readback test\n"
             "       ttwind-info bench                 measure the way into the card's memory\n"
@@ -1393,6 +1454,8 @@ int main(int argc, char **argv)
             return cmd_arcmsg(argc - 2, argv + 2);
         if (strcmp(argv[1], "arcstatus") == 0 && argc == 2)
             return cmd_arcstatus();
+        if (strcmp(argv[1], "status") == 0 && argc == 2)
+            return cmd_status();
         if (strcmp(argv[1], "sysmem") == 0 && argc == 2)
             return cmd_sysmem();
         if (strcmp(argv[1], "sysmemtest") == 0 && argc == 2)

@@ -15,7 +15,8 @@
  * mapping of the sysmem buffer in some other program).
  *
  * Changed in the p150 fork, 2026-12-26: that direct path, the state in
- * which the driver still waits for the firmware, and LINK_STATUS.
+ * which the driver still waits for the firmware, LINK_STATUS, TELEMETRY and
+ * the handles that only watch.
  */
 
 #include "ttwind.h"
@@ -169,6 +170,17 @@ TtWindIoctlNeedsNoHardware(
     }
 }
 
+/* What a handle that only watches may ask for (TTWIND_MONITOR_SUFFIX). */
+static BOOLEAN
+TtWindIoctlOnlyWatches(
+    _In_ ULONG IoControlCode
+    )
+{
+    return IoControlCode == IOCTL_TTWIND_GET_DEVICE_INFO ||
+           IoControlCode == IOCTL_TTWIND_LINK_STATUS ||
+           IoControlCode == IOCTL_TTWIND_TELEMETRY;
+}
+
 /*
  * TtWindEvtIoDeviceControl - IOCTL dispatch.
  */
@@ -206,6 +218,12 @@ TtWindEvtIoDeviceControl(
         TtWindGetFileContext(fileObject)->ResetGeneration !=
             ctx->ResetGeneration) {
         WdfRequestComplete(Request, STATUS_DEVICE_REMOVED);
+        return;
+    }
+
+    if (fileObject != NULL && TtWindGetFileContext(fileObject)->Monitor &&
+        !TtWindIoctlOnlyWatches(IoControlCode)) {
+        WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
         return;
     }
 
@@ -298,6 +316,10 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_LINK_STATUS:
         status = TtWindIoctlLinkStatus(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_TELEMETRY:
+        status = TtWindIoctlTelemetry(device, Request, &bytesWritten);
         break;
 
     default:

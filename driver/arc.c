@@ -1071,24 +1071,117 @@ TtWindArcSendLogged(
 }
 
 /*
+ * Find the firmware's telemetry table. It is a version, a count, then one
+ * word for each value: its tag, and where it is (tt-kmd,
+ * blackhole_populate_telemetry_cache). FALSE when there is none that this
+ * driver knows. Caller holds ArcLock.
+ */
+static BOOLEAN
+TtWindTelemetryTable(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _Out_ UINT32 *Tags,
+    _Out_ UINT32 *Data,
+    _Out_ UINT32 *Count
+    )
+{
+    UINT32 version;
+
+    *Tags = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_TAGS);
+    *Data = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_DATA);
+    *Count = 0;
+
+    return NT_SUCCESS(TtWindArcCsmRead32(Ctx, *Tags, &version)) &&
+           ((version >> 16) & 0xFF) <= 1 &&
+           NT_SUCCESS(TtWindArcCsmRead32(Ctx, *Tags + 4, Count)) &&
+           *Count <= TTWIND_TELEMETRY_MAX_ENTRIES;
+}
+
+/*
+ * Handler for IOCTL_TTWIND_TELEMETRY. Reads only, and only the memory of
+ * the ARC processor, which has power and its clock while the card is at
+ * rest too.
+ */
+NTSTATUS
+TtWindIoctlTelemetry(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request,
+    _Out_ size_t *BytesWritten
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    TTWIND_TELEMETRY_OUT *out;
+    PLIST_ENTRY link;
+    UINT32 tags, data, count, entry, tag, i;
+    NTSTATUS status;
+
+    *BytesWritten = 0;
+
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
+                                            (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlZeroMemory(out, sizeof(*out));
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+
+    if (ctx->NeedsHwInit || ctx->FirmwarePending || ctx->Stopping ||
+        ctx->KernelTlb == NULL || ctx->TlbRegs == NULL ||
+        ctx->ArcRoute == TTWIND_ARC_ROUTE_NONE ||
+        !TtWindTelemetryTable(ctx, &tags, &data, &count)) {
+        WdfWaitLockRelease(ctx->ArcLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    for (i = 0; i < count && NT_SUCCESS(status); i++) {
+        status = TtWindArcCsmRead32(ctx, tags + 8 + i * 4, &entry);
+        tag = entry & 0xFFFF;
+        if (NT_SUCCESS(status) && tag < TTWIND_TELEMETRY_TAGS) {
+            status = TtWindArcCsmRead32(ctx, data + (entry >> 16) * 4,
+                                        &out->Values[tag]);
+            out->Valid |= 1ull << tag;
+        }
+    }
+
+    if (ctx->PowerManaged && ctx->PowerFlags == 0) {
+        out->Flags |= TTWIND_TELEMETRY_AT_REST;
+    }
+
+    for (link = ctx->OpenHandles.Flink; link != &ctx->OpenHandles;
+         link = link->Flink) {
+        const TTWIND_FILE_CONTEXT *file =
+            CONTAINING_RECORD(link, TTWIND_FILE_CONTEXT, OpenEntry);
+
+        for (i = 0; i < out->ProcessCount; i++) {
+            if (out->ProcessIds[i] == file->ProcessId) {
+                break;
+            }
+        }
+        if (i == out->ProcessCount && i < TTWIND_TELEMETRY_PROCESSES) {
+            out->ProcessIds[out->ProcessCount++] = file->ProcessId;
+        }
+    }
+
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    if (NT_SUCCESS(status)) {
+        *BytesWritten = sizeof(*out);
+    }
+    return status;
+}
+
+/*
  * How many columns of compute cores work, from the firmware's telemetry;
- * 0 when it does not say. The table is a version, a count, then one word
- * for each value: its tag, and where it is (tt-kmd,
- * blackhole_populate_telemetry_cache). Caller holds ArcLock.
+ * 0 when it does not say. Caller holds ArcLock.
  */
 static UINT32
 TtWindCoreColumns(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx
     )
 {
-    UINT32 tags = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_TAGS);
-    UINT32 data = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_DATA);
-    UINT32 version, count, entry, mask, columns, i;
+    UINT32 tags, data, count, entry, mask, columns, i;
 
-    if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags, &version)) ||
-        ((version >> 16) & 0xFF) > 1 ||
-        !NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags + 4, &count)) ||
-        count > TTWIND_TELEMETRY_MAX_ENTRIES) {
+    if (!TtWindTelemetryTable(Ctx, &tags, &data, &count)) {
         return 0;
     }
     for (i = 0; i < count; i++) {

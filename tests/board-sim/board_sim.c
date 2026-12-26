@@ -1176,9 +1176,10 @@ VOID WdfRequestCompleteWithInformation(WDFREQUEST Request, NTSTATUS Status,
 /* --- PnP, programs and time, as Windows drives them ---------------------------- */
 
 static struct SIM_RESOURCES Raw, Translated;
-static TTWIND_FILE_CONTEXT Files[2];
+static TTWIND_FILE_CONTEXT Files[3];
 #define A ((WDFFILEOBJECT)&Files[0]) /* two programs that have it open */
 #define B ((WDFFILEOBJECT)&Files[1])
+#define M ((WDFFILEOBJECT)&Files[2]) /* one that only watches it   */
 static BOOLEAN LastQueued;
 static UINT64 LastTook;
 static UINT64 CancelNextAfter;
@@ -1312,6 +1313,14 @@ static void Close(WDFFILEOBJECT File)
     Quiet();
 }
 
+static UNICODE_STRING OpenName; /* what follows the device's name */
+
+PUNICODE_STRING WdfFileObjectGetFileName(WDFFILEOBJECT File)
+{
+    UNREFERENCED_PARAMETER(File);
+    return OpenName.Buffer == NULL ? NULL : &OpenName;
+}
+
 static void Open(WDFFILEOBJECT File)
 {
     struct SIM_REQUEST request = { 0 };
@@ -1320,9 +1329,18 @@ static void Open(WDFFILEOBJECT File)
         Close(File);
     }
     memset(File, 0, sizeof(TTWIND_FILE_CONTEXT)); /* as KMDF does */
+    request.ProcessId = File == A ? 1001 : 1002;
     FileConfig.EvtDeviceFileCreate(Device, &request, File);
     CHECK(request.Completed == 1 && request.Status == STATUS_SUCCESS);
     Quiet();
+}
+
+static void OpenAs(WDFFILEOBJECT File, PCWSTR Name)
+{
+    OpenName.Buffer = (PWSTR)Name;
+    OpenName.Length = (USHORT)(wcslen(Name) * sizeof(WCHAR));
+    Open(File);
+    memset(&OpenName, 0, sizeof(OpenName));
 }
 
 /* Windows sends the close only when no request of the handle is left. */
@@ -2519,6 +2537,94 @@ static void TestReports(void)
     Stop();
 }
 
+static NTSTATUS Telemetry(WDFFILEOBJECT File, TTWIND_TELEMETRY_OUT *Out)
+{
+    return Ioctl(File, IOCTL_TTWIND_TELEMETRY, NULL, 0, Out, sizeof(*Out));
+}
+
+/* A monitor stays open all day, and the card does not notice. */
+static void TestMonitor(void)
+{
+    TTWIND_TELEMETRY_OUT t;
+    TTWIND_DEVICE_INFO_OUT info;
+    TTWIND_LINK_STATUS_OUT link;
+    UINT32 answer, count, id, version;
+    UINT64 va;
+
+    Start(&P150);
+    CHECK(Telemetry(A, &t) == STATUS_SUCCESS);
+    CHECK(t.Flags == 0 && t.ProcessCount == 2);
+    CHECK(t.ProcessIds[0] == 1001 && t.ProcessIds[1] == 1002);
+    CHECK(t.Valid == (1ull << 1 | 1ull << 34 | 1ull << 35));
+    CHECK(t.Values[34] == 0x3FFF && t.Values[33] == 0);
+    Open(M); /* the same program as B, a second time */
+    CHECK(Telemetry(A, &t) == STATUS_SUCCESS && t.ProcessCount == 2);
+    Close(M);
+    Close(A);
+    Close(B);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+
+    count = Card.MessageCount;
+    OpenAs(M, L"\\Monitor");
+    CHECK(Telemetry(M, &t) == STATUS_SUCCESS);
+    CHECK(t.Flags == TTWIND_TELEMETRY_AT_REST && t.ProcessCount == 0);
+    CHECK(t.Values[34] == 0x3FFF);
+    CHECK(Ioctl(M, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                sizeof(info)) == STATUS_SUCCESS && info.SubsystemId == 0x40);
+    CHECK(Ioctl(M, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link, sizeof(link)) ==
+          STATUS_SUCCESS);
+    Advance(60000);
+    CHECK(Card.Power == 0 && Card.MessageCount == count);
+
+    /* It cannot do anything to the card, and does not wake it by trying. */
+    CHECK(SetPower(M, TTWIND_POWER_DEFAULT) == STATUS_ACCESS_DENIED);
+    CHECK(AllocateTlb(M, &id) == STATUS_ACCESS_DENIED);
+    CHECK(ConfigureTlb(M, 0, 0) == STATUS_ACCESS_DENIED);
+    CHECK(MapBar(M, 0, 0, &va) == STATUS_ACCESS_DENIED);
+    CHECK(MapSysmem(M, 0, &va) == STATUS_ACCESS_DENIED);
+    CHECK(ResetDevice(M) == STATUS_ACCESS_DENIED);
+    CHECK(PostReset(M) == STATUS_ACCESS_DENIED);
+    CHECK(Card.Power == 0 && Card.MessageCount == count);
+
+    /* A program comes and goes while it watches. */
+    Open(A);
+    CHECK(Card.Power == 0x7FFE);
+    CHECK(Telemetry(M, &t) == STATUS_SUCCESS && t.Flags == 0);
+    CHECK(t.ProcessCount == 1 && t.ProcessIds[0] == 1001);
+    CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS);
+    Close(A);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+    Close(M);
+    CHECK(Card.Power == 0 && !Rest.Armed);
+
+    /* Only this one name watches. */
+    OpenAs(B, L"\\monitors");
+    CHECK(Card.Power == 0x7FFE);
+
+    /* A table that this driver does not know, and one that leads nowhere. */
+    OpenAs(M, L"\\monitor");
+    version = Card.Csm[(TELEMETRY - CSM) / 4];
+    Card.Csm[(TELEMETRY - CSM) / 4] = 0xFFFFFFFF;
+    CHECK(Telemetry(M, &t) == STATUS_DEVICE_NOT_READY);
+    Card.Csm[(TELEMETRY - CSM) / 4] = version;
+    Card.Csm[(TELEMETRY - CSM) / 4 + 2] = 0xFFFF0001;
+    CHECK(Telemetry(M, &t) == STATUS_SUCCESS || t.Valid == 0xCCCCCCCCCCCCCCCCull);
+    Card.Csm[(TELEMETRY - CSM) / 4 + 2] = 0x00000001;
+
+    /* After a reset it has to open the card again, like everybody. */
+    CHECK(ResetDevice(B) == STATUS_SUCCESS);
+    CHECK(Telemetry(M, &t) == STATUS_DEVICE_REMOVED);
+    OpenAs(M, L"\\monitor");
+    CHECK(Telemetry(M, &t) == STATUS_REINITIALIZATION_NEEDED);
+    Advance(2000);
+    CHECK(PostReset(B) == STATUS_SUCCESS);
+    CHECK(Telemetry(M, &t) == STATUS_SUCCESS);
+    Close(M);
+    Stop();
+}
+
 static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "p150a: start and stop",                          TestStart150 },
     { "p100a: start and stop",                          TestStart100 },
@@ -2557,6 +2663,7 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "card that does not wake up",                     TestDoesNotWake },
     { "window that does not lead to the buffer",        TestBadWindow },
     { "power cable, link and host memory reports",      TestReports },
+    { "a monitor that watches the card",                TestMonitor },
 };
 
 int main(int argc, char **argv)

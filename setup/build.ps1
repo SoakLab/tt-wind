@@ -8,15 +8,16 @@
     Microsoft's packages on nuget.org: about 310 MB, downloaded once, under
     Microsoft's licence terms.
 
-    The result folder holds the driver, the ttwind-info tool and the install
-    scripts. The driver is signed with a certificate made for this build,
+    The result folder holds tt-wind-setup.exe, which installs everything by
+    itself, and also its parts: the driver, the tools and the install scripts. The driver is signed with a certificate made for this build,
     whose private key is deleted right after signing.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File setup\build.ps1
 #>
 param(
     [string]$Out,      # result folder, default build\package
-    [string]$Packages  # downloaded packages, default build\packages
+    [string]$Packages, # downloaded packages, default build\packages
+    [string]$TtSmi     # optional: a folder with tt-smi.exe, to go into the setup program
 )
 $ErrorActionPreference = 'Stop'
 
@@ -121,4 +122,24 @@ try {
 }
 
 Copy-Item "$PSScriptRoot\setup.ps1", "$PSScriptRoot\*.cmd" $Out -Force
-Write-Host "`nDone. The next step is 1_prepare.cmd in $Out" -ForegroundColor Green
+
+# ---- card monitor and setup program ----
+$csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" # part of Windows
+$cs  = '/nologo', '/warnaserror', '/optimize', '/codepage:65001', '/utf8output', '/target:winexe', "/win32icon:$PSScriptRoot\installer\ttwind.ico"
+Invoke-Tool $csc ($cs + "/out:$Out\ttwind-monitor.exe" + "$repo\tools\ttwind-monitor\ttwind-monitor.cs")
+
+Copy-Item "$repo\LICENSE" "$Out\LICENSE.txt" -Force
+$payload = "$obj\payload"
+if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
+New-Item -ItemType Directory $payload | Out-Null
+Copy-Item "$Out\driver", "$Out\driver-sign.cer", "$Out\setup.ps1", "$Out\ttwind-info.exe", "$Out\ttwind-monitor.exe", "$Out\LICENSE.txt" $payload -Recurse
+if ($TtSmi) {
+    if (-not (Test-Path "$TtSmi\tt-smi.exe")) { throw "No tt-smi.exe in $TtSmi" }
+    Copy-Item $TtSmi "$payload\tt-smi" -Recurse
+}
+if (Test-Path "$obj\payload.zip") { Remove-Item "$obj\payload.zip" }
+[IO.Compression.ZipFile]::CreateFromDirectory($payload, "$obj\payload.zip")
+Invoke-Tool $csc ($cs + "/out:$Out\tt-wind-setup.exe" + "/win32manifest:$PSScriptRoot\installer\installer.manifest" + "/resource:$obj\payload.zip,payload.zip" +
+    '/r:System.IO.Compression.dll' + '/r:System.IO.Compression.FileSystem.dll' + "$PSScriptRoot\installer\installer.cs")
+
+Write-Host "`nDone. To install, run tt-wind-setup.exe in $Out" -ForegroundColor Green

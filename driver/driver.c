@@ -8,6 +8,8 @@
  */
 
 #include <initguid.h> /* instantiate GUID_DEVINTERFACE_TTWIND here */
+/* ntifs.h first, for IoGetRequestorProcessId. */
+#include <ntifs.h>
 #include "ttwind.h"
 
 #ifdef ALLOC_PRAGMA
@@ -199,6 +201,8 @@ TtWindEvtDeviceAdd(
  * anything with it. If this fails, the open still succeeds, and the
  * dispatcher refuses what needs the card (Ctx->PowerFailed): the status
  * reports stay available to find out why.
+ *
+ * A handle that only watches leaves the card as it is.
  */
 VOID
 TtWindEvtDeviceFileCreate(
@@ -209,14 +213,22 @@ TtWindEvtDeviceFileCreate(
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
 
+    static const UNICODE_STRING monitor =
+        RTL_CONSTANT_STRING(TTWIND_MONITOR_SUFFIX);
     PTTWIND_FILE_CONTEXT file = TtWindGetFileContext(FileObject);
+    PUNICODE_STRING name = WdfFileObjectGetFileName(FileObject);
+
+    file->Monitor = name != NULL && RtlEqualUnicodeString(name, &monitor, TRUE);
+    file->ProcessId = IoGetRequestorProcessId(WdfRequestWdmGetIrp(Request));
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     file->ResetGeneration = ctx->ResetGeneration;
-    file->PowerFlags = TTWIND_POWER_DEFAULT;
-    file->Listed = TRUE;
-    InsertTailList(&ctx->OpenHandles, &file->OpenEntry);
-    (VOID)TtWindPowerUpdate(ctx, FALSE);
+    if (!file->Monitor) {
+        file->PowerFlags = TTWIND_POWER_DEFAULT;
+        file->Listed = TRUE;
+        InsertTailList(&ctx->OpenHandles, &file->OpenEntry);
+        (VOID)TtWindPowerUpdate(ctx, FALSE);
+    }
     WdfWaitLockRelease(ctx->ArcLock);
 
     WdfRequestComplete(Request, STATUS_SUCCESS);

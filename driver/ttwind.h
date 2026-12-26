@@ -487,11 +487,17 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_DEVICE_CONTEXT, TtWindGetDeviceContext
  * PowerFlags is what this handle asks for (TTWIND_POWER_*), and OpenEntry
  * its place in the device's OpenHandles from create until EvtFileClose;
  * both are guarded by ArcLock.
+ *
+ * Monitor is set for a handle that only watches (TTWIND_MONITOR_SUFFIX). It
+ * is never in OpenHandles. ProcessId says who opened the handle. Neither
+ * changes after create.
  */
 typedef struct _TTWIND_FILE_CONTEXT {
     UINT64     ResetGeneration;
     BOOLEAN    Closed;
     BOOLEAN    Listed;
+    BOOLEAN    Monitor;
+    UINT32     ProcessId;
     UINT32     PowerFlags;
     LIST_ENTRY OpenEntry;
 } TTWIND_FILE_CONTEXT, *PTTWIND_FILE_CONTEXT;
@@ -571,6 +577,8 @@ NTSTATUS TtWindPowerUpdate(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
                            _In_ BOOLEAN RestNow);
 NTSTATUS TtWindIoctlSetPowerState(_In_ WDFDEVICE Device,
                                   _In_ WDFREQUEST Request);
+NTSTATUS TtWindIoctlTelemetry(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
+                              _Out_ size_t *BytesWritten);
 VOID TtWindArcExpectFirmware(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 BOOLEAN TtWindArcBringUp(_In_ WDFDEVICE Device);
 NTSTATUS TtWindArcMsgSendSync(_In_ WDFDEVICE Device,

@@ -10,8 +10,15 @@
     install        installs the driver and asks the card for its status
     coreisolation  turns off Memory Integrity, if it keeps the driver out
     undo           removes the driver and restores the settings changed above
+
+    tt-wind-setup.exe uses two more, from its folder in Program Files:
+
+    setup          prepare, then install, plus the PATH, the Start menu and
+                   "Installed apps". Exit code 3010: restart the PC; the
+                   setup program then goes on by itself after sign-in.
+    remove         undo, and takes those entries away again
 #>
-param([Parameter(Mandatory)][ValidateSet('prepare', 'install', 'coreisolation', 'undo')][string]$Step)
+param([Parameter(Mandatory)][ValidateSet('prepare', 'install', 'coreisolation', 'undo', 'setup', 'remove')][string]$Step)
 $ErrorActionPreference = 'Stop'
 
 $cer     = "$PSScriptRoot\driver-sign.cer"
@@ -21,6 +28,16 @@ $subject = 'CN=tt-wind local test signing'
 $stores  = 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher'
 $hvci    = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
 $korean  = (Get-WinUserLanguageList)[0].LanguageTag -like 'ko*'
+
+# What only the setup program registers.
+$program  = "$PSScriptRoot\tt-wind-setup.exe"
+$appKey   = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tenstorrent tt-wind'
+$envKey   = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$menu     = [Environment]::GetFolderPath('CommonPrograms')
+$links    = "$menu\Tenstorrent 카드 상태.lnk", "$menu\Tenstorrent card monitor.lnk"
+$pathDirs = $PSScriptRoot, "$PSScriptRoot\tt-smi"
+$goOnTask = 'tt-wind setup'
+$script:exitCode = 0
 
 function Say([string]$English, [string]$Korean) {
     if ($script:korean) { $Korean } else { $English }
@@ -62,6 +79,54 @@ function Show-Info([string[]]$Command) {
     $LASTEXITCODE
 }
 
+function Set-SearchPath([string[]]$Add) {
+    # raw, so that entries like %SystemRoot% stay as they are
+    $old = @((Get-Item $envKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' | Where-Object { $_ })
+    $new = @($old | Where-Object { $_.TrimEnd('\') -notin $pathDirs }) + @($Add | Where-Object { $_ })
+    if (($old -join ';') -eq ($new -join ';')) { return }
+    Set-ItemProperty $envKey -Name Path -Value ($new -join ';') -Type ExpandString
+    # Tell open programs, so that new windows see it without signing in again.
+    $api = Add-Type -Name Broadcast -Namespace TtWind -PassThru -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, string l, uint f, uint t, out IntPtr r);'
+    $r = [IntPtr]::Zero
+    [void]$api::SendMessageTimeout([IntPtr]0xffff, 0x1A, [IntPtr]::Zero, 'Environment', 2, 3000, [ref]$r)
+}
+function Register-Program {
+    $version = [regex]::Match((Get-Content "$PSScriptRoot\driver\ttwind.inf" -Raw), 'DriverVer\s*=\s*[^,]+,\s*([\d.]+)').Groups[1].Value
+    $size = [int]((Get-ChildItem $PSScriptRoot -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
+    New-Item $appKey -Force | Out-Null
+    $values = @{
+        DisplayName = 'Tenstorrent driver for Windows (tt-wind, unofficial)'; DisplayVersion = $version; Publisher = 'luxlith'
+        InstallLocation = $PSScriptRoot; DisplayIcon = $program; UninstallString = "`"$program`" /uninstall"
+        URLInfoAbout = 'https://github.com/luxlith/tt-wind'
+    }
+    foreach ($name in $values.Keys) { Set-ItemProperty $appKey -Name $name -Value $values[$name] }
+    foreach ($name in 'NoModify', 'NoRepair') { Set-ItemProperty $appKey -Name $name -Value 1 -Type DWord }
+    Set-ItemProperty $appKey -Name EstimatedSize -Value $size -Type DWord
+    Set-SearchPath ($pathDirs | Where-Object { Test-Path $_ })
+
+    $links | Where-Object { Test-Path $_ } | Remove-Item
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Say $links[1] $links[0]))
+    $link.TargetPath = "$PSScriptRoot\ttwind-monitor.exe"
+    $link.Save()
+}
+function Unregister-Program {
+    Set-SearchPath @()
+    $links | Where-Object { Test-Path $_ } | Remove-Item
+    if (Test-Path $appKey) { Remove-Item $appKey -Recurse }
+    Remove-GoOnTask
+}
+# Starts the setup program once more after the restart, for the administrator who signs in.
+function Add-GoOnTask {
+    Register-ScheduledTask -TaskName $goOnTask -Force `
+        -Action (New-ScheduledTaskAction -Execute $program -Argument '/continue') `
+        -Trigger (New-ScheduledTaskTrigger -AtLogOn) `
+        -Principal (New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-544' -RunLevel Highest) `
+        -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) | Out-Null
+}
+function Remove-GoOnTask {
+    Get-ScheduledTask -TaskName $goOnTask -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
+}
+
 $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw (Say 'Run this as administrator, through the .cmd files.' '관리자 권한이 필요합니다. 같은 폴더의 .cmd 파일로 실행하세요.')
@@ -69,7 +134,12 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 
 Start-Transcript -Path ("$PSScriptRoot\log-{0}-{1}.txt" -f $Step, (Get-Date -Format 'yyyyMMdd-HHmmss')) | Out-Null
 try {
-    if ($Step -eq 'prepare') {
+    if ($Step -eq 'setup') {
+        Remove-GoOnTask
+        Register-Program
+    }
+
+    if ($Step -in 'prepare', 'setup') {
         if (-not (Get-Card)) {
             throw (Say 'No Blackhole card found (VEN_1E52, DEV_B140).' 'Blackhole 카드(VEN_1E52, DEV_B140)가 보이지 않습니다.')
         }
@@ -86,10 +156,14 @@ try {
         }
         foreach ($store in $stores) { Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null }
         Set-TestSigning on
-        Write-Host (Say "`nReady. Restart the PC (Restart, not Shut down), then run 2_install.cmd." "`n준비가 끝났습니다. PC를 '다시 시작'한 뒤 2_install.cmd 를 실행하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.") -ForegroundColor Green
+        if ($Step -eq 'prepare') { Write-Host (Say "`nReady. Restart the PC (Restart, not Shut down), then run 2_install.cmd." "`n준비가 끝났습니다. PC를 '다시 시작'한 뒤 2_install.cmd 를 실행하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.") -ForegroundColor Green }
     }
 
-    if ($Step -eq 'install') {
+    if ($Step -eq 'setup' -and -not (Test-SigningOn)) {
+        Add-GoOnTask
+        Write-Host (Say "`nReady. The installation goes on after a restart." "`n준비가 끝났습니다. 다시 시작하면 이어서 설치합니다.")
+        $script:exitCode = 3010
+    } elseif ($Step -in 'install', 'setup') {
         if (-not (Test-SigningOn)) {
             throw (Say 'Test signing is not active yet. Run 1_prepare.cmd and restart the PC first (Restart, not Shut down).' `
                        "테스트 서명 모드가 아직 적용되지 않았습니다. 1_prepare.cmd 를 실행한 뒤 PC를 '다시 시작'하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.")
@@ -100,8 +174,14 @@ try {
                        '드라이버를 새로 만든 뒤라 아직 신뢰하도록 등록되지 않았습니다. 1_prepare.cmd 를 다시 실행하세요.')
         }
         pnputil /add-driver "$PSScriptRoot\driver\ttwind.inf" /install | Out-Host
-        Write-Host "pnputil exit code: $LASTEXITCODE"
+        $pnputil = $LASTEXITCODE
+        Write-Host "pnputil exit code: $pnputil"
         Start-Sleep -Seconds 5
+        if ($pnputil -eq 3010) {
+            Write-Warning (Say 'A program still used the card. The new driver starts after a restart of the PC.' `
+                               '카드를 쓰는 프로그램이 있어서, 새 드라이버는 PC를 다시 시작한 뒤에 올라옵니다.')
+            $script:exitCode = 3010
+        }
         $card = Get-Card
         $card | Format-List FriendlyName, Status, Problem, InstanceId | Out-Host
         if ($card -and $card.Status -eq 'OK') {
@@ -112,7 +192,8 @@ try {
             } else {
                 Write-Host (Say "`nThe driver is installed and the card answers." "`n드라이버가 설치되었고 카드도 정상으로 응답합니다.") -ForegroundColor Green
             }
-        } else {
+        } elseif ($pnputil -ne 3010) {
+            $script:exitCode = 1
             Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 20 -ErrorAction SilentlyContinue |
                 Where-Object { $_.Message -match 'ttwind' } | Format-List TimeCreated, Id, Message | Out-Host
             Write-Warning (Say 'The driver did not load. If the messages above name ttwind.sys, Memory Integrity may be blocking it: see 3_core_isolation_off.cmd.' `
@@ -130,7 +211,7 @@ try {
                         "`n메모리 무결성을 껐습니다. PC를 '다시 시작'한 뒤 2_install.cmd 를 다시 실행하세요. '시스템 종료'로 껐다 켜면 적용되지 않습니다.") -ForegroundColor Green
     }
 
-    if ($Step -eq 'undo') {
+    if ($Step -in 'undo', 'remove') {
         foreach ($driver in (Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -match '\\ttwind\.inf_' })) {
             pnputil /delete-driver $driver.Driver /uninstall /force | Out-Host
         }
@@ -148,10 +229,13 @@ try {
             Write-Warning (Say 'state.json is missing, so test signing and Memory Integrity were left as they are.' `
                                '처음 상태를 적어 둔 state.json 이 없어 테스트 서명과 메모리 무결성은 그대로 두었습니다.')
         }
+        if ($Step -eq 'remove') { Unregister-Program }
         Write-Host (Say "`nRemoved. Restart the PC to finish." "`n되돌렸습니다. PC를 다시 시작하면 모두 적용됩니다.") -ForegroundColor Green
     }
 } catch {
     Write-Host (Say "`nStopped: $_" "`n중단됨: $_") -ForegroundColor Red
+    $script:exitCode = 1
 } finally {
     Stop-Transcript | Out-Null
 }
+if ($Step -in 'setup', 'remove') { exit $script:exitCode }

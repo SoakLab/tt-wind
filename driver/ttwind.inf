@@ -6,12 +6,13 @@
 ;
 ; Changed in the p150 fork, 2026-12-25: names each board, and names the
 ; driver's provider as a community project instead of Tenstorrent.
+; 2026-12-26: Device Manager lists the card under "Neural processors".
 ;
 
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = System
-ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Class       = ComputeAccelerator
+ClassGuid   = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
 Provider    = %ProviderName%
 CatalogFile = ttwind.cat
 DriverVer   = ; stamped by stampinf at build time
@@ -27,10 +28,10 @@ DefaultDestDir = 13 ; driver store
 ttwind.sys = 1
 
 [Manufacturer]
-%ManufacturerName% = Standard,NT$ARCH$.10.0...16299
+%ManufacturerName% = Standard,NT$ARCH$.10.0...18362
 
-; DIRID 13 (run from driver store) requires Windows 10 1709 or later.
-[Standard.NT$ARCH$.10.0...16299]
+; The ComputeAccelerator class came with Windows 10 1903.
+[Standard.NT$ARCH$.10.0...18362]
 %TTWind.P100A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00431E52
 %TTWind.P150A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00401E52
 %TTWind.P150B.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00411E52
@@ -41,6 +42,15 @@ CopyFiles = TTWind_CopyFiles
 
 [TTWind_CopyFiles]
 ttwind.sys
+
+; The class lets only SYSTEM open its devices. Programs open this card
+; without administrator rights, so it gets the access rights that it had in
+; the System class.
+[TTWind_Device.NT.HW]
+AddReg = TTWind_Security
+
+[TTWind_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;WD)(A;;GRGX;;;RC)"
 
 [TTWind_Device.NT.Services]
 AddService = ttwind, %SPSVCINST_ASSOCSERVICE%, TTWind_Service_Inst
