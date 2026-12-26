@@ -132,10 +132,12 @@ sealed class Setup
         if (CM_Get_Device_ID_List_SizeW(out length, "PCI", 0x101) != 0) return null;   // of this bus, present
         var buffer = new char[length];
         if (CM_Get_Device_ID_ListW("PCI", buffer, length, 0x101) != 0) return null;
-        string id = new string(buffer).Split('\0').FirstOrDefault(x => x.StartsWith(@"PCI\VEN_1E52&DEV_B140", StringComparison.OrdinalIgnoreCase));
-        if (id == null) return null;
-        string board = Regex.Match(id, "SUBSYS_(....)").Groups[1].Value;
-        return "Blackhole" + (board == "0040" ? " p150a" : board == "0041" ? " p150b" : board == "0043" ? " p100a" : "");
+        var boards = new string(buffer).Split('\0')
+            .Where(x => x.StartsWith(@"PCI\VEN_1E52&DEV_B140", StringComparison.OrdinalIgnoreCase))
+            .Select(x => Regex.Match(x, "SUBSYS_(....)", RegexOptions.IgnoreCase).Groups[1].Value)
+            .GroupBy(x => x == "0040" ? " p150a" : x == "0041" ? " p150b" : x == "0043" ? " p100a" : "")
+            .Select(x => "Blackhole" + x.Key + (x.Count() > 1 ? " \u00d7 " + x.Count() : ""));
+        return boards.Any() ? string.Join(", ", boards) : null;
     }
 
     static bool TestSigning()

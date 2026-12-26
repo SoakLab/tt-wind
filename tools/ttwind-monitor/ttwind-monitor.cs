@@ -146,13 +146,21 @@ sealed class MonitorForm : Form
         new Metric { Name = Words.Of("Chip current"), Unit = "A", Tag = Tags.ChipCurrent, LimitTag = Tags.CurrentLimit, Top = 250, LimitIsLine = true, LimitText = "limit {0:0} {1}" },
     };
 
-    readonly List<Sample> history = new List<Sample>();   // one a second, null while there is no card
     readonly bool demo;
     readonly Thread reader;
     volatile bool closing;
     int selected;
     Point? mouse;
-    string problem = Words.Of("Looking for the card...");
+
+    sealed class Reading { public string Path, Trouble; public Sample Sample; }
+    sealed class CardView { public string Path, Problem; public readonly List<Sample> History = new List<Sample>(); }   // one a second, null: no answer
+    static readonly string[] DemoPaths = { "demo1", "demo2", "demo3" };
+    static readonly List<Sample> None = new List<Sample>();
+    List<CardView> cards = new List<CardView>();
+    int current;                                             // the card that is shown
+    string nothing = Words.Of("Looking for the card...");    // while there is none
+    List<Sample> history { get { return cards.Count > 0 ? cards[current].History : None; } }
+    string problem { get { return cards.Count > 0 ? cards[current].Problem : nothing; } }
     bool dark;
     Color surface, page, ink, secondInk, grid, axis, series, hover;
     Font small, normal, title, big;
@@ -213,52 +221,62 @@ sealed class MonitorForm : Form
     // while. The window must not wait for it.
     void ReadLoop()
     {
-        Card card = null;
-        int tick = 0;
-        while (!closing)
+        var open = new Dictionary<string, Card>();
+        bool tooOld = false;
+        for (int tick = 0; !closing && !tooOld; tick++)   // too old: every try would wake the card
         {
-            Sample sample = null;
-            string trouble = null;
-            bool tooOld = false;
-            try
+            var news = new List<Reading>();
+            foreach (string path in demo ? DemoPaths : Card.Paths())
             {
-                if (demo) sample = Made(tick++);
-                else
+                var r = new Reading { Path = path };
+                news.Add(r);
+                Card card;
+                open.TryGetValue(path, out card);
+                try
                 {
-                    if (card == null)
+                    if (demo) r.Sample = Made(tick, news.Count - 1);
+                    else
                     {
-                        string path = Card.Paths().FirstOrDefault();
-                        if (path == null) trouble = Words.Of("No Tenstorrent card with the tt-wind driver was found.");
-                        else card = new Card(path);
+                        if (card == null) open[path] = card = new Card(path);
+                        r.Sample = card.Read();
                     }
-                    if (card != null) sample = card.Read();
+                }
+                catch (Exception e)
+                {
+                    if (!(e is System.ComponentModel.Win32Exception || e is NotSupportedException)) throw;
+                    r.Trouble = e is NotSupportedException ? e.Message : Words.Of("The card does not answer: {0}", e.Message);
+                    tooOld |= e is NotSupportedException;
+                    if (card != null) { card.Dispose(); open.Remove(path); }   // after a reset it has to be opened again
                 }
             }
-            catch (Exception e)
-            {
-                if (!(e is System.ComponentModel.Win32Exception || e is NotSupportedException)) throw;
-                trouble = e is NotSupportedException ? e.Message : Words.Of("The card does not answer: {0}", e.Message);
-                tooOld = e is NotSupportedException;
-                if (card != null) { card.Dispose(); card = null; }   // after a reset it has to be opened again
-            }
-            try { BeginInvoke((Action)(() => Add(sample, trouble))); }
+            foreach (string gone in open.Keys.Where(x => news.All(r => r.Path != x)).ToArray()) { open[gone].Dispose(); open.Remove(gone); }
+            try { BeginInvoke((Action)(() => Add(news))); }
             catch (InvalidOperationException) { break; }              // the window has gone
-            if (tooOld) break;   // every try would wake the card
-            Thread.Sleep(1000);
+            if (!tooOld) Thread.Sleep(1000);
         }
-        if (card != null) card.Dispose();
+        foreach (var card in open.Values) card.Dispose();
     }
 
-    void Add(Sample s, string trouble)
+    // Each card keeps its own graphs. A card that goes takes them with it.
+    void Add(List<Reading> news)
     {
-        history.Add(s);
-        if (history.Count > Seconds + 1) history.RemoveAt(0);
-        problem = trouble;
+        string shown = cards.Count > 0 ? cards[current].Path : null;
+        cards = news.OrderBy(r => r.Path, StringComparer.OrdinalIgnoreCase).Select(r =>
+        {
+            var c = cards.FirstOrDefault(x => x.Path == r.Path) ?? new CardView { Path = r.Path };
+            c.History.Add(r.Sample);
+            if (c.History.Count > Seconds + 1) c.History.RemoveAt(0);
+            c.Problem = r.Trouble;
+            return c;
+        }).ToList();
+        current = Math.Max(0, cards.FindIndex(x => x.Path == shown));
+        nothing = Words.Of("No Tenstorrent card with the tt-wind driver was found.");
         Invalidate();
     }
 
-    static Sample Made(int t)
+    static Sample Made(int t, int card)
     {
+        t += card * 11;
         bool busy = t % 40 > 14;
         double wave = Math.Sin(t * 0.9) * 0.5 + Math.Sin(t * 0.37) * 0.5;
         var s = new Sample { AtRest = !busy, Board = "Blackhole p150a", Link = "PCIe Gen4 x4" };
@@ -347,7 +365,8 @@ sealed class MonitorForm : Form
         int left = S(SideWidth + 28), right = ClientSize.Width - S(24);
         var metric = Metrics[selected];
         Write(g, metric.Name, title, ink, left - S(4), S(12));
-        Write(g, now == null ? "" : "Tenstorrent " + now.Board, normal, secondInk, right, S(28), StringAlignment.Far);
+        Write(g, now == null ? "" : "Tenstorrent " + now.Board, normal, secondInk, cards.Count > 1 ? Tab(0).X - S(8) : right, S(28), StringAlignment.Far);
+        if (cards.Count > 1) Tabs(g);
 
         var plot = Plot();
         double top = AxisTop(metric);
@@ -374,6 +393,26 @@ sealed class MonitorForm : Form
 
         Hover(g, plot, metric, top);
         if (now != null) Details(g, now, left, plot.Bottom + S(36), right);
+    }
+
+    // With more than one card: a numbered field for each, eight at most at a time.
+    const int MostTabs = 8;
+    int FirstTab { get { return Math.Max(0, Math.Min(current - MostTabs / 2, cards.Count - MostTabs)); } }
+    int TabCount { get { return Math.Min(cards.Count, MostTabs); } }
+    Rectangle Tab(int i) { return new Rectangle(ClientSize.Width - S(24) - (TabCount - i) * S(30) + S(4), S(25), S(26), S(26)); }
+
+    void Tabs(Graphics g)
+    {
+        for (int i = 0; i < TabCount; i++)
+        {
+            var r = Tab(i);
+            bool on = FirstTab + i == current;
+            using (var b = new SolidBrush(on ? series : mouse != null && r.Contains(mouse.Value) ? hover : surface)) g.FillRectangle(b, r);
+            using (var p = new Pen(on ? series : axis)) g.DrawRectangle(p, r);
+            using (var b = new SolidBrush(on ? (dark ? page : surface) : ink))
+            using (var f = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                g.DrawString((FirstTab + i + 1).ToString(), small, b, r, f);
+        }
     }
 
     Rectangle Row(int i) { return new Rectangle(S(8), S(12) + i * S(RowHeight), S(SideWidth), S(RowHeight - 4)); }
@@ -460,13 +499,17 @@ sealed class MonitorForm : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         for (int i = 0; i < Metrics.Length; i++) if (Row(i).Contains(e.Location)) selected = i;
+        for (int i = 0, first = FirstTab; cards.Count > 1 && i < TabCount; i++)
+            if (Tab(i).Contains(e.Location)) { current = first + i; break; }
         Invalidate();
         base.OnMouseDown(e);
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys key)
     {
         int step = key == Keys.Down ? 1 : key == Keys.Up ? -1 : 0;
-        if (step == 0) return base.ProcessCmdKey(ref msg, key);
+        int turn = key == Keys.Right ? 1 : key == Keys.Left ? -1 : 0;
+        if (step == 0 && turn == 0) return base.ProcessCmdKey(ref msg, key);
+        if (cards.Count > 0) current = (current + turn + cards.Count) % cards.Count;
         selected = (selected + step + Metrics.Length) % Metrics.Length;
         Invalidate();
         return true;
@@ -483,11 +526,12 @@ sealed class MonitorForm : Form
         using (var form = new MonitorForm(demo, metric))
         {
             if (shot < 0) { Application.Run(form); return 0; }
-            if (demo) for (int i = 0; i < Seconds; i++) form.history.Add(Made(i));
+            if (demo)
+                for (int i = 0; i < Seconds; i++) form.Add(DemoPaths.Select((x, n) => new Reading { Path = x, Sample = Made(i, n) }).ToList());
             else
                 using (var card = new Card(Card.Paths().First()))
-                    for (int i = 0; i < 10; i++) { form.history.Add(card.Read()); Thread.Sleep(200); }
-            form.problem = null;
+                    for (int i = 0; i < 10; i++) { form.Add(new List<Reading> { new Reading { Path = "card", Sample = card.Read() } }); Thread.Sleep(200); }
+            if (demo) form.current = 1;
             if (demo) form.mouse = new Point(form.Plot().X + form.Plot().Width * 3 / 5, form.Plot().Y + 50);
             using (var picture = new Bitmap(form.ClientSize.Width, form.ClientSize.Height))
             {

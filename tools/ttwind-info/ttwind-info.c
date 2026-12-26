@@ -234,22 +234,42 @@ static wchar_t *get_interface_list(void)
     }
 }
 
-/* Open the first present tt-wind device, or INVALID_HANDLE_VALUE. */
-static HANDLE open_first_device(void)
+/* Which card the commands are for: card=<n>, counted from 1. */
+static unsigned g_card = 1;
+
+/* That card's entry in the list, or NULL. */
+static wchar_t *pick_interface(wchar_t *list)
+{
+    unsigned i;
+
+    for (i = 1; *list != L'\0'; i++, list += wcslen(list) + 1) {
+        if (i == g_card)
+            return list;
+    }
+    return NULL;
+}
+
+/* Open the chosen tt-wind device, or INVALID_HANDLE_VALUE. */
+static HANDLE open_device(void)
 {
     wchar_t *list = get_interface_list();
+    wchar_t *path;
     HANDLE h = INVALID_HANDLE_VALUE;
 
     if (list == NULL)
         return INVALID_HANDLE_VALUE;
-    if (*list == L'\0') {
-        fprintf(stderr, "No tt-wind devices found.\n");
+    path = pick_interface(list);
+    if (path == NULL) {
+        if (*list == L'\0')
+            fprintf(stderr, "No tt-wind devices found.\n");
+        else
+            fprintf(stderr, "There is no card %u.\n", g_card);
         free(list);
         return INVALID_HANDLE_VALUE;
     }
 
-    printf("Using device: %ls\n", list);
-    h = CreateFileW(list, GENERIC_READ | GENERIC_WRITE,
+    printf("Using device: %ls\n", path);
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                     OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE)
@@ -294,7 +314,7 @@ static int cmd_bar0read(const char *offset_arg)
         return 2;
     }
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -364,7 +384,7 @@ static int cmd_tlbread(const char *x_arg, const char *y_arg,
         return 2;
     }
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -513,7 +533,7 @@ static int cmd_tlbreadx(int argc, char **argv)
         return 2;
     }
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -623,7 +643,7 @@ static int cmd_arcmsg(int argc, char **argv)
         msg_in.Message[i] = (unsigned int)word;
     }
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -718,7 +738,7 @@ static int cmd_arcstatus(void)
     int failed;
     int rc = 2;
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -773,7 +793,7 @@ static int cmd_reset(void)
     HANDLE h;
     int rc = 2;
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -905,7 +925,7 @@ static int cmd_sysmem(void)
     HANDLE h;
     int rc = 2;
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -992,7 +1012,7 @@ static int cmd_sysmemtest(void)
     memset(&tmap_out, 0, sizeof(tmap_out));
     memset(&alloc_out, 0, sizeof(alloc_out));
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -1269,7 +1289,7 @@ static int cmd_bench(void)
         return 2;
     }
 
-    h = open_first_device();
+    h = open_device();
     if (h == INVALID_HANDLE_VALUE)
         return 2;
 
@@ -1373,6 +1393,7 @@ static void print_value(const TTWIND_TELEMETRY_OUT *t, unsigned tag,
 static int cmd_status(void)
 {
     wchar_t *list = get_interface_list();
+    wchar_t *card;
     wchar_t path[512];
     TTWIND_TELEMETRY_OUT t;
     DWORD returned;
@@ -1381,12 +1402,13 @@ static int cmd_status(void)
 
     if (list == NULL)
         return 2;
-    if (*list == L'\0') {
-        fprintf(stderr, "No tt-wind devices found.\n");
+    card = pick_interface(list);
+    if (card == NULL) {
+        fprintf(stderr, *list == L'\0' ? "No tt-wind devices found.\n" : "There is no such card.\n");
         free(list);
         return 1;
     }
-    swprintf(path, ARRAYSIZE(path), L"%ls%ls", list, TTWIND_MONITOR_SUFFIX);
+    swprintf(path, ARRAYSIZE(path), L"%ls%ls", card, TTWIND_MONITOR_SUFFIX);
     free(list);
     h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -1433,7 +1455,9 @@ static int usage(void)
             "       ttwind-info sysmem                query host sysmem buffer\n"
             "       ttwind-info sysmemtest            sysmem write + NOC-readback test\n"
             "       ttwind-info bench                 measure the way into the card's memory\n"
-            "       ttwind-info reset                 reset the device\n");
+            "       ttwind-info reset                 reset the device\n"
+            "With more than one card, card=<n> before the command chooses the one it is for\n"
+            "(ttwind-info card=2 status); without it, that is the first.\n");
     return 2;
 }
 
@@ -1443,6 +1467,15 @@ int main(int argc, char **argv)
     wchar_t *p;
     unsigned found = 0, failed = 0;
 
+    if (argc >= 2 && strncmp(argv[1], "card=", 5) == 0) {
+        unsigned __int64 n;
+
+        if (parse_u64(argv[1] + 5, &n) || n == 0 || n > 1000 || argc == 2)
+            return usage();
+        g_card = (unsigned)n;
+        argc--;
+        argv++;
+    }
     if (argc >= 2) {
         if (strcmp(argv[1], "bar0read") == 0 && argc == 3)
             return cmd_bar0read(argv[2]);

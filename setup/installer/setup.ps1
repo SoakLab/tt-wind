@@ -59,6 +59,12 @@ function Get-Hvci {
     (Get-ItemProperty $hvci -ErrorAction SilentlyContinue).Enabled
 }
 # Remembers the original settings once, for the removal.
+function Add-Certificate([string]$File, [string]$Store) {
+    $open = New-Object Security.Cryptography.X509Certificates.X509Store $Store, 'LocalMachine'
+    $open.Open('ReadWrite')
+    try { $open.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 $File)) } finally { $open.Close() }
+}
+
 function Save-State {
     if (-not (Test-Path $state)) {
         $was = if (Test-Path $oldState) { Get-Content $oldState -Raw -Encoding UTF8 | ConvertFrom-Json }
@@ -203,7 +209,9 @@ try {
         } catch {
             Write-Warning (Say "No restore point was made: $_" "복원 지점은 만들지 못했습니다: $_")
         }
-        foreach ($store in $stores) { Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null }
+        # Not Import-Certificate: it is refused (access denied) while Windows has no TrustedPublisher store
+        # yet, as on a new Windows 11 26H2. Opening the store for writing creates it.
+        foreach ($store in $stores) { Add-Certificate $cer (Split-Path $store -Leaf) }
         Set-TestSigning on
     }
 
@@ -223,10 +231,12 @@ try {
             $script:exitCode = 3010
         }
         Show-Progress 3
-        $card = Get-Card
-        $card | Format-List FriendlyName, Status, Problem, InstanceId | Out-Host
-        if ($card -and $card.Status -eq 'OK') {
-            $codes = @(Show-Info) + (Show-Info 'arcstatus') + (Show-Info 'sysmem')
+        $cards = @(Get-Card)
+        $cards | Format-List FriendlyName, Status, Problem, InstanceId | Out-Host
+        $working = @($cards | Where-Object Status -eq 'OK')
+        if ($cards -and $working.Count -eq $cards.Count) {
+            $codes = @(Show-Info)
+            foreach ($n in 1..$cards.Count) { $codes += (Show-Info "card=$n", 'arcstatus'), (Show-Info "card=$n", 'sysmem') }
             if ($codes | Where-Object { $_ -ne 0 }) {
                 if ($script:exitCode -eq 0) { $script:exitCode = 2 }
                 Write-Warning (Say 'The driver loaded, but the card did not answer as expected. See the exit codes above.' `
