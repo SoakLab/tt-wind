@@ -58,13 +58,13 @@ function Test-SigningSet { [bool](bcdedit /enum '{current}' | Select-String '^te
 function Get-Hvci {
     (Get-ItemProperty $hvci -ErrorAction SilentlyContinue).Enabled
 }
-# Remembers the original settings once, for the removal.
 function Add-Certificate([string]$File, [string]$Store) {
     $open = New-Object Security.Cryptography.X509Certificates.X509Store $Store, 'LocalMachine'
     $open.Open('ReadWrite')
     try { $open.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 $File)) } finally { $open.Close() }
 }
 
+# Remembers the original settings once, for the removal.
 function Save-State {
     if (-not (Test-Path $state)) {
         $was = if (Test-Path $oldState) { Get-Content $oldState -Raw -Encoding UTF8 | ConvertFrom-Json }
