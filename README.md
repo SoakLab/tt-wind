@@ -118,11 +118,11 @@ calculating for a killed program. 100.4.4.0 never stops them. On the p150a, a pr
 times in the middle of a calculation; each time the card rested (113 to 114 W) and then calculated again
 with the right result. 100.4.5.0 and 100.4.7.0 passed the same test, 100.4.5.0 with the card monitor open; the card also rests
 while only the monitor is open. Large matrix multiplications with ttnn, checked against the PC, ran at up to
-300 W, and 5.4 GB written behind the first 24 GB of the card's memory came back without an error.
+300 W. 32.2 GB, nearly all of the card's memory, was filled and then read back without an error (firmware 19.18).
 
 262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed.
 Some of them need no card. The others covered memory windows, all DRAM channels, host memory, the
-firmware, the clock, and small programs on the RISC-V cores. Tests that reset the card or change its
+firmware, the clock, and small programs on the RISC-V cores. The result was the same with firmware 18.10 and 19.18. Tests that reset the card or change its
 power limit were left out, and 45 were skipped, many of them because they are for other cards. The 14
 tests of memory windows only ran with a version check in the test switched off, because tt-umd reports
 the driver version as 0.0.0 on Windows.
