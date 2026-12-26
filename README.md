@@ -5,8 +5,8 @@ Windows driver for Tenstorrent Blackhole PCIe cards. This is a fork of
 p100 and p150 boards. It is a community project, not made or supported by Tenstorrent.
 
 > **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). It also worked after
-> the PC slept (S3), tried once while no program used the card. This version has not run on a p100, p150b or p300; the p100a and
-> the p300 were only simulated.
+> the PC slept (S3): four times for some seconds, three of them in the middle of a calculation. This version
+> has not run on a p100, p150b or p300; the p100a and the p300 were only simulated.
 
 [한국어 안내](#한국어-안내)
 
@@ -139,6 +139,9 @@ the driver version as 0.0.0 on Windows.
 - Reset the card, or shut the PC down and start it again, when you change from a tt-metal made before
   firmware 19.12 to a newer one or back. Each closes other ways into the card's memory, and they stay closed
   until then. Without it, results are wrong.
+- A calculation does not survive the sleep of the PC: the card loses its power and everything in its memory. With the
+  [tt-metal for this driver](https://github.com/luxlith/tt-metal/tree/p150-windows) the program then ends with an
+  error; other programs may wait for ever and have to be ended. After that the card can be used again at once.
 - `ttwind-info arcmsg` passes any message on to the firmware, except a reset. Send only those whose meaning you know.
 - The driver alone does not run models. That also takes Windows ports of tt-umd and tt-metal, both by the
   original author: [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) with the changes that go with
@@ -220,8 +223,8 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 [원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 모두 쓰게 했습니다.
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
-> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. 카드를 쓰는 프로그램이
-> 없을 때 PC를 절전(S3)했다가 깨우는 것도 한 번 해 보았고, 그 뒤의 계산도 맞았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
+> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. PC를 절전(S3)했다가
+> 깨우는 것도 몇 초에서 20초쯤씩 네 번 해 보았고(세 번은 계산하는 도중), 그 뒤의 계산도 맞았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
 
 **p150a에서 확인한 결과**
 
@@ -280,6 +283,9 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
   길게는 40초쯤 기다립니다. p300에서는 항상 거절합니다.
 - 펌웨어 19.12보다 먼저 나온 tt-metal과 그 뒤에 나온 tt-metal을 바꿔 쓸 때는 카드를 다시 시작하거나 PC를 껐다
   켜세요. 둘은 카드 메모리로 가는 통로를 서로 다르게 닫아 두고, 그것이 그때까지 남아서 계산 결과가 틀립니다.
+- 계산하는 도중에 PC가 절전에 들어가면 그 계산은 이어지지 않습니다. 카드의 전원이 끊겨 메모리 내용이 사라지기 때문입니다.
+  [이 드라이버용 tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)을 쓰는 프로그램은 오류를 내고 끝나고, 다른
+  프로그램은 끝없이 기다릴 수 있어 직접 끝내야 합니다. 그 뒤 카드는 바로 다시 쓸 수 있습니다.
 - `ttwind-info arcmsg`는 카드 재시작을 뺀 모든 메시지를 펌웨어에 그대로 전합니다. 뜻을 아는 것만 보내세요.
 - 드라이버만으로 AI 모델이 돌지는 않습니다. 원본 제작자의 윈도우용 tt-umd와 tt-metal도 필요합니다.
 
