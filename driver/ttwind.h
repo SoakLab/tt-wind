@@ -243,6 +243,14 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     PUCHAR KernelTlb;
 
     /*
+     * The columns of compute cores whose clock the driver itself has
+     * switched off (arc.c TtWindCoresOff), 0 while they all run. Any
+     * access to one of these cores but to its NOC registers would hang.
+     * Guarded by ArcLock.
+     */
+    UINT32 RestingColumns;
+
+    /*
      * ArcLock serializes ALL use of the ARC mailbox and of the kernel
      * TLB window (every kernel NOC access reprograms the window). Taken
      * at PASSIVE_LEVEL only. Lock order: ArcLock first, then StateLock;

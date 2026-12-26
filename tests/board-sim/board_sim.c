@@ -70,6 +70,8 @@ int SimVerbose;
 #define CSM_SIZE      0x80000u
 #define QUEUE_CONTROL 0x1002EE20u
 #define QUEUE         0x1002F000u
+#define TELEMETRY     0x10030000u /* version, count, tags      */
+#define TELEMETRY_AT  0x10030400u /* the values                */
 #define STRIDED       (210 * 3) /* words before the strided registers */
 
 typedef struct {
@@ -84,11 +86,14 @@ typedef struct {
     BOOLEAN BadWindow;   /* the window leads somewhere else in host memory */
     BOOLEAN CableFault;
     BOOLEAN OtherOrder;  /* Windows lists the BARs in another order       */
+    UINT32  LostColumns; /* broken columns of compute cores               */
+    BOOLEAN NoTranslate; /* the NOC does not translate coordinates        */
+    UINT32  Telemetry;   /* version of the table; 0 = 1.0.0               */
 } BOARD;
 
 /*                          x       subsys n  queue  ready  answer                        */
 static const BOARD P150 = { P150_X, 0x40,  4, 0,     0,     50 };
-static const BOARD P100 = { P100_X, 0x43,  4, 0,     0,     50 };
+static const BOARD P100 = { P100_X, 0x43,  4, 0,     0,     50, .LostColumns = 2 };
 
 /* --- Card ------------------------------------------------------------------ */
 
@@ -120,6 +125,10 @@ static struct {
     BOOLEAN OldFirmware;      /* before 18.12: no message 0x21           */
     BOOLEAN Busy;             /* 0x52 came, and no 0x54 since            */
     UINT32  Power;            /* flags of the last 0x21                  */
+    struct { UINT32 Niu, Reset; } Cores[14][10];
+    UINT64  CoresStoppedAt;   /* the last of them                        */
+    UINT32  CoreWrites;
+    BOOLEAN CoreStuck;        /* one core keeps its clock off            */
 
     UINT32  Reads;            /* BAR accesses                              */
     UINT32  Accesses;
@@ -205,6 +214,8 @@ static void ConfigByWindows(void)
 /* Everything on the chip is lost: power-on, or a reset. */
 static void ChipReset(void)
 {
+    UINT32 x, y;
+
     ConfigDefaults();
     memset(Card.Tlb, 0x5A, sizeof(Card.Tlb)); /* unknown contents */
     memset(Card.Iatu, 0, sizeof(Card.Iatu));
@@ -213,6 +224,35 @@ static void ChipReset(void)
     Card.Csm[(QUEUE_CONTROL - CSM) / 4 + 1] = Card.Board.Entries;
     Card.Working = FALSE;
     Card.TimerTarget = 0;
+    Card.Csm[(TELEMETRY - CSM) / 4] =
+        Card.Board.Telemetry ? Card.Board.Telemetry : 0x10000;
+    Card.Csm[(TELEMETRY - CSM) / 4 + 1] = 3;
+    Card.Csm[(TELEMETRY - CSM) / 4 + 2] = 0x00000001;
+    Card.Csm[(TELEMETRY - CSM) / 4 + 3] = 0x00070022; /* tag 34, value 7 */
+    Card.Csm[(TELEMETRY - CSM) / 4 + 4] = 0x00020023;
+    Card.Csm[(TELEMETRY_AT - CSM) / 4 + 7] =
+        Card.Board.LostColumns ? 0x3FFF & ~0x208u : 0x3FFF;
+    for (x = 0; x < 14; x++) {
+        for (y = 0; y < 10; y++) {
+            Card.Cores[x][y].Niu =
+                (Card.Board.NoTranslate ? 0x2001u : 0x6001u) |
+                (x >= 14 - Card.Board.LostColumns ? 0x1000u : 0);
+            Card.Cores[x][y].Reset = 0;
+        }
+    }
+}
+
+/* Compute cores that have their clock. */
+static UINT32 CoresRunning(void)
+{
+    UINT32 x, y, n = 0;
+
+    for (x = 0; x < 14; x++) {
+        for (y = 0; y < 10; y++) {
+            n += !(Card.Cores[x][y].Niu & 0x1000);
+        }
+    }
+    return n;
 }
 
 static BOOLEAN OffBus(void)
@@ -398,6 +438,10 @@ static void ArcRegister(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
         *Value = Card.Board.CableFault ? 2u : 0u;
     } else if (!Write && Offset == 0x3042C) {
         *Value = QUEUE_CONTROL;
+    } else if (!Write && Offset == 0x30430) {
+        *Value = TELEMETRY_AT;
+    } else if (!Write && Offset == 0x30434) {
+        *Value = TELEMETRY;
     } else if (Write && Offset == 0xB0000) {
         RunFirmware(TRUE); /* MSI FIFO */
     } else if (Write && Offset == 0x30100 && *Value == 1u << 16) {
@@ -436,6 +480,49 @@ static void HostAccess(UINT64 Address, BOOLEAN Write, UINT32 *Value)
     Undocumented("host address", Address, Write);
 }
 
+/*
+ * A compute core. Without a clock only its NOC registers answer. The rules
+ * are those of the card's own firmware (bh_power.c, noc_init.c): first the
+ * processors stop, 100 us later the clock; never touch a broken column.
+ */
+static void CoreAccess(UINT32 X, UINT32 Y, UINT64 Address, BOOLEAN Write,
+                       UINT32 *Value)
+{
+    UINT32 column = X < 8 ? X - 1 : X - 3;
+    BOOLEAN off;
+
+    CHECK(column < 14 - Card.Board.LostColumns);
+    off = (Card.Cores[column][Y - 2].Niu >> 12) & 1;
+    if (Address == 0xFFB20100) {
+        UINT32 *niu = &Card.Cores[column][Y - 2].Niu;
+
+        if (!Write) {
+            *Value = *niu;
+            return;
+        }
+        Card.CoreWrites++;
+        CHECK((*Value & ~0x1000u) == (*niu & ~0x1000u));
+        if ((*Value & 0x1000) && !off) {
+            CHECK(CardViews == 0);
+            CHECK(Card.Cores[column][Y - 2].Reset == 0x47800);
+            CHECK(Card.Now >= Card.CoresStoppedAt + 1000);
+        }
+        if (!(Card.CoreStuck && column == 13 && Y == 11)) {
+            *niu = *Value;
+        }
+    } else if (Address == 0xFFB121B0 && !off) {
+        if (Write) {
+            Card.CoreWrites++;
+            Card.Cores[column][Y - 2].Reset = *Value;
+            Card.CoresStoppedAt = Card.Now;
+        } else {
+            *Value = Card.Cores[column][Y - 2].Reset;
+        }
+    } else {
+        Undocumented("core address", Address, Write);
+    }
+}
+
 /* An access through TLB window 201, the one reserved for the kernel. */
 static void WindowAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
 {
@@ -471,6 +558,9 @@ static void WindowAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
         }
     } else if (x == Card.Board.X && y == 0 && (address >> 58) == 4) {
         HostAccess(address & ((1ull << 58) - 1), Write, Value);
+    } else if (y >= 2 && y <= 11 &&
+               ((x >= 1 && x <= 7) || (x >= 10 && x <= 16))) {
+        CoreAccess(x, y, address, Write, Value);
     } else {
         printf("    tile (%u, %u): ", x, y);
         Undocumented("NOC address", address, Write);
@@ -1204,6 +1294,8 @@ static void PowerOff(void)
     Quiet();
     CHECK(!Timer.Armed && !Rest.Armed && CardViews == 0);
     CHECK(OffBus() || (Config16(COMMAND) & 4) == 0);
+    CHECK(OffBus() || Card.Hung || Card.CoreStuck ||
+          CoresRunning() == 140 - 10 * Card.Board.LostColumns);
 }
 
 static void PowerDown(void)
@@ -2188,6 +2280,7 @@ static void TestRest(void)
     Close(B);
     Advance(6000);
     CHECK(Card.Power == 0);
+    CHECK(Card.CoreWrites == 0); /* this firmware does that by itself */
     Stop();
 }
 
@@ -2260,12 +2353,16 @@ static void TestDoesNotWake(void)
     Stop();
 }
 
-/* Firmware 18.10 has no power message, but it keeps the clock up as well. */
-static void TestRestOldFirmware(void)
+/*
+ * Firmware 18.10 has no power message, but it keeps the clock up as well.
+ * The driver switches the cores off by itself.
+ */
+static void RestOldFirmware(const BOARD *Board)
 {
-    UINT32 answer;
+    UINT32 cores = 140 - 10 * Board->LostColumns;
+    UINT32 answer, id;
 
-    Install(&P150);
+    Install(Board);
     Card.OldFirmware = TRUE;
     CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
     PowerUp(TRUE);
@@ -2273,11 +2370,101 @@ static void TestRestOldFirmware(void)
     CheckUpAgain();
     CHECK(Message(0x52, 0, &answer) == STATUS_SUCCESS && Card.Busy);
     Close(A);
-    Advance(6000);
-    CHECK(!Card.Busy);
+    Advance(4900);
+    CHECK(CoresRunning() == cores && Card.CoreWrites == 0);
+    Advance(1100);
+    CHECK(!Card.Busy && CoresRunning() == 0);
     Open(A);
+    CHECK(CoresRunning() == cores);
     CheckUpAgain();
     CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS);
+
+    /* A program that needs nothing for a while and then everything. */
+    CHECK(SetPower(A, 0) == STATUS_SUCCESS);
+    Advance(6000);
+    CHECK(CoresRunning() == 0);
+    CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS);
+    CHECK(CoresRunning() == 0);
+    CHECK(SetPower(A, TTWIND_POWER_DEFAULT) == STATUS_SUCCESS);
+    CHECK(CoresRunning() == cores);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+
+    /* The driver leaves the cores running, also from a rest. */
+    Close(A);
+    Advance(6000);
+    CHECK(CoresRunning() == 0);
+    Restart();
+    CHECK(CoresRunning() == cores);
+    Advance(6000);
+    CHECK(CoresRunning() == 0);
+    Open(A);
+    CHECK(CoresRunning() == cores);
+
+    if (Board->X == P150_X) { /* a reset in the middle of a rest */
+        CHECK(SetPower(A, 0) == STATUS_SUCCESS);
+        Advance(6000);
+        CHECK(CoresRunning() == 0);
+        CHECK(ResetDevice(A) == STATUS_SUCCESS);
+        Advance(2000);
+        id = Card.CoreWrites;
+        CHECK(PostReset(A) == STATUS_SUCCESS);
+        CHECK(CoresRunning() == cores && Card.CoreWrites == id);
+        Advance(6000);
+        CHECK(CoresRunning() == 0); /* A is from before the reset */
+        Open(A);
+    }
+    Stop();
+}
+
+static void TestRestOldFirmware150(void) { RestOldFirmware(&P150); }
+static void TestRestOldFirmware100(void) { RestOldFirmware(&P100); }
+
+/* Anything unexpected about the cores: they are left alone. */
+static void TestCoresLeftAlone(void)
+{
+    UINT32 i;
+
+    for (i = 0; i < 4; i++) {
+        BOARD board = P150;
+
+        board.NoTranslate = i == 0;
+        board.Telemetry = i == 1 ? 0x20000 : 0;
+        Install(&board);
+        Card.OldFirmware = TRUE;
+        CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw,
+                                                      &Translated)));
+        PowerUp(TRUE);
+        if (i == 2) {
+            Card.Csm[(TELEMETRY - CSM) / 4 + 3] = 0x00070024;
+        } else if (i == 3) {
+            Card.Csm[(TELEMETRY_AT - CSM) / 4 + 7] = 0x7FFF;
+        }
+        Advance(6000);
+        CHECK(Card.CoreWrites == 0 && CoresRunning() == 140);
+        Open(A);
+        CheckUpAgain();
+        Stop();
+    }
+}
+
+/* One core does not get its clock back: nothing may reach the cores. */
+static void TestCoreStaysOff(void)
+{
+    UINT32 id;
+
+    Install(&P150);
+    Card.OldFirmware = TRUE;
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(TRUE);
+    Advance(6000);
+    CHECK(CoresRunning() == 0);
+    Card.CoreStuck = TRUE;
+    Open(A);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    Card.CoreStuck = FALSE;
+    Open(B); /* a second try */
+    CHECK(CoresRunning() == 140);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
     Stop();
 }
 
@@ -2345,7 +2532,10 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "reset by a message from a program",              TestResetByMessage },
     { "handle closed while a request is at work",       TestClosedMeanwhile },
     { "rest while nobody needs the card",               TestRest },
-    { "rest with a firmware from before 18.12",         TestRestOldFirmware },
+    { "p150a: rest with a firmware from before 18.12",  TestRestOldFirmware150 },
+    { "p100a: rest with a firmware from before 18.12",  TestRestOldFirmware100 },
+    { "cores that are not as expected",                 TestCoresLeftAlone },
+    { "core that stays without a clock",                TestCoreStaysOff },
     { "programs that say what they need",               TestPowerRequests },
     { "card that does not wake up",                     TestDoesNotWake },
     { "window that does not lead to the buffer",        TestBadWindow },

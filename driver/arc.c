@@ -130,6 +130,30 @@
 #define TTWIND_ARC_BOOT_HW_INIT_STARTED 0x2u  /* bits 2:1 == 1           */
 #define TTWIND_ARC_ERROR_STATUS         TTWIND_ARC_APB_SCRATCH(4)
 #define TTWIND_ARC_MSG_QCB_PTR          TTWIND_ARC_APB_SCRATCH(11)
+#define TTWIND_ARC_TELEMETRY_DATA       TTWIND_ARC_APB_SCRATCH(12)
+#define TTWIND_ARC_TELEMETRY_TAGS       TTWIND_ARC_APB_SCRATCH(13)
+
+/* The telemetry value with one bit for each working column of cores. */
+#define TTWIND_TELEMETRY_TENSIX_COLUMNS 34u
+#define TTWIND_TELEMETRY_MAX_ENTRIES    1024u
+
+/*
+ * The compute cores (Tensix tiles), and the registers in each of them that
+ * stop its processors and its clock. Values as in the card's own firmware:
+ * noc_init.c, reset.c and bh_power.c in tt-system-firmware.
+ */
+#define TTWIND_TENSIX_COLUMNS           14u
+#define TTWIND_TENSIX_FIRST_Y           2u
+#define TTWIND_TENSIX_LAST_Y            11u
+#define TTWIND_TENSIX_NIU_CFG_0         0xFFB20100u
+#define TTWIND_NIU_TILE_CLK_OFF         (1u << 12)
+#define TTWIND_NIU_NOC_ID_TRANSLATE     (1u << 14)
+#define TTWIND_TENSIX_SOFT_RESET_0      0xFFB121B0u
+#define TTWIND_TENSIX_ALL_RISC_RESET    0x47800u
+#define TTWIND_TENSIX_RESET_SETTLE_US   100u
+
+/* The firmware's answer to a message type that it does not know. */
+#define TTWIND_ARC_ANSWER_UNKNOWN       0xFFu
 
 /*
  * Doorbells that make the firmware service the message queue. On the
@@ -262,8 +286,8 @@ TtWindArcWait(
 }
 
 /*
- * Aim the kernel TLB window at the 2 MiB block of (TTWIND_ARC_X,
- * TTWIND_ARC_Y) NOC0 containing Addr and return a pointer to Addr
+ * Aim the kernel TLB window at the 2 MiB block of tile (X, Y) on NOC0
+ * containing Addr and return a pointer to Addr
  * within the window. Caller holds ArcLock and has verified that
  * Ctx->KernelTlb and Ctx->TlbRegs are mapped. Mirrors tt-kmd's
  * bh_configure_kernel_tlb (strict ordering, unicast, NOC0).
@@ -272,8 +296,10 @@ TtWindArcWait(
  * both on one static virtual channel the card can hang the PC (tt-umd).
  */
 static volatile ULONG *
-TtWindArcNocPtr(
+TtWindNocPtr(
     _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ UINT32 X,
+    _In_ UINT32 Y,
     _In_ UINT64 Addr
     )
 {
@@ -281,8 +307,8 @@ TtWindArcNocPtr(
 
     RtlZeroMemory(&cfg, sizeof(cfg));
     cfg.Addr = Addr & ~((UINT64)TTWIND_BH_TLB_2M_SIZE - 1);
-    cfg.XEnd = TTWIND_ARC_X;
-    cfg.YEnd = TTWIND_ARC_Y;
+    cfg.XEnd = (unsigned short)X;
+    cfg.YEnd = (unsigned short)Y;
     cfg.Noc = 0;
     cfg.Ordering = TTWIND_NOC_ORDERING_STRICT;
 
@@ -299,7 +325,8 @@ TtWindArcNocRead32(
     _In_ UINT64 Addr
     )
 {
-    return READ_REGISTER_ULONG(TtWindArcNocPtr(Ctx, Addr));
+    return READ_REGISTER_ULONG(
+        TtWindNocPtr(Ctx, TTWIND_ARC_X, TTWIND_ARC_Y, Addr));
 }
 
 static VOID
@@ -309,7 +336,8 @@ TtWindArcNocWrite32(
     _In_ UINT32 Value
     )
 {
-    WRITE_REGISTER_ULONG(TtWindArcNocPtr(Ctx, Addr), Value);
+    WRITE_REGISTER_ULONG(
+        TtWindNocPtr(Ctx, TTWIND_ARC_X, TTWIND_ARC_Y, Addr), Value);
 }
 
 /*
@@ -1043,6 +1071,163 @@ TtWindArcSendLogged(
 }
 
 /*
+ * How many columns of compute cores work, from the firmware's telemetry;
+ * 0 when it does not say. The table is a version, a count, then one word
+ * for each value: its tag, and where it is (tt-kmd,
+ * blackhole_populate_telemetry_cache). Caller holds ArcLock.
+ */
+static UINT32
+TtWindCoreColumns(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    UINT32 tags = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_TAGS);
+    UINT32 data = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_DATA);
+    UINT32 version, count, entry, mask, columns, i;
+
+    if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags, &version)) ||
+        ((version >> 16) & 0xFF) > 1 ||
+        !NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags + 4, &count)) ||
+        count > TTWIND_TELEMETRY_MAX_ENTRIES) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags + 8 + i * 4, &entry))) {
+            return 0;
+        }
+        if ((entry & 0xFFFF) != TTWIND_TELEMETRY_TENSIX_COLUMNS) {
+            continue;
+        }
+        if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, data + (entry >> 16) * 4,
+                                           &mask)) ||
+            (mask >> TTWIND_TENSIX_COLUMNS) != 0) {
+            return 0;
+        }
+        for (columns = 0; mask != 0; mask &= mask - 1) {
+            columns++;
+        }
+        return columns;
+    }
+    return 0;
+}
+
+/*
+ * A register of compute core Index, counted along the working columns. The
+ * NOC translates coordinates so that broken columns come last, whichever
+ * they are (tt-umd, blackhole_coordinate_manager.cpp). Caller holds ArcLock.
+ */
+static volatile ULONG *
+TtWindCoreRegister(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ UINT32 Columns,
+    _In_ UINT32 Index,
+    _In_ UINT32 Addr
+    )
+{
+    UINT32 column = Index % Columns;
+
+    /* x = 1..7 and 10..16: columns 0, 8 and 9 hold other tiles. */
+    return TtWindNocPtr(Ctx, column + (column < 7 ? 1u : 3u),
+                        TTWIND_TENSIX_FIRST_Y + Index / Columns, Addr);
+}
+
+#define TTWIND_CORE_COUNT(Columns) \
+    ((Columns) * (TTWIND_TENSIX_LAST_Y - TTWIND_TENSIX_FIRST_Y + 1))
+
+/*
+ * TtWindCoresOff - stop the compute cores and their clock, the way firmware
+ * from 18.12 on does it for POWER_SETTING (bh_power.c: stop the processors,
+ * wait 100 us, set TILE_CLK_OFF). For a card at rest with older firmware;
+ * on a p150a with 18.10 it saves 29 W. The memory of the cores keeps its
+ * contents.
+ *
+ * Changes nothing unless every core answers and is in the expected state.
+ * Caller holds ArcLock and has made sure that nobody needs the card.
+ */
+static VOID
+TtWindCoresOff(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    UINT32 columns, count, value, i;
+    volatile ULONG *reg;
+
+    if (Ctx->RestingColumns != 0) {
+        return;
+    }
+    columns = TtWindCoreColumns(Ctx);
+    if (columns == 0) {
+        return;
+    }
+    count = TTWIND_CORE_COUNT(columns);
+
+    for (i = 0; i < count; i++) {
+        value = READ_REGISTER_ULONG(
+            TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_NIU_CFG_0));
+        /* All ones, from a card that is gone, fails this too. */
+        if ((value & (TTWIND_NIU_NOC_ID_TRANSLATE |
+                      TTWIND_NIU_TILE_CLK_OFF)) !=
+            TTWIND_NIU_NOC_ID_TRANSLATE) {
+            KdPrint(("ttwind: core %u: NIU_CFG_0 0x%08X, cores stay on\n",
+                     i, value));
+            return;
+        }
+    }
+
+    Ctx->RestingColumns = columns;
+    for (i = 0; i < count; i++) {
+        reg = TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_SOFT_RESET_0);
+        WRITE_REGISTER_ULONG(reg, TTWIND_TENSIX_ALL_RISC_RESET);
+        (VOID)READ_REGISTER_ULONG(reg); /* it has arrived */
+    }
+    TtWindArcStall(TTWIND_TENSIX_RESET_SETTLE_US);
+    for (i = 0; i < count; i++) {
+        reg = TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_NIU_CFG_0);
+        value = READ_REGISTER_ULONG(reg);
+        if (value == 0xFFFFFFFFu) {
+            return; /* TtWindCoresOn finds out */
+        }
+        WRITE_REGISTER_ULONG(reg, value | TTWIND_NIU_TILE_CLK_OFF);
+        (VOID)READ_REGISTER_ULONG(reg);
+    }
+}
+
+/*
+ * TtWindCoresOn - give the compute cores their clock back. Their processors
+ * stay stopped until a program starts them. Fails when a core does not
+ * follow; nothing may touch the cores then. Caller holds ArcLock.
+ */
+static NTSTATUS
+TtWindCoresOn(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    UINT32 columns = Ctx->RestingColumns;
+    UINT32 value, i;
+    volatile ULONG *reg;
+
+    if (columns == 0) {
+        return STATUS_SUCCESS;
+    }
+    if (Ctx->NeedsHwInit || Ctx->KernelTlb == NULL || Ctx->TlbRegs == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    for (i = 0; i < TTWIND_CORE_COUNT(columns); i++) {
+        reg = TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_NIU_CFG_0);
+        value = READ_REGISTER_ULONG(reg);
+        if (value == 0xFFFFFFFFu) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        WRITE_REGISTER_ULONG(reg, value & ~TTWIND_NIU_TILE_CLK_OFF);
+        if ((READ_REGISTER_ULONG(reg) & TTWIND_NIU_TILE_CLK_OFF) != 0) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+    }
+    Ctx->RestingColumns = 0;
+    return STATUS_SUCCESS;
+}
+
+/*
  * TtWindArcPowerUp - what tt-kmd does at probe + first (legacy) open:
  * raise the ASIC to the A0 state (blackhole_init_hardware,
  * blackhole.c:732-736), then request tile power with the aggregated
@@ -1089,6 +1274,13 @@ TtWindArcPowerDown(
     _In_ WDFDEVICE Device
     )
 {
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+
+    /* Whoever uses the card next expects to find the cores running. */
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    (VOID)TtWindCoresOn(ctx);
+    WdfWaitLockRelease(ctx->ArcLock);
+
     (VOID)TtWindArcSendLogged(
         Device,
         TTWIND_ARC_MSG_POWER_SETTING |
@@ -1111,7 +1303,9 @@ TtWindArcPowerDown(
  *
  * Rest begins with AICLK_GO_LONG_IDLE. The firmware keeps the highest
  * clock from a program's AICLK_GO_BUSY until it gets this message, and a
- * program that was killed never sent it. (tt-kmd does not do this.)
+ * program that was killed never sent it. (tt-kmd does not do this.) If the
+ * firmware then turns out not to know POWER_SETTING, the driver switches
+ * the compute cores off by itself, and on again before anything else.
  *
  * Handles from before a reset or a sleep do not count. Nothing is sent
  * while the card starts, stops or resets; TtWindArcBringUp comes back
@@ -1156,18 +1350,27 @@ TtWindPowerUpdate(
         RtlZeroMemory(&msg, sizeof(msg));
         msg.Header = TTWIND_ARC_MSG_AICLK_LONG_IDLE;
         (VOID)TtWindArcMsgSendLocked(Ctx, &msg);
+        status = STATUS_SUCCESS;
+    } else {
+        status = TtWindCoresOn(Ctx);
     }
 
     RtlZeroMemory(&msg, sizeof(msg));
-    msg.Header = TTWIND_ARC_MSG_POWER_SETTING |
-                 (TTWIND_ARC_POWER_VALIDITY << 8) | (wanted << 16);
-    status = TtWindArcMsgSendLocked(Ctx, &msg);
+    if (NT_SUCCESS(status)) {
+        msg.Header = TTWIND_ARC_MSG_POWER_SETTING |
+                     (TTWIND_ARC_POWER_VALIDITY << 8) | (wanted << 16);
+        status = TtWindArcMsgSendLocked(Ctx, &msg);
+    }
+    if (wanted == 0 && NT_SUCCESS(status) &&
+        (msg.Header & 0xFF) == TTWIND_ARC_ANSWER_UNKNOWN) {
+        TtWindCoresOff(Ctx);
+    }
 
     /*
      * An answer other than 0 means that some part did not follow, for
      * instance one GDDR chip that has failed, or that the firmware is
-     * older than 18.12, does not know this message and leaves everything
-     * on. Either way the card stays usable, as with tt-kmd.
+     * older than 18.12 and does not know this message. Either way the card
+     * stays usable, as with tt-kmd.
      */
     KdPrint(("ttwind: power flags 0x%04X: 0x%08X, firmware status 0x%08X\n",
              wanted, status, msg.Header));
@@ -1240,6 +1443,7 @@ TtWindArcExpectFirmware(
     Ctx->FirmwarePending = TRUE;
     Ctx->PowerManaged = FALSE;
     Ctx->PowerFailed = FALSE;
+    Ctx->RestingColumns = 0; /* the firmware starts them all */
     Ctx->FirmwareDeadline = TtWindArcDeadline(TTWIND_ARC_BOOT_TIMEOUT_MS);
     TtWindUpdateTlbGate(Ctx);
 }

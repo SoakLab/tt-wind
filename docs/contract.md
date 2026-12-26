@@ -56,7 +56,7 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Host memory for the card | `PIN_PAGES`, `UNPIN_PAGES`, `ALLOCATE_DMA_BUF`, `FREE_DMA_BUF` | one buffer of up to 1 GiB: `QUERY_SYSMEM`, `MAP_SYSMEM` |
 | Firmware messages | `SMC_MSG`: post, poll, abandon | `SMC_MSG`: one call, which waits up to a second for its own reply; the reset message (0x56) only through `RESET_DEVICE` |
 | Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back |
-| Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message: the clock goes down, everything else stays on |
+| Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message: the driver then stops the compute cores and their clock by itself, in the way newer firmware does it, and starts the clock again before an open returns. Their memory keeps its contents, their processors stay stopped. The GDDR interface stays on. tt-kmd does nothing with such firmware |
 | Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |
 | A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED` |
 | Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS` |
