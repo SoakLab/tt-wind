@@ -86,8 +86,10 @@ The driver loaded with Memory Integrity on, after one restart. The tests below r
 **Do not use 100.4.3.0.** It gave the right results after rest at first, but later the same day the
 compute units of the p150a stopped answering: every calculation hung, while copying data still worked.
 The likely cause, not proven yet, is that this version stopped the processors of cores that were still
-calculating for a killed program. 100.4.4.0 never stops them. It has passed the tests with a simulated
-card, and has not run on a real one yet. The power figures at rest were measured with 100.4.3.0.
+calculating for a killed program. 100.4.4.0 never stops them. On the p150a, a program was killed three
+times in the middle of a calculation; each time the card rested (113 to 114 W) and then calculated again
+with the right result. Large matrix multiplications with ttnn, checked against the PC, ran at up to
+300 W, and 5.4 GB written behind the first 24 GB of the card's memory came back without an error.
 
 262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed.
 Some of them need no card. The others covered memory windows, all DRAM channels, host memory, the
@@ -169,6 +171,8 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
   0.93~0.99마이크로초였습니다.
 - 쉴 때 카드 전체 전력이 138~144W에서 111~118W로 내려갔습니다(펌웨어 18.10). 최고 클럭을 켜 놓은 채 끝난 프로그램이
   있으면 199W에 머물던 것도 저절로 내려갑니다.
+- 계산 도중에 프로그램을 강제로 끊기를 세 번 되풀이했고, 그때마다 카드가 쉬었다가 다시 바르게 계산했습니다
+  (100.4.4.0). **100.4.3.0은 쓰지 마세요.** 이런 일을 겪은 뒤 카드가 계산을 못 하게 된 적이 있습니다.
 - "메모리 무결성"을 켜 둔 채로, 다시 시작 한 번으로 설치되었습니다.
 - [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)의 시험 262개를 통과했고 실패는 없었습니다. 카드 없이 도는
   시험도 일부 있습니다. 카드를 재시작하거나 전력 한계를 바꾸는 시험은 뺐습니다. RISC-V 코어에서 작은 프로그램을
