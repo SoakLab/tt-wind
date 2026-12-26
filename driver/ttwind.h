@@ -109,6 +109,17 @@
 #define TTWIND_BH_NOC_ID_PAGE_START \
     (TTWIND_BH_NOC2AXI_CFG_START + (TTWIND_BH_NOC_ID_OFFSET & ~0xFFFu))
 #define TTWIND_BH_NOC_ID_PAGE_LEN    0x1000u
+
+/*
+ * That page starts with the registers of the PCIe tile's interface to
+ * NOC 0; those for NOC 1 are here (tt-isa-documentation, BlackholeA0/
+ * PCIExpressTile, "bar 0"). The counters are at 0x200 in both.
+ */
+#define TTWIND_BH_NIU1_PAGE_START    0x1FD14000u /* BAR0 offset          */
+#define TTWIND_BH_NIU_COUNTERS       0x200u
+
+/* The GDDR tiles: columns 0 and 9, rows 0 to 11, which are not renumbered. */
+#define TTWIND_BH_GDDR_TILES         24u
 #define TTWIND_BH_PCIE0_X            2u   /* p150 boards                 */
 #define TTWIND_BH_PCIE1_X            11u  /* p100 boards                 */
 
@@ -290,6 +301,20 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * too small. Read only, under ArcLock.
      */
     PUCHAR NocIdRegs;
+
+    /* The same page for NOC 1 (TTWIND_BH_NIU1_PAGE_START), likewise. */
+    PUCHAR Niu1Regs;
+
+    /*
+     * For IOCTL_TTWIND_TRAFFIC (arc.c): the sums so far, what each counter
+     * said last, and when that was (interrupt time); 0 when what they said
+     * is no longer good for a difference. Guarded by ArcLock.
+     */
+    TTWIND_TRAFFIC_OUT Traffic;
+    UINT32 LinkCounters[2][6];
+    UINT32 MemoryCounters[TTWIND_BH_GDDR_TILES][2][3];
+    UINT64 LinkCounted;
+    UINT64 MemoryCounted;
 
     /*
      * Host system memory (sysmem): one physically contiguous, cached,
@@ -585,6 +610,11 @@ NTSTATUS TtWindIoctlSetPowerState(_In_ WDFDEVICE Device,
                                   _In_ WDFREQUEST Request);
 NTSTATUS TtWindIoctlTelemetry(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                               _Out_ size_t *BytesWritten);
+NTSTATUS TtWindIoctlTelemetryList(_In_ WDFDEVICE Device,
+                                  _In_ WDFREQUEST Request,
+                                  _Out_ size_t *BytesWritten);
+NTSTATUS TtWindIoctlTraffic(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
+                            _Out_ size_t *BytesWritten);
 VOID TtWindArcExpectFirmware(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 BOOLEAN TtWindArcBringUp(_In_ WDFDEVICE Device);
 NTSTATUS TtWindArcMsgSendSync(_In_ WDFDEVICE Device,

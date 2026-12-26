@@ -16,7 +16,8 @@
  * own reset on p150 boards, and a TLB window can be declared for reads or
  * for writes (Direction, a reserved byte before). No structure changed
  * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
- * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0.
+ * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0,
+ * TELEMETRY_LIST and TRAFFIC in 100.4.8.0.
  */
 
 #pragma once
@@ -88,12 +89,17 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
 #define IOCTL_TTWIND_GET_USE \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+#define IOCTL_TTWIND_TELEMETRY_LIST \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_TTWIND_TRAFFIC \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x814, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 /*
  * A handle that only watches. Add this to the symbolic link of the device
  * and open that. Such a handle does not wake a card at rest and does not
  * keep it awake, so a monitor can stay open all day. It can send
- * GET_DEVICE_INFO, LINK_STATUS, TELEMETRY and GET_USE; everything else fails with
- * STATUS_ACCESS_DENIED.
+ * GET_DEVICE_INFO, LINK_STATUS, TELEMETRY, TELEMETRY_LIST, TRAFFIC and
+ * GET_USE; everything else fails with STATUS_ACCESS_DENIED.
  */
 #define TTWIND_MONITOR_SUFFIX L"\\monitor"
 
@@ -746,6 +752,47 @@ typedef struct _TTWIND_USE {
     unsigned int     Reserved;
 } TTWIND_USE;
 
+/*
+ * Output of IOCTL_TTWIND_TELEMETRY_LIST. No input buffer.
+ *
+ * Everything in the firmware's telemetry table, in its order, with the
+ * firmware's own tag numbers. TELEMETRY only has room for the tags below 64;
+ * firmware 19.x has more.
+ */
+#define TTWIND_TELEMETRY_LIST_MAX 256u
+
+typedef struct _TTWIND_TELEMETRY_LIST_OUT {
+    unsigned int Count;            /* entries of Entries[] in use       */
+    unsigned int Flags;            /* TTWIND_TELEMETRY_AT_REST          */
+    struct {
+        unsigned int Tag;
+        unsigned int Value;
+    } Entries[TTWIND_TELEMETRY_LIST_MAX];
+} TTWIND_TELEMETRY_LIST_OUT;
+
+/*
+ * Output of IOCTL_TTWIND_TRAFFIC. No input buffer.
+ *
+ * What has passed between the PC and the card, and in and out of the card's
+ * memory, whoever started it: counters of the PCI Express tile and of the
+ * GDDR tiles (tt-isa-documentation, NoC/Counters.md). They count words of
+ * TTWIND_TRAFFIC_WORD_BYTES, and a word that is only partly used counts as
+ * one, so reading single registers looks like more than it is.
+ *
+ * The counters of the card wrap around after 3 s at full speed. The driver
+ * adds up what is new each time somebody asks, so ask about once a second;
+ * after a longer break it starts from there and leaves out what was before.
+ * The memory of a card at rest is not asked, and has nothing to say.
+ */
+#define TTWIND_TRAFFIC_WORD_BYTES 64u
+
+typedef struct _TTWIND_TRAFFIC_OUT {
+    unsigned __int64 WordsToCard;
+    unsigned __int64 WordsFromCard;
+    unsigned __int64 WordsFromMemory;
+    unsigned __int64 WordsToMemory;
+} TTWIND_TRAFFIC_OUT;
+
 #ifdef __cplusplus
 static_assert(sizeof(TTWIND_DEVICE_INFO_OUT) == 120,
               "TTWIND_DEVICE_INFO_OUT wire size changed");
@@ -771,6 +818,8 @@ static_assert(sizeof(TTWIND_ARC_STATUS_OUT) == 40, "wire size");
 static_assert(sizeof(TTWIND_LINK_STATUS_OUT) == 16, "wire size");
 static_assert(sizeof(TTWIND_TELEMETRY_OUT) == 336, "wire size");
 static_assert(sizeof(TTWIND_USE) == 16, "wire size");
+static_assert(sizeof(TTWIND_TELEMETRY_LIST_OUT) == 2056, "wire size");
+static_assert(sizeof(TTWIND_TRAFFIC_OUT) == 32, "wire size");
 #else
 C_ASSERT(sizeof(TTWIND_DEVICE_INFO_OUT) == 120);
 C_ASSERT(sizeof(TTWIND_MAP_BAR_IN) == 24);
@@ -795,4 +844,6 @@ C_ASSERT(sizeof(TTWIND_ARC_STATUS_OUT) == 40);
 C_ASSERT(sizeof(TTWIND_LINK_STATUS_OUT) == 16);
 C_ASSERT(sizeof(TTWIND_TELEMETRY_OUT) == 336);
 C_ASSERT(sizeof(TTWIND_USE) == 16);
+C_ASSERT(sizeof(TTWIND_TELEMETRY_LIST_OUT) == 2056);
+C_ASSERT(sizeof(TTWIND_TRAFFIC_OUT) == 32);
 #endif

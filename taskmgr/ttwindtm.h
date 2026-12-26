@@ -27,3 +27,5 @@ typedef struct {
 
 // The helper submits one packet this often.
 #define TTWINDTM_PERIOD_MS 100
+// The engines of the adapter: NODES in ttwindtm.c. Each gets its own submissions.
+#define TTWINDTM_ENGINES 5

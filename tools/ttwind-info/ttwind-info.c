@@ -28,6 +28,12 @@
  *                          queue is there and nothing failed, else 1.
  *   status                 Clock, power, temperatures and the programs that
  *                          use the card, without waking it when it rests.
+ *   check                  Look for problems: PCIe link, hardware errors in
+ *                          the Windows log, firmware, memory, temperature,
+ *                          and every tile of the NOC. Writes nothing.
+ *   telemetry [ids]        All values of the firmware's telemetry table,
+ *                          without waking the card. With ids also those that
+ *                          identify this one card.
  *   sysmem                 QUERY_SYSMEM: print the host sysmem buffer's
  *                          size/NOC address/PCIe tile (or "unavailable").
  *   sysmemtest             MAP_SYSMEM the first 1 MiB, write a pattern
@@ -51,6 +57,8 @@
 #include <cfgmgr32.h>
 #include <initguid.h>
 #include <intrin.h>
+#include <winevt.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1177,20 +1185,26 @@ static unsigned int read32(const char *card)
     return *(const volatile unsigned int *)card;
 }
 
-static BOOL aim(HANDLE h, const WINDOW *w, unsigned __int64 addr,
-                unsigned char ordering)
+static BOOL aim_at(HANDLE h, const WINDOW *w, unsigned x, unsigned y,
+                   unsigned __int64 addr, unsigned char ordering)
 {
     TTWIND_CONFIGURE_TLB_IN in;
     DWORD returned = 0;
 
     memset(&in, 0, sizeof(in));
     in.TlbId = w->TlbId;
-    in.Config.Addr = addr;
-    in.Config.XEnd = BENCH_X;
-    in.Config.YEnd = BENCH_Y;
+    in.Config.Addr = addr & ~(unsigned __int64)(WINDOW_SIZE - 1);
+    in.Config.XEnd = (unsigned short)x;
+    in.Config.YEnd = (unsigned short)y;
     in.Config.Ordering = ordering;
     return DeviceIoControl(h, IOCTL_TTWIND_CONFIGURE_TLB, &in, sizeof(in),
                            NULL, 0, &returned, NULL);
+}
+
+static BOOL aim(HANDLE h, const WINDOW *w, unsigned __int64 addr,
+                unsigned char ordering)
+{
+    return aim_at(h, w, BENCH_X, BENCH_Y, addr, ordering);
 }
 
 /* Closing the handle takes the window and its mapping away again. */
@@ -1380,6 +1394,136 @@ out_close:
     return rc;
 }
 
+/* --- telemetry ------------------------------------------------------------ */
+
+/* The names in tenstorrent/tt-system-firmware, lib/tenstorrent/bh_arc/
+ * telemetry.h (release 19.18), without the TAG_ in front. */
+static const char *const g_tags[] = {
+    NULL, "BOARD_ID_HIGH", "BOARD_ID_LOW", "ASIC_ID", "HARVESTING_STATE",
+    "UPDATE_TELEM_SPEED", "VCORE", "VCORE_POWER", "TDC", "VDD_LIMITS",
+    "THM_LIMIT_SHUTDOWN", "ASIC_TEMPERATURE", "VREG_TEMPERATURE",
+    "BOARD_TEMPERATURE", "AICLK", "AXICLK", "ARCCLK", "L2CPUCLK0",
+    "L2CPUCLK1", "L2CPUCLK2", "L2CPUCLK3", "ETH_LIVE_STATUS", "GDDR_STATUS",
+    "GDDR_SPEED", "ETH_FW_VERSION", "GDDR_FW_VERSION", "DM_APP_FW_VERSION",
+    "DM_BL_FW_VERSION", "FLASH_BUNDLE_VERSION", "CM_FW_VERSION",
+    "L2CPU_FW_VERSION", "FAN_SPEED", "TIMER_HEARTBEAT", "TELEM_ENUM_COUNT",
+    "ENABLED_TENSIX_COL", "ENABLED_ETH", "ENABLED_GDDR", "ENABLED_L2CPU",
+    "PCIE_USAGE", "INPUT_CURRENT", "NOC_TRANSLATION", "FAN_RPM",
+    "GDDR_0_1_TEMP", "GDDR_2_3_TEMP", "GDDR_4_5_TEMP", "GDDR_6_7_TEMP",
+    "GDDR_0_1_CORR_ERRS", "GDDR_2_3_CORR_ERRS", "GDDR_4_5_CORR_ERRS",
+    "GDDR_6_7_CORR_ERRS", "GDDR_UNCORR_ERRS", "MAX_GDDR_TEMP",
+    "ASIC_LOCATION", "BOARD_POWER_LIMIT", "INPUT_POWER", "TDC_LIMIT_MAX",
+    "THM_LIMIT_THROTTLE", "FW_BUILD_DATE", "TT_FLASH_VERSION",
+    "ENABLED_TENSIX_ROW", "THERM_TRIP_COUNT", "ASIC_ID_HIGH", "ASIC_ID_LOW",
+    "AICLK_LIMIT_MAX", "VCORE_POWER_LIMIT_MAX", "AICLK_ARB_MIN",
+    "AICLK_ARB_MAX", "ENABLED_MIN_ARB", "ENABLED_MAX_ARB", "AICLK_PPM_INFO",
+    "HOST_AICLK_LIMIT", "SMBUS_ERRORS", "GDDR_MRISC_NOC2AXI_PORT",
+    "GDDR_WEST_IO_POWER", "GDDR_EAST_IO_POWER", "KERNEL_THROTTLER",
+    "NOP_START_COUNT", "NOP_ON_DURATION", "FW_CAPABILITIES_0",
+    "FW_ACTIVE_CONFIG_0", "FLASH_JEDEC_ID", "CCFGOVR_STATE", "CCFGOVR_SEQ",
+    "BOARD_ID_EXT_HIGH", "BOARD_ID_EXT_MIDDLE", "BOARD_ID_EXT_LOW",
+    "EVENT_RING_ADDR", "GDDR_MRISC_TRANSLATED_ROW", "VCOREM_POWER",
+    "SERDES_VDDL_POWER", "SERDES_VDD_POWER", "SERDES_VDDH_POWER",
+    "GDDR_VDDR_POWER", "GDDR_VDDA_EAST_POWER", "GDDR_VDDA_WEST_POWER",
+    "EFUSE_HARVESTED_TENSIX_COL", "EFUSE_HARVESTED_GDDR",
+    "EFUSE_HARVESTED_ETH", "EFUSE_HARVESTED_L2CPU",
+    "GDDR_MRISC_UNRESPONSIVE", "SUBSTRATE_VERSION",
+};
+
+enum {
+    TAG_SHUTDOWN_TEMP = 10, TAG_CHIP_TEMP = 11, TAG_ETH_STATUS = 21,
+    TAG_GDDR_STATUS = 22, TAG_FIRMWARE = 28, TAG_HEARTBEAT = 32,
+    TAG_ENABLED_ETH = 35, TAG_ENABLED_GDDR = 36, TAG_CORRECTED = 46,
+    TAG_UNCORRECTED = 50, TAG_GDDR_TEMP = 51, TAG_POWER_LIMIT = 53,
+    TAG_POWER = 54, TAG_THROTTLE_TEMP = 56, TAG_THERM_TRIPS = 60,
+    TAG_MRISC_SILENT = 99,
+};
+
+/* Numbers that belong to one single card. */
+static BOOL identifies_card(unsigned tag)
+{
+    return tag == 1 || tag == 2 || tag == 61 || tag == 62 ||
+           (tag >= 83 && tag <= 85);
+}
+
+/* Open the card only to watch: a card at rest stays at rest. */
+static HANDLE open_monitor(void)
+{
+    wchar_t *list = get_interface_list();
+    wchar_t *card;
+    wchar_t path[512];
+    HANDLE h;
+
+    if (list == NULL)
+        return INVALID_HANDLE_VALUE;
+    card = pick_interface(list);
+    if (card == NULL) {
+        fprintf(stderr, *list == L'\0' ? "No tt-wind devices found.\n" : "There is no such card.\n");
+        free(list);
+        return INVALID_HANDLE_VALUE;
+    }
+    swprintf(path, ARRAYSIZE(path), L"%ls%ls", card, TTWIND_MONITOR_SUFFIX);
+    free(list);
+    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        print_win32_error("CreateFile failed", GetLastError());
+    return h;
+}
+
+static BOOL read_list(HANDLE h, TTWIND_TELEMETRY_LIST_OUT *list)
+{
+    DWORD returned;
+
+    return DeviceIoControl(h, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, list,
+                           sizeof(*list), &returned, NULL);
+}
+
+/* FALSE when the firmware does not report the tag. */
+static BOOL find_tag(const TTWIND_TELEMETRY_LIST_OUT *list, unsigned tag,
+                     unsigned *value)
+{
+    unsigned i;
+
+    *value = 0;
+    for (i = 0; i < list->Count && i < TTWIND_TELEMETRY_LIST_MAX; i++) {
+        if (list->Entries[i].Tag == tag) {
+            *value = list->Entries[i].Value;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* telemetry: everything the firmware says about the card. */
+static int cmd_telemetry(BOOL ids)
+{
+    TTWIND_TELEMETRY_LIST_OUT list;
+    HANDLE h = open_monitor();
+    unsigned i;
+
+    if (h == INVALID_HANDLE_VALUE)
+        return 2;
+    if (!read_list(h, &list)) {
+        print_win32_error("IOCTL_TTWIND_TELEMETRY_LIST failed", GetLastError());
+        CloseHandle(h);
+        return 2;
+    }
+    CloseHandle(h);
+    for (i = 0; i < list.Count && i < TTWIND_TELEMETRY_LIST_MAX; i++) {
+        unsigned tag = list.Entries[i].Tag;
+        const char *name = tag < ARRAYSIZE(g_tags) && g_tags[tag] ? g_tags[tag] : "(new)";
+
+        if (identifies_card(tag) && !ids)
+            printf("%3u  %-27s (identifies your card; shown by telemetry ids)\n", tag, name);
+        else
+            printf("%3u  %-27s 0x%08x  %u\n", tag, name,
+                   list.Entries[i].Value, list.Entries[i].Value);
+    }
+    return 0;
+}
+
 /* One telemetry value, or "-" when the firmware does not report it. */
 static void print_value(const TTWIND_TELEMETRY_OUT *t, unsigned tag,
                         double scale, const char *name, const char *unit)
@@ -1392,33 +1536,17 @@ static void print_value(const TTWIND_TELEMETRY_OUT *t, unsigned tag,
 
 static int cmd_status(void)
 {
-    wchar_t *list = get_interface_list();
-    wchar_t *card;
-    wchar_t path[512];
     TTWIND_TELEMETRY_OUT t;
+    TTWIND_TRAFFIC_OUT before = { 0 }, after = { 0 };
     TTWIND_USE use;
     DWORD returned;
-    BOOL told;
+    BOOL told, moved;
     HANDLE h;
     unsigned i;
 
-    if (list == NULL)
-        return 2;
-    card = pick_interface(list);
-    if (card == NULL) {
-        fprintf(stderr, *list == L'\0' ? "No tt-wind devices found.\n" : "There is no such card.\n");
-        free(list);
+    h = open_monitor();
+    if (h == INVALID_HANDLE_VALUE)
         return 1;
-    }
-    swprintf(path, ARRAYSIZE(path), L"%ls%ls", card, TTWIND_MONITOR_SUFFIX);
-    free(list);
-    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                    OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        print_win32_error("CreateFile failed", GetLastError());
-        return 1;
-    }
     if (!DeviceIoControl(h, IOCTL_TTWIND_TELEMETRY, NULL, 0, &t, sizeof(t),
                          &returned, NULL)) {
         print_win32_error("IOCTL_TTWIND_TELEMETRY failed", GetLastError());
@@ -1428,6 +1556,15 @@ static int cmd_status(void)
     /* New in 100.4.7.0. */
     told = DeviceIoControl(h, IOCTL_TTWIND_GET_USE, NULL, 0, &use, sizeof(use),
                            &returned, NULL);
+    /* New in 100.4.8.0. */
+    moved = DeviceIoControl(h, IOCTL_TTWIND_TRAFFIC, NULL, 0, &before,
+                            sizeof(before), &returned, NULL);
+    if (moved) {
+        /* The first answer may only be the start. */
+        Sleep(500);
+        moved = DeviceIoControl(h, IOCTL_TTWIND_TRAFFIC, NULL, 0, &after,
+                                sizeof(after), &returned, NULL);
+    }
     CloseHandle(h);
 
     /* Tag numbers: tt-umd, TelemetryTag. */
@@ -1437,6 +1574,15 @@ static int cmd_status(void)
         printf("%-16s: %u %%\n", "Load", (use.BusyPerMille + 5) / 10);
         printf("%-16s: %.2f GB\n", "Memory in use",
                (double)use.MemoryUsed / (1u << 30));
+    }
+    if (moved) {
+        printf("%-16s: %.2f GB/s\n", "To the card", 2e-9 * TTWIND_TRAFFIC_WORD_BYTES *
+               (after.WordsToCard - before.WordsToCard));
+        printf("%-16s: %.2f GB/s\n", "From the card", 2e-9 * TTWIND_TRAFFIC_WORD_BYTES *
+               (after.WordsFromCard - before.WordsFromCard));
+        printf("%-16s: %.2f GB/s\n", "Memory traffic", 2e-9 * TTWIND_TRAFFIC_WORD_BYTES *
+               (after.WordsFromMemory - before.WordsFromMemory +
+                after.WordsToMemory - before.WordsToMemory));
     }
     print_value(&t, 54, 1, "Board power", "W");
     print_value(&t, 7, 1, "Chip power", "W");
@@ -1448,6 +1594,264 @@ static int cmd_status(void)
         printf(" %u", t.ProcessIds[i]);
     printf("%s\n", t.ProcessCount == 0 ? " none" : "");
     return 0;
+}
+
+/* --- check ----------------------------------------------------------------- */
+
+/*
+ * check: is the card healthy? The checks that Tenstorrent's Linux tools make
+ * and that mean something for a card in a Windows PC: tt-metal's
+ * tools/scaleout/kmd_triage (heartbeat, NOC, PCIe, memory training) and
+ * tools/triage (memory errors). Nothing is written to the card.
+ */
+static unsigned g_problems;
+
+static void report(int bad, const char *what, const char *format, ...)
+{
+    va_list values;
+
+    printf("%-8s %-18s ", bad > 0 ? "PROBLEM" : bad < 0 ? "note" : "ok", what);
+    va_start(values, format);
+    vprintf(format, values);
+    va_end(values);
+    printf("\n");
+    g_problems += bad > 0;
+}
+
+/* Every second bit of a word that has two bits per memory chip. */
+static unsigned every_second(unsigned word, unsigned first)
+{
+    unsigned i, mask = 0;
+
+    for (i = 0; i < 8; i++)
+        mask |= (word >> (first + 2 * i) & 1) << i;
+    return mask;
+}
+
+/* PCI Express and other hardware errors that Windows has written down. */
+static void check_events(void)
+{
+    static const wchar_t query[] =
+        L"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and "
+        L"TimeCreated[timediff(@SystemTime) <= 604800000]]]";
+    static wchar_t xml[16384];
+    unsigned ours = 0, others = 0;
+    EVT_HANDLE events, event;
+    DWORD got, used, props;
+
+    events = EvtQuery(NULL, L"System", query, EvtQueryChannelPath);
+    if (events == NULL) {
+        report(-1, "Windows events", "could not be read (error %lu)", GetLastError());
+        return;
+    }
+    while (EvtNext(events, 1, &event, 1000, 0, &got) && got == 1) {
+        xml[0] = L'\0';
+        if (EvtRender(NULL, event, EvtRenderEventXml, sizeof(xml), xml, &used, &props) &&
+            wcsstr(xml, L"VEN_1E52") != NULL)
+            ours++;
+        else
+            others++;
+        EvtClose(event);
+    }
+    EvtClose(events);
+    report(ours != 0, "Windows events", "%u hardware errors of the card in 7 days, %u of other parts",
+           ours, others);
+}
+
+static void check_link(HANDLE h)
+{
+    TTWIND_LINK_STATUS_OUT link;
+    DWORD returned;
+    unsigned gen, width, max_gen, max_width;
+
+    if (!DeviceIoControl(h, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link,
+                         sizeof(link), &returned, NULL)) {
+        report(1, "PCI Express", "the driver cannot say (error %lu)", GetLastError());
+        return;
+    }
+    gen = link.LinkStatus & 0xF;
+    width = link.LinkStatus >> 4 & 0x3F;
+    max_gen = link.LinkCapabilities & 0xF;
+    max_width = link.LinkCapabilities >> 4 & 0x3F;
+    if (gen == max_gen && width == max_width)
+        report(0, "PCI Express", "Gen%u x%u", gen, width);
+    else
+        report(-1, "PCI Express", "Gen%u x%u; the card can do Gen%u x%u, so this is as "
+               "fast as the slot allows,\n%28sor the card does not sit well in it",
+               gen, width, max_gen, max_width, "");
+}
+
+static void check_telemetry(HANDLE h)
+{
+    static TTWIND_TELEMETRY_LIST_OUT t, later;
+    unsigned v, w, firmware, enabled, i, wrong;
+    int degrees;
+
+    if (!read_list(h, &t)) {
+        report(1, "Firmware", "no telemetry (error %lu); the driver may be older than 100.4.8.0",
+               GetLastError());
+        return;
+    }
+    find_tag(&t, TAG_FIRMWARE, &firmware);
+    Sleep(500);
+    if (!find_tag(&t, TAG_HEARTBEAT, &v) || !read_list(h, &later) ||
+        !find_tag(&later, TAG_HEARTBEAT, &w))
+        report(1, "Firmware", "no heartbeat");
+    else
+        report(v == w, "Firmware", "%u.%u.%u, its heartbeat %s", firmware >> 24,
+               firmware >> 16 & 0xFF, firmware >> 8 & 0xFF, v == w ? "stands still" : "goes on");
+
+    if (!find_tag(&t, TAG_ENABLED_GDDR, &enabled))
+        enabled = 0xFF;
+    enabled &= 0xFF;
+    if (find_tag(&t, TAG_GDDR_STATUS, &v)) {
+        wrong = enabled & (~every_second(v, 0) | every_second(v, 1));
+        /* The self test is reported since 19.7 (tt-umd). */
+        if (firmware >= 0x13070000)
+            wrong |= enabled & (~every_second(v, 16) | every_second(v, 17));
+        report(wrong != 0, "Memory start", wrong ? "chips 0x%02x of 0x%02x did not start well"
+               : "chips 0x%02x of 0x%02x failed", wrong, enabled);
+    }
+    if (find_tag(&t, TAG_UNCORRECTED, &v)) {
+        unsigned corrected = 0;
+
+        for (i = 0; i < 4; i++) {
+            find_tag(&t, TAG_CORRECTED + i, &w);
+            corrected += (w & 0xFF) + (w >> 8 & 0xFF) + (w >> 16 & 0xFF) + (w >> 24);
+        }
+        report((v & 0xFFFF) != 0, "Memory errors", "%s, %u corrected since the card started",
+               (v & 0xFFFF) != 0 ? "DATA WAS WRONG at least once" : "none that did harm", corrected);
+    }
+    if (find_tag(&t, TAG_MRISC_SILENT, &v))
+        report(v != 0, "Memory control", v == 0 ? "all answer" :
+               "chips 0x%02x no longer answer. The card works, but takes more power\n"
+               "%28sat rest. Shut the PC down and start it again; a program that does\n"
+               "%28snot know this firmware may have caused it", v, "", "");
+
+    find_tag(&t, TAG_CHIP_TEMP, &v);
+    degrees = (int)v / 65536;
+    find_tag(&t, TAG_GDDR_TEMP, &w);
+    find_tag(&t, TAG_THROTTLE_TEMP, &i);
+    report(i != 0 && degrees >= (int)i, "Temperature", "chip %d C, memory %u C (slows down at %u C)",
+           degrees, w, i);
+    if (find_tag(&t, TAG_THERM_TRIPS, &v))
+        report(v != 0, "Overheated", "%u times", v);
+    if (find_tag(&t, TAG_POWER, &v) && find_tag(&t, TAG_POWER_LIMIT, &w))
+        report(0, "Power", "%u W, may take %u W", v, w);
+    if (find_tag(&t, TAG_ETH_STATUS, &v) && find_tag(&t, TAG_ENABLED_ETH, &w)) {
+        w &= 0xFFFF;
+        wrong = w & ~v;
+        for (i = 0, w = v >> 16 & w; w != 0; w &= w - 1)
+            i++;
+        report(wrong != 0, "Ethernet", "%s, %u cables or neighbours connected",
+               wrong ? "some of its cores stand still" : "all its cores run", i);
+    }
+}
+
+/*
+ * Ask every place on the chip's network who it is. The map and the addresses
+ * are those of kmd_triage's noc_sanity; an address that a tile does not know
+ * can take the card off the bus, so only these are used, and the first
+ * silence ends it.
+ */
+static void check_noc(HANDLE h)
+{
+    static const char *const map[] = {
+        "D.P.....AD.P.....", "DEEEEEEE.DEEEEEEE", "DTTTTTTTSDTTTTTTT",
+        "DTTTTTTTCDTTTTTTT", "DTTTTTTT.DTTTTTTT", "DTTTTTTTCDTTTTTTT",
+        "DTTTTTTT.DTTTTTTT", "DTTTTTTTCDTTTTTTT", "DTTTTTTT.DTTTTTTT",
+        "DTTTTTTTCDTTTTTTT", "DTTTTTTT.DTTTTTTT", "DTTTTTTT.DTTTTTTT",
+    };
+    static const char kinds[] = "TEPADCS";
+    static const unsigned types[] = { 0x100, 0x200, 0x300, 0x500, 0x800, 0x901, 0xA00 };
+    unsigned char seen[12][17] = { 0 };
+    unsigned x, y, wrong = 0, first_x = 0, first_y = 0;
+    WINDOW w;
+
+    if (!open_window(h, TTWIND_CACHE_UC, &w)) {
+        report(1, "Network on chip", "no window (error %lu)", GetLastError());
+        return;
+    }
+    for (y = 0; y < 12; y++) {
+        for (x = 0; x < 17; x++) {
+            char tile = map[y][x];
+            const char *kind = strchr(kinds, tile);
+            unsigned __int64 base =
+                tile == '.' ? 0xFF000000ull :
+                strchr("APCS", tile) ? 0xFFFFFFFFFF000000ull : 0xFFB20000ull;
+            unsigned id, type, to_x, to_y, tries;
+            BOOL good;
+
+            if (!aim_at(h, &w, x, y, base, TTWIND_NOC_ORDERING_STRICT)) {
+                report(1, "Network on chip", "no window (error %lu)", GetLastError());
+                return;
+            }
+            /* The driver may ask a memory tile at this moment, for Task
+             * Manager (BH-50, see below): then ask once more. */
+            tries = 0;
+            do {
+                id = read32(w.Va + (base & (WINDOW_SIZE - 1)) + 0x44);
+                type = id == 0xFFFFFFFF ? id : read32(w.Va + (base & (WINDOW_SIZE - 1)) + 0x48);
+            } while (tile == 'D' && (id & 0xFFF) != (y << 6 | x) && id != 0xFFFFFFFF && ++tries < 5);
+            if (type == 0xFFFFFFFF) {
+                report(1, "Network on chip", "no answer from (%u, %u); not asked any further", x, y);
+                return;
+            }
+            to_x = id & 0x3F;
+            to_y = id >> 6 & 0x3F;
+            good = to_y == y && to_x < 17 && (id >> 12 & 0x7F) == 17 && (id >> 19 & 0x7F) == 12 &&
+                   (kind == NULL || ((type >> 8 & 0xFFFF) == types[kind - kinds] && type >> 24 == 0)) &&
+                   /* The firmware renumbers the columns of cores, to put broken ones last. */
+                   (tile == 'T' ? map[y][to_x] == 'T' : to_x == x) && seen[y][to_x]++ == 0;
+            if (!good && wrong++ == 0) {
+                first_x = x;
+                first_y = y;
+            }
+        }
+    }
+    if (wrong)
+        report(1, "Network on chip", "%u of 204 places answer wrongly, the first is (%u, %u)",
+               wrong, first_x, first_y);
+    else
+        report(0, "Network on chip", "all 204 places answer");
+}
+
+static int cmd_check(void)
+{
+    TTWIND_TELEMETRY_OUT t;
+    TTWIND_ARC_STATUS_OUT st;
+    DWORD returned;
+    HANDLE h;
+    BOOL used = FALSE;
+
+    h = open_monitor();
+    if (h == INVALID_HANDLE_VALUE)
+        return 2;
+    check_link(h);
+    check_events();
+    check_telemetry(h);
+    if (DeviceIoControl(h, IOCTL_TTWIND_TELEMETRY, NULL, 0, &t, sizeof(t), &returned, NULL))
+        used = t.ProcessCount != 0;
+    CloseHandle(h);
+
+    h = open_device();
+    if (h == INVALID_HANDLE_VALUE)
+        return 2;
+    if (!DeviceIoControl(h, IOCTL_TTWIND_ARC_STATUS, NULL, 0, &st, sizeof(st), &returned, NULL) ||
+        st.Stage != TTWIND_ARC_STAGE_QUEUE_OK || st.ErrorStatus != 0) {
+        report(1, "Card", "not ready, see ttwind-info arcstatus; its network was not asked");
+    } else {
+        report(0, "Card", "ready, no errors when it started");
+        /* A memory tile mixes up the answers when two ask it at the same
+         * time (tt-isa-documentation, NoC/MemoryMap.md, BH-50). */
+        if (used)
+            report(-1, "Network on chip", "not asked, because a program is using the card");
+        else
+            check_noc(h);
+    }
+    CloseHandle(h);
+    printf("\n%s\n", g_problems == 0 ? "No problem found." : "There are problems, see above.");
+    return g_problems != 0;
 }
 
 static int usage(void)
@@ -1462,6 +1866,8 @@ static int usage(void)
             "       ttwind-info arcmsg <hdr> [w1..w7] send raw ARC/SMC message\n"
             "       ttwind-info arcstatus             probe ARC queue discovery\n"
             "       ttwind-info status                clock, power, temperatures\n"
+            "       ttwind-info check                 look for problems with the card\n"
+            "       ttwind-info telemetry [ids]       everything the firmware reports\n"
             "       ttwind-info sysmem                query host sysmem buffer\n"
             "       ttwind-info sysmemtest            sysmem write + NOC-readback test\n"
             "       ttwind-info bench                 measure the way into the card's memory\n"
@@ -1497,6 +1903,11 @@ int main(int argc, char **argv)
             return cmd_arcmsg(argc - 2, argv + 2);
         if (strcmp(argv[1], "arcstatus") == 0 && argc == 2)
             return cmd_arcstatus();
+        if (strcmp(argv[1], "check") == 0 && argc == 2)
+            return cmd_check();
+        if (strcmp(argv[1], "telemetry") == 0 &&
+            (argc == 2 || (argc == 3 && strcmp(argv[2], "ids") == 0)))
+            return cmd_telemetry(argc == 3);
         if (strcmp(argv[1], "status") == 0 && argc == 2)
             return cmd_status();
         if (strcmp(argv[1], "sysmem") == 0 && argc == 2)

@@ -434,22 +434,29 @@ static DWORD WINAPI Feed(LPVOID Context)
 {
     D3DKMT_HANDLE adapter = ((FEEDER *)Context)->Adapter.hAdapter;
     D3DKMT_CREATEDEVICE device = { .hAdapter = adapter };
-    D3DKMT_CREATECONTEXTVIRTUAL context = { .NodeOrdinal = 0, .EngineAffinity = 1, .ClientHint = D3DKMT_CLIENTHINT_UNKNOWN };
+    D3DKMT_HANDLE contexts[TTWINDTM_ENGINES];
     D3DKMT_CREATEPAGINGQUEUE queue = { .Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL };
     PIECE pieces[PIECES] = { 0 };
     unsigned round = 0;
     NTSTATUS status = D3DKMTCreateDevice(&device);
 
     if (NT_SUCCESS(status)) {
-        context.hDevice = queue.hDevice = device.hDevice;
-        status = D3DKMTCreateContextVirtual(&context);
+        queue.hDevice = device.hDevice;
+        for (UINT i = 0; i < TTWINDTM_ENGINES && NT_SUCCESS(status); i++) {
+            D3DKMT_CREATECONTEXTVIRTUAL context = { .hDevice = device.hDevice, .NodeOrdinal = i, .EngineAffinity = 1,
+                                                    .ClientHint = D3DKMT_CLIENTHINT_UNKNOWN };
+            status = D3DKMTCreateContextVirtual(&context);
+            contexts[i] = context.hContext;
+        }
         BOOL memory = NT_SUCCESS(D3DKMTCreatePagingQueue(&queue));
         // Ends when the card, its device or the driver goes away.
         while (NT_SUCCESS(status)) {
             // Nothing reads the commands, but Windows drops a submission of length 0.
-            D3DKMT_SUBMITCOMMAND s = { .Commands = 0x10000, .CommandLength = 16, .BroadcastContextCount = 1,
-                                       .BroadcastContext = { context.hContext } };
-            status = D3DKMTSubmitCommand(&s);
+            for (int i = 0; i < TTWINDTM_ENGINES && NT_SUCCESS(status); i++) {
+                D3DKMT_SUBMITCOMMAND s = { .Commands = 0x10000, .CommandLength = 16, .BroadcastContextCount = 1,
+                                           .BroadcastContext = { contexts[i] } };
+                status = D3DKMTSubmitCommand(&s);
+            }
             if (memory && ++round % 10 == 0) {
                 TTWINDTM_STATE state;
                 if (Query(adapter, KMTQAITYPE_UMDRIVERPRIVATE, &state, sizeof state)) {
@@ -458,7 +465,7 @@ static DWORD WINAPI Feed(LPVOID Context)
             }
             Sleep(TTWINDTM_PERIOD_MS);
         }
-        // Takes the context, what is still queued with it and the memory.
+        // Takes the contexts, what is still queued with it and the memory.
         D3DKMTDestroyDevice(&(D3DKMT_DESTROYDEVICE){ .hDevice = device.hDevice });
         for (int i = 0; i < PIECES; i++) {
             pieces[i].Allocation = 0;

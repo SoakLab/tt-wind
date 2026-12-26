@@ -130,7 +130,7 @@ Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4204', '/wd4221', '/w
 
 # ---- ttwind-info ----
 Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', "/Fo$obj\info/", "/Fe$files\bin\ttwind-info.exe") + $userInc +
-    "$repo\tools\ttwind-info\ttwind-info.c" + '/link' + $userLib + 'cfgmgr32.lib')
+    "$repo\tools\ttwind-info\ttwind-info.c" + '/link' + $userLib + 'cfgmgr32.lib' + 'wevtapi.lib')
 
 # ---- driver packages ----
 Copy-Item "$repo\taskmgr\ttwindtm.inf" "$files\driver\taskmgr"

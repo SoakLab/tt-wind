@@ -125,6 +125,9 @@ static struct {
     BOOLEAN Unfenced;         /* a write whose arrival nothing guarantees  */
     UINT32  Iatu[0x2000 / 4]; /* BAR2 0x1000: 16 regions, out and in       */
     UINT32  Csm[CSM_SIZE / 4];
+    UINT32  Niu[2][64];  /* counters of the PCIe tile, by NOC */
+    UINT32  Gddr[24][2][3]; /* counters 51, 56, 57 of the GDDR tiles */
+    UINT32  GddrReads;
 
     BOOLEAN Working;          /* firmware: on this message, until DoneAt   */
     UINT64  DoneAt;
@@ -569,6 +572,15 @@ static void WindowAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
     } else if (y >= 2 && y <= 11 &&
                ((x >= 1 && x <= 7) || (x >= 10 && x <= 16))) {
         CoreAccess(x, y, address, Write, Value);
+    } else if ((x == 0 || x == 9) && y < 12 && !Write &&
+               (address == 0xFFB202CC || address == 0xFFB202E0 || address == 0xFFB202E4 ||
+                address == 0xFFB302CC || address == 0xFFB302E0 || address == 0xFFB302E4)) {
+        /* The counters 51, 56 and 57 of a GDDR tile. */
+        UINT32 counter = ((UINT32)address & 0xFF) / 4;
+
+        Card.GddrReads++;
+        *Value = Card.Gddr[(x == 9 ? 12 : 0) + y][(address >> 16) & 1]
+                          [counter == 51 ? 0 : counter - 55];
     } else {
         printf("    tile (%u, %u): ", x, y);
         Undocumented("NOC address", address, Write);
@@ -615,6 +627,11 @@ static void Bar0Access(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
     } else if (Offset == 0x1FD04044 && !Write) {
         /* NOC_NODE_ID: x, y = 0, then the NOC's size, 17 by 12 */
         *Value = Card.Board.X | (17u << 12) | (12u << 19);
+    } else if (!Write && (Offset & ~0x100FFu) == 0x1FD04200 &&
+               strchr("\x08\x20\x24\xCC\xE0\xE4", Offset & 0xFF) != NULL &&
+               (Offset & 0xFF) != 0) {
+        /* The PCIe tile's NIU counters that may be read, on both NOCs */
+        *Value = Card.Niu[(Offset >> 16) & 1][(Offset & 0xFF) / 4];
     } else if (Offset >= 0x1FF00000) {
         ArcRegister(Offset - 0x1FF00000, Write, Value);
     } else {
@@ -1410,6 +1427,7 @@ static NTSTATUS Ioctl(WDFFILEOBJECT File, ULONG Code, const void *In,
     request.OutLength = OutLength;
     request.CancelAt = CancelNextAfter ? Card.Now + CancelNextAfter * MS : 0;
     CancelNextAfter = 0;
+    CHECK(InLength <= sizeof(request.Buffer) && OutLength <= sizeof(request.Buffer));
     memset(request.Buffer, 0xCC, sizeof(request.Buffer));
     memcpy(request.Buffer, In, InLength);
     InCallerContext(Device, &request);
@@ -2697,6 +2715,90 @@ static void TestMonitor(void)
     Stop();
 }
 
+/* All tags, and what passes between the PC and the card. */
+static void TestWatchMore(void)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    TTWIND_TRAFFIC_OUT traffic = { 0 };
+    UINT32 i, count, saved[302];
+    UINT32 *table = &Card.Csm[(TELEMETRY - CSM) / 4];
+
+    Start(&P150);
+    Close(A);
+    Close(B);
+    Advance(6000);
+    count = Card.MessageCount;
+    OpenAs(M, L"\\monitor");
+    CHECK(Ioctl(M, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, &list, sizeof(list)) == STATUS_SUCCESS);
+    CHECK(list.Count == 4 && list.Flags == TTWIND_TELEMETRY_AT_REST);
+    CHECK(list.Entries[0].Tag == 1 && list.Entries[1].Tag == 34 && list.Entries[1].Value == 0x3FFF);
+    CHECK(list.Entries[3].Tag == 28 && list.Entries[4].Tag == 0);
+    CHECK(Ioctl(M, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, &list, sizeof(list) - 1) != STATUS_SUCCESS);
+
+    /* A table longer than the answer; empty places are left out. */
+    memcpy(saved, table, sizeof(saved));
+    table[1] = 300;
+    for (i = 4; i < 300; i++) {
+        table[2 + i] = i < 6 ? 0 : 0x02000000 | (100 + i); /* behind the table */
+    }
+    Card.Csm[(TELEMETRY_AT - CSM) / 4 + 0x200] = 0x3FFF;
+    CHECK(Ioctl(M, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, &list, sizeof(list)) == STATUS_SUCCESS);
+    CHECK(list.Count == TTWIND_TELEMETRY_LIST_MAX && list.Entries[4].Tag == 106);
+    CHECK(list.Entries[255].Tag == 357 && list.Entries[255].Value == 0x3FFF);
+    memcpy(table, saved, sizeof(saved));
+
+    /* Every counter has its own digit, so none is missing or counted twice. */
+    for (i = 0; i < 2; i++) {
+        Card.Niu[i][8] = 0x1u << i;
+        Card.Niu[i][9] = 0x10u << i;
+        Card.Niu[i][51] = 0x100u << i;
+        Card.Niu[i][2] = 0x1000u << i;
+        Card.Niu[i][56] = 0x10000u << i;
+        Card.Niu[i][57] = 0x100000u << i;
+    }
+    CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_SUCCESS);
+    CHECK(traffic.WordsToCard == 0 && traffic.WordsFromCard == 0); /* only the start */
+    memset(Card.Niu, 0, sizeof(Card.Niu)); /* as if they had wrapped around */
+    Advance(1000);
+    CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_SUCCESS);
+    CHECK(traffic.WordsToCard == 6ull * 0x100000000 - 0x333);
+    CHECK(traffic.WordsFromCard == 6ull * 0x100000000 - 0x333000);
+    CHECK(traffic.WordsFromMemory == 0 && traffic.WordsToMemory == 0);
+    Advance(3100);
+    Card.Niu[0][8] = 5; /* too long ago to know */
+    CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_SUCCESS);
+    CHECK(traffic.WordsToCard == 6ull * 0x100000000 - 0x333);
+    CHECK(Card.GddrReads == 0); /* at rest */
+    CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic) - 1) != STATUS_SUCCESS);
+    CHECK(Card.Power == 0 && Card.MessageCount == count);
+
+    /* Not while the card cannot answer. */
+    Open(A);
+    CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_SUCCESS);
+    CHECK(Card.GddrReads == 24 * 2 * 3 && traffic.WordsFromMemory == 0);
+    for (i = 0; i < 24; i++) {
+        Card.Gddr[i][0][0] += i * i; /* every tile another number: 4324 together */
+        Card.Gddr[i][1][0] += 0x100;
+        Card.Gddr[i][0][1] += 0x10000;
+        Card.Gddr[i][1][2] += 0x1000000;
+    }
+    Advance(1000);
+    CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_SUCCESS);
+    CHECK(traffic.WordsFromMemory == 4324 + 24 * 0x100 && traffic.WordsToMemory == 24 * 0x1010000ull);
+    CHECK(traffic.WordsToCard == 6ull * 0x100000000 - 0x333);
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    CHECK(Ioctl(A, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_REINITIALIZATION_NEEDED);
+    CHECK(Ioctl(A, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, &list, sizeof(list)) == STATUS_REINITIALIZATION_NEEDED);
+    Advance(2000);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    memset(Card.Gddr, 0, sizeof(Card.Gddr)); /* a reset clears them */
+    CHECK(Ioctl(A, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic, sizeof(traffic)) == STATUS_SUCCESS);
+    CHECK(traffic.WordsFromMemory == 4324 + 24 * 0x100 && traffic.WordsToMemory == 24 * 0x1010000ull);
+    Close(A);
+    Close(M);
+    Stop();
+}
+
 static NTSTATUS SetUse(WDFFILEOBJECT File, UINT64 Memory, UINT32 Busy, UINT32 Reserved)
 {
     TTWIND_USE use = { Memory, Busy, Reserved };
@@ -2768,6 +2870,7 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "p300: right chip, start and stop",               TestStart300R },
     { "p300: no reset",                                 TestReset300 },
     { "what programs tell about their use",             TestUse },
+    { "all telemetry tags, and the traffic",            TestWatchMore },
     { "p150a: start and stop",                          TestStart150 },
     { "p100a: start and stop",                          TestStart100 },
     { "p100a: ARC registers only behind BAR0",          TestStart100Axi },
@@ -2815,6 +2918,7 @@ int main(int argc, char **argv)
 {
     UINT32 i;
 
+    setvbuf(stdout, NULL, _IONBF, 0); /* a crash must not take the results along */
     SimVerbose = argc > 1 && strcmp(argv[1], "-v") == 0;
     for (i = 0; i < ARRAYSIZE(Tests); i++) {
         int before = Failures;

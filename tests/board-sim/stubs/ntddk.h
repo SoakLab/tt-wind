@@ -273,7 +273,7 @@ typedef struct SIM_LOCK { int Held; } *WDFWAITLOCK;
 typedef struct SIM_REQUEST {
     ULONG         Code;
     WDFFILEOBJECT File;
-    UCHAR         Buffer[512];
+    UCHAR         Buffer[4096];
     size_t        InLength, OutLength;
     ULONG64       CancelAt; /* the caller loses patience; 0 = never */
     BOOLEAN       Queued;

@@ -330,6 +330,17 @@ TtWindEvtDevicePrepareHardware(
                      "sysmem will be unavailable\n"));
         }
     }
+    if (ctx->Bars[0].Size >=
+        (UINT64)TTWIND_BH_NIU1_PAGE_START + TTWIND_BH_NOC_ID_PAGE_LEN) {
+        PHYSICAL_ADDRESS niuPhys;
+
+        /* Without it only IOCTL_TTWIND_TRAFFIC is missing. */
+        niuPhys.QuadPart = ctx->Bars[0].Phys.QuadPart +
+                           TTWIND_BH_NIU1_PAGE_START;
+        ctx->Niu1Regs = (PUCHAR)MmMapIoSpaceEx(niuPhys,
+                                               TTWIND_BH_NOC_ID_PAGE_LEN,
+                                               PAGE_READWRITE | PAGE_NOCACHE);
+    }
 
     /* 2. The outbound iATU register block in BAR2. */
     if (ctx->Bars[TTWIND_BH_BAR2].Size >= TTWIND_BH_IATU_REGS_LEN) {
@@ -472,6 +483,10 @@ TtWindEvtDeviceReleaseHardware(
     if (ctx->NocIdRegs != NULL) {
         MmUnmapIoSpace(ctx->NocIdRegs, TTWIND_BH_NOC_ID_PAGE_LEN);
         ctx->NocIdRegs = NULL;
+    }
+    if (ctx->Niu1Regs != NULL) {
+        MmUnmapIoSpace(ctx->Niu1Regs, TTWIND_BH_NOC_ID_PAGE_LEN);
+        ctx->Niu1Regs = NULL;
     }
     ctx->SysmemVerified = FALSE;
     ctx->ArcRoute = TTWIND_ARC_ROUTE_NONE;

@@ -145,6 +145,11 @@
 #define TTWIND_ARC_BUNDLE_19_0          0x13000000u
 #define TTWIND_TELEMETRY_MAX_ENTRIES    1024u
 
+/* The NOC interface of a GDDR tile; that for NOC 1 is 64 KiB further. */
+#define TTWIND_BH_GDDR_NIU              0xFFB20000ull
+/* A counter wraps after 2^32 words, one per clock: 3.18 s at 1350 MHz. */
+#define TTWIND_TRAFFIC_FRESH_MS         3000u
+
 /*
  * The compute cores (Tensix tiles), and the registers in each of them that
  * tell whether its processors are stopped and that stop its clock. Values
@@ -1189,6 +1194,181 @@ TtWindIoctlTelemetry(
 }
 
 /*
+ * Handler for IOCTL_TTWIND_TELEMETRY_LIST. Touches the same as
+ * IOCTL_TTWIND_TELEMETRY.
+ */
+NTSTATUS
+TtWindIoctlTelemetryList(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request,
+    _Out_ size_t *BytesWritten
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    TTWIND_TELEMETRY_LIST_OUT *out;
+    UINT32 tags, data, count, entry, i;
+    NTSTATUS status;
+
+    *BytesWritten = 0;
+
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
+                                            (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlZeroMemory(out, sizeof(*out));
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+
+    if (ctx->NeedsHwInit || ctx->FirmwarePending || ctx->Stopping ||
+        ctx->KernelTlb == NULL || ctx->TlbRegs == NULL ||
+        ctx->ArcRoute == TTWIND_ARC_ROUTE_NONE ||
+        !TtWindTelemetryTable(ctx, &tags, &data, &count)) {
+        WdfWaitLockRelease(ctx->ArcLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    for (i = 0; i < count && NT_SUCCESS(status); i++) {
+        status = TtWindArcCsmRead32(ctx, tags + 8 + i * 4, &entry);
+        if (NT_SUCCESS(status) && (entry & 0xFFFF) != 0 &&
+            out->Count < TTWIND_TELEMETRY_LIST_MAX) {
+            out->Entries[out->Count].Tag = entry & 0xFFFF;
+            status = TtWindArcCsmRead32(ctx, data + (entry >> 16) * 4,
+                                        &out->Entries[out->Count].Value);
+            out->Count++;
+        }
+    }
+    if (ctx->PowerManaged && ctx->PowerFlags == 0) {
+        out->Flags |= TTWIND_TELEMETRY_AT_REST;
+    }
+
+    WdfWaitLockRelease(ctx->ArcLock);
+
+    if (NT_SUCCESS(status)) {
+        *BytesWritten = sizeof(*out);
+    }
+    return status;
+}
+
+/* What a counter has counted since it was last read. */
+static UINT32
+TtWindCountedSince(
+    _Inout_ UINT32 *Last,
+    _In_ UINT32 Now
+    )
+{
+    UINT32 since = Now - *Last;
+
+    *Last = Now;
+    return since;
+}
+
+/*
+ * Handler for IOCTL_TTWIND_TRAFFIC. Only reads, and only registers of the
+ * network's interfaces, which run whenever the card does.
+ *
+ * The PCIe tile, which the PC reaches without a trip over the NOC, asks
+ * (MST) on behalf of the PC and answers (SLV) the rest of the card. What a
+ * program reads is counted in answers instead of words: the counter of the
+ * words, number 3, must not be read (NoC/Counters.md), and the PC never
+ * reads more than one word at once through a window.
+ *
+ * A GDDR tile mixes up the answers when it is asked for two of its
+ * registers at the same time (NoC/MemoryMap.md, BH-50). This asks for one
+ * after the other; nothing else in the driver asks for them at all.
+ */
+NTSTATUS
+TtWindIoctlTraffic(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request,
+    _Out_ size_t *BytesWritten
+    )
+{
+    static const UCHAR link[] = {
+        8,   /* to the card: MST_NONPOSTED_WR_DATA_WORD_SENT */
+        9,   /*              MST_POSTED_WR_DATA_WORD_SENT    */
+        51,  /*              SLV_RD_DATA_WORD_SENT           */
+        2,   /* from it:     MST_RD_RESP_RECEIVED            */
+        56,  /*              SLV_NONPOSTED_WR_DATA_WORD_RECEIVED */
+        57,  /*              SLV_POSTED_WR_DATA_WORD_RECEIVED    */
+    };
+    static const UCHAR memory[] = { 51, 56, 57 }; /* as above */
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    TTWIND_TRAFFIC_OUT *out;
+    volatile ULONG *regs;
+    UINT64 now, limit;
+    UINT32 since, noc, tile, i;
+    BOOLEAN fresh;
+    NTSTATUS status;
+
+    C_ASSERT(sizeof(link) == ARRAYSIZE(ctx->LinkCounters[0]));
+    C_ASSERT(sizeof(memory) == ARRAYSIZE(ctx->MemoryCounters[0][0]));
+    *BytesWritten = 0;
+
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
+                                            (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+
+    if (ctx->NeedsHwInit || ctx->FirmwarePending || ctx->Stopping ||
+        ctx->KernelTlb == NULL || ctx->TlbRegs == NULL ||
+        ctx->NocIdRegs == NULL || ctx->Niu1Regs == NULL ||
+        ctx->ArcRoute == TTWIND_ARC_ROUTE_NONE) {
+        WdfWaitLockRelease(ctx->ArcLock);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    now = KeQueryInterruptTime();
+    limit = TTWIND_TRAFFIC_FRESH_MS * 10000ull;
+
+    fresh = ctx->LinkCounted != 0 && now - ctx->LinkCounted < limit;
+    for (noc = 0; noc < 2; noc++) {
+        regs = (volatile ULONG *)((noc == 0 ? ctx->NocIdRegs : ctx->Niu1Regs) +
+                                  TTWIND_BH_NIU_COUNTERS);
+        for (i = 0; i < sizeof(link); i++) {
+            since = TtWindCountedSince(&ctx->LinkCounters[noc][i],
+                                       READ_REGISTER_ULONG(regs + link[i]));
+            if (fresh && i < 3) {
+                ctx->Traffic.WordsToCard += since;
+            } else if (fresh) {
+                ctx->Traffic.WordsFromCard += since;
+            }
+        }
+    }
+    ctx->LinkCounted = now;
+
+    if (!ctx->PowerManaged || ctx->PowerFlags != 0) {
+        fresh = ctx->MemoryCounted != 0 && now - ctx->MemoryCounted < limit;
+        for (tile = 0; tile < TTWIND_BH_GDDR_TILES; tile++) {
+            for (noc = 0; noc < 2; noc++) {
+                regs = TtWindNocPtr(ctx, tile < 12 ? 0 : 9, tile % 12,
+                                    TTWIND_BH_GDDR_NIU + noc * 0x10000 +
+                                        TTWIND_BH_NIU_COUNTERS);
+                for (i = 0; i < sizeof(memory); i++) {
+                    since = TtWindCountedSince(
+                        &ctx->MemoryCounters[tile][noc][i],
+                        READ_REGISTER_ULONG(regs + memory[i]));
+                    if (fresh && i == 0) {
+                        ctx->Traffic.WordsFromMemory += since;
+                    } else if (fresh) {
+                        ctx->Traffic.WordsToMemory += since;
+                    }
+                }
+            }
+        }
+        ctx->MemoryCounted = now;
+    }
+
+    *out = ctx->Traffic;
+    WdfWaitLockRelease(ctx->ArcLock);
+    *BytesWritten = sizeof(*out);
+    return STATUS_SUCCESS;
+}
+
+/*
  * One value of the firmware's telemetry; 0 when it does not say. Caller
  * holds ArcLock.
  */
@@ -1597,6 +1777,8 @@ TtWindArcExpectFirmware(
     Ctx->PowerManaged = FALSE;
     Ctx->PowerFailed = FALSE;
     Ctx->RestingColumns = 0; /* the firmware starts them all */
+    Ctx->LinkCounted = 0;
+    Ctx->MemoryCounted = 0;
     Ctx->FirmwareDeadline = TtWindArcDeadline(TTWIND_ARC_BOOT_TIMEOUT_MS);
     TtWindUpdateTlbGate(Ctx);
 }

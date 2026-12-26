@@ -50,14 +50,17 @@ enum { SEGMENT_APERTURE = 1, SEGMENT_CARD, SEGMENTS = SEGMENT_CARD, SEGMENT_SYST
 #define PAGE_TABLE_BYTES ((1u << PAGE_TABLE_BITS) * sizeof(DXGK_PTE))
 #define MAX_ALLOCATION (1ull << 30)
 
-// Windows' own paging work shares the node, or an engine that never does
-// anything would be in Task Manager as well.
-enum { NODE_COMPUTE, NODES };
+// The engines: each is a graph in Task Manager, in this order. The number at
+// the top there is that of the busiest one, so all of them are at 0 when the
+// card has nothing to do. Windows' own paging work shares the first, or an
+// engine that never does anything would be there as well.
+enum { NODE_COMPUTE, NODE_MEMORY_READ, NODE_MEMORY_WRITE, NODE_TO_CARD, NODE_FROM_CARD, NODES };
+C_ASSERT(NODES == TTWINDTM_ENGINES);
 
 // The firmware's telemetry tags used here: telemetry.h in tenstorrent's
 // tt-system-firmware, the same numbers as in tools/ttwind-monitor.
-enum { TagVoltage = 6, TagTemperature = 11, TagClock = 14, TagFanRpm = 41,
-       TagPowerLimit = 53, TagPower = 54, TagClockLimit = 63 };
+enum { TagVoltage = 6, TagTemperature = 11, TagClock = 14, TagMemorySpeed = 23,
+       TagMemoryChips = 36, TagFanRpm = 41, TagPowerLimit = 53, TagPower = 54, TagClockLimit = 63 };
 
 typedef struct {
     UINT Fence;
@@ -78,6 +81,7 @@ typedef struct {
     UINT LastSubmitted, LastCompleted;
     UINT PreemptFence;
     BOOLEAN Preempt, Reset, Exit;
+    volatile LONG LoadPerMille; // written by the poller alone
     LONGLONG Owed;              // busy time still due, in 100 ns
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notice;     // only the node's thread
 } NODE;
@@ -90,14 +94,32 @@ struct _ADAPTER {
     KEVENT StopPolling;
     BOOLEAN Started;
     // Written by the poller alone; each is read as one value.
-    volatile LONG LoadPerMille, PowerPerMille, Temperature, ClockMhz, MaxClockMhz, MilliVolts, FanRpm;
+    volatile LONG PowerPerMille, Temperature, ClockMhz, MaxClockMhz, MilliVolts, FanRpm;
     volatile LONG64 MemoryUsed;
     UINT64 MemorySize;          // set by StartDevice
+    TTWIND_TRAFFIC_OUT Traffic; // what the card said last, and when; only the poller's
+    ULONG64 TrafficTime;
 };
 
 // ---- telemetry ----
 
-static NTSTATUS AskCard(PCWSTR Link, TTWIND_TELEMETRY_OUT *Out, TTWIND_USE *Use)
+typedef struct {
+    TTWIND_TELEMETRY_OUT Telemetry;
+    TTWIND_USE Use;
+    TTWIND_TRAFFIC_OUT Traffic;
+    TTWIND_LINK_STATUS_OUT Link;
+    BOOLEAN HasTraffic;
+} ANSWERS;
+
+static BOOLEAN Ask(HANDLE Card, ULONG Code, PVOID Out, ULONG Size)
+{
+    IO_STATUS_BLOCK io;
+
+    return NT_SUCCESS(ZwDeviceIoControlFile(Card, NULL, NULL, NULL, &io, Code, NULL, 0, Out, Size))
+        && io.Information == Size;
+}
+
+static NTSTATUS AskCard(PCWSTR Link, ANSWERS *A)
 {
     WCHAR name[300];
     UNICODE_STRING path;
@@ -119,14 +141,16 @@ static NTSTATUS AskCard(PCWSTR Link, TTWIND_TELEMETRY_OUT *Out, TTWIND_USE *Use)
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = ZwDeviceIoControlFile(file, NULL, NULL, NULL, &io, IOCTL_TTWIND_TELEMETRY, NULL, 0, Out, sizeof *Out);
-    if (NT_SUCCESS(status) && io.Information != sizeof *Out) {
-        status = STATUS_INVALID_BUFFER_SIZE;
+    if (!Ask(file, IOCTL_TTWIND_TELEMETRY, &A->Telemetry, sizeof A->Telemetry)) {
+        status = STATUS_DEVICE_NOT_READY;
     }
     // New in 100.4.7.0; with an earlier driver of the card it stays at 0.
-    if (!NT_SUCCESS(ZwDeviceIoControlFile(file, NULL, NULL, NULL, &io, IOCTL_TTWIND_GET_USE, NULL, 0, Use, sizeof *Use))) {
-        RtlZeroMemory(Use, sizeof *Use);
+    if (!Ask(file, IOCTL_TTWIND_GET_USE, &A->Use, sizeof A->Use)) {
+        RtlZeroMemory(&A->Use, sizeof A->Use);
     }
+    // And this in 100.4.8.0.
+    A->HasTraffic = Ask(file, IOCTL_TTWIND_TRAFFIC, &A->Traffic, sizeof A->Traffic)
+        && Ask(file, IOCTL_TTWIND_LINK_STATUS, &A->Link, sizeof A->Link);
     ZwClose(file);
     return status;
 }
@@ -136,15 +160,50 @@ static ULONG Value(const TTWIND_TELEMETRY_OUT *T, UINT Tag, ULONG Missing)
     return (T->Valid >> Tag) & 1 ? T->Values[Tag] : Missing;
 }
 
-static LONG Share(ULONG Part, ULONG Whole)
+static LONG Share(ULONG64 Part, ULONG64 Whole)
 {
-    return Whole ? (LONG)min(1000, (ULONG64)Part * 1000 / Whole) : 0;
+    return Whole ? (LONG)min(1000, Part * 1000 / Whole) : 0;
+}
+
+// Bytes a second that the slot can move in one direction. A lane does 2.5,
+// 5, 8, 16 or 32 GT/s; two bits of ten, then of 130, are not data.
+static ULONG64 LinkSpeed(const TTWIND_LINK_STATUS_OUT *L)
+{
+    static const USHORT lane[] = { 0, 250, 500, 985, 1969, 3938 };  // MB/s
+    UINT generation = L->LinkStatus & 0xf, width = L->LinkStatus >> 4 & 0x3f;
+
+    return generation < ARRAYSIZE(lane) ? lane[generation] * 1000000ull * width : 0;
+}
+
+// The same for the memory: 32 lines to each chip, and the firmware says how
+// many Mbit a second pass through one line.
+static ULONG64 MemorySpeed(const TTWIND_TELEMETRY_OUT *T)
+{
+    return Value(T, TagMemorySpeed, 0) * 4000000ull * RtlNumberOfSetBitsUlongPtr(Value(T, TagMemoryChips, 0xff) & 0xff);
+}
+
+// How busy the ways into the card and into its memory were since last time.
+static void PollTraffic(ADAPTER *A, const ANSWERS *N)
+{
+    ULONG64 now = KeQueryInterruptTime(), passed = (now - A->TrafficTime) / 10000; // ms
+    const TTWIND_TRAFFIC_OUT *t = &N->Traffic, *last = &A->Traffic;
+    BOOLEAN known = N->HasTraffic && A->TrafficTime && passed;
+    // Bytes that could have passed. 64-bit numbers hold this for a month.
+    ULONG64 link = known ? LinkSpeed(&N->Link) / 1000 * passed : 0;
+    ULONG64 memory = known ? MemorySpeed(&N->Telemetry) / 1000 * passed : 0;
+
+    A->Nodes[NODE_MEMORY_READ].LoadPerMille = Share((t->WordsFromMemory - last->WordsFromMemory) * TTWIND_TRAFFIC_WORD_BYTES, memory);
+    A->Nodes[NODE_MEMORY_WRITE].LoadPerMille = Share((t->WordsToMemory - last->WordsToMemory) * TTWIND_TRAFFIC_WORD_BYTES, memory);
+    A->Nodes[NODE_TO_CARD].LoadPerMille = Share((t->WordsToCard - last->WordsToCard) * TTWIND_TRAFFIC_WORD_BYTES, link);
+    A->Nodes[NODE_FROM_CARD].LoadPerMille = Share((t->WordsFromCard - last->WordsFromCard) * TTWIND_TRAFFIC_WORD_BYTES, link);
+    A->Traffic = *t;
+    A->TrafficTime = N->HasTraffic ? now : 0;
 }
 
 static void Poll(ADAPTER *A)
 {
-    TTWIND_TELEMETRY_OUT t = { 0 };
-    TTWIND_USE use = { 0 };
+    ANSWERS answers = { 0 };
+    TTWIND_TELEMETRY_OUT *t = &answers.Telemetry;
 
 #ifdef TTWINDTM_DEMO
     // Made-up numbers, for a test PC without a card.
@@ -153,27 +212,36 @@ static void Poll(ADAPTER *A)
     // Every made-up card is at another point of the same curve.
     ULONG limit = (ULONG)((now.QuadPart / 10000000 + (A->Card[0] ? A->Card[wcslen(A->Card) - 5] : 0) * 9) % 40);
     limit = limit < 20 ? limit : 40 - limit;
-    t.Valid = 1ull << TagTemperature | 1ull << TagClock | 1ull << TagPower | 1ull << TagPowerLimit | 1ull << TagClockLimit;
-    use.BusyPerMille = limit * 50;
-    use.MemoryUsed = limit * 1500000000ull;
-    t.Values[TagClockLimit] = 1350;
-    t.Values[TagPower] = 110 + limit * 9;
-    t.Values[TagPowerLimit] = 300;
-    t.Values[TagTemperature] = (50 + limit) << 16;
-    t.Values[TagClock] = 800 + limit * 25;
+    t->Valid = 1ull << TagTemperature | 1ull << TagMemorySpeed | 1ull << TagClock | 1ull << TagPower | 1ull << TagPowerLimit | 1ull << TagClockLimit;
+    answers.Use.BusyPerMille = limit * 50;
+    answers.Use.MemoryUsed = limit * 1500000000ull;
+    t->Values[TagClockLimit] = 1350;
+    t->Values[TagPower] = 110 + limit * 9;
+    t->Values[TagPowerLimit] = 300;
+    t->Values[TagTemperature] = (50 + limit) << 16;
+    t->Values[TagClock] = 800 + limit * 25;
+    t->Values[TagMemorySpeed] = 16000;
+    answers.Link.LinkStatus = 16 << 4 | 4;
+    answers.HasTraffic = TRUE;
+    answers.Traffic = A->Traffic;
+    answers.Traffic.WordsFromMemory += limit * 300000000ull;
+    answers.Traffic.WordsToMemory += limit * 100000000ull;
+    answers.Traffic.WordsToCard += (20 - limit) * 20000000ull;
+    answers.Traffic.WordsFromCard += limit * 5000000ull;
 #else
-    if (!NT_SUCCESS(AskCard(A->Card, &t, &use))) {
-        RtlZeroMemory(&t, sizeof t);    // no card: everything reads 0
+    if (!NT_SUCCESS(AskCard(A->Card, &answers))) {
+        RtlZeroMemory(&answers, sizeof answers);    // no card: everything reads 0
     }
 #endif
-    A->PowerPerMille = Share(Value(&t, TagPower, 0), Value(&t, TagPowerLimit, 0));
-    A->LoadPerMille = (LONG)min(use.BusyPerMille, 1000);
-    A->MemoryUsed = (LONG64)min(use.MemoryUsed, A->MemorySize);
-    A->Temperature = (LONG)max(0, (LONG64)(LONG)Value(&t, TagTemperature, 0) * 10 / 65536);
-    A->ClockMhz = (LONG)Value(&t, TagClock, 0);
-    A->MaxClockMhz = (LONG)Value(&t, TagClockLimit, 0);
-    A->MilliVolts = (LONG)Value(&t, TagVoltage, 0);
-    A->FanRpm = (LONG)Value(&t, TagFanRpm, 0);
+    PollTraffic(A, &answers);
+    A->PowerPerMille = Share(Value(t, TagPower, 0), Value(t, TagPowerLimit, 0));
+    A->Nodes[NODE_COMPUTE].LoadPerMille = (LONG)min(answers.Use.BusyPerMille, 1000);
+    A->MemoryUsed = (LONG64)min(answers.Use.MemoryUsed, A->MemorySize);
+    A->Temperature = (LONG)max(0, (LONG64)(LONG)Value(t, TagTemperature, 0) * 10 / 65536);
+    A->ClockMhz = (LONG)Value(t, TagClock, 0);
+    A->MaxClockMhz = (LONG)Value(t, TagClockLimit, 0);
+    A->MilliVolts = (LONG)Value(t, TagVoltage, 0);
+    A->FanRpm = (LONG)Value(t, TagFanRpm, 0);
 }
 
 static KSTART_ROUTINE Poller;
@@ -237,14 +305,14 @@ static BOOLEAN Interrupted(NODE *N)
     return *(volatile BOOLEAN *)&N->Preempt || *(volatile BOOLEAN *)&N->Reset || *(volatile BOOLEAN *)&N->Exit;
 }
 
-// Stays busy for the share of time that the cores of the card compute. The timer is coarse,
+// Stays busy for the engine's share of the time. The timer is coarse,
 // so what one packet runs too long or too short, the next ones make up for.
 static void RunPacket(NODE *N)
 {
     LARGE_INTEGER wait;
     ULONG64 start = KeQueryInterruptTimePrecise(&(ULONG64){ 0 });
 
-    N->Owed = min(N->Owed + (LONGLONG)N->Adapter->LoadPerMille * PERIOD_MS * 10, PERIOD_MS * 10000ll);
+    N->Owed = min(N->Owed + (LONGLONG)N->LoadPerMille * PERIOD_MS * 10, PERIOD_MS * 10000ll);
     if (N->Owed <= 0 || N->Count > 1) {
         return;                 // nothing due, or falling behind
     }
@@ -606,6 +674,7 @@ static NTSTATUS QueryAdapterInfo(IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_QUER
 static DXGKDDI_GETNODEMETADATA GetNodeMetadata;
 static NTSTATUS GetNodeMetadata(IN_CONST_HANDLE Adapter, UINT NodeAndAdapter, OUT_PDXGKARG_GETNODEMETADATA M)
 {
+    static const PCWSTR names[NODES] = { L"Compute", L"Memory read", L"Memory write", L"Copy to card", L"Copy from card" };
     UINT node = NodeAndAdapter & 0xffff;
 
     UNREFERENCED_PARAMETER(Adapter);
@@ -615,7 +684,7 @@ static NTSTATUS GetNodeMetadata(IN_CONST_HANDLE Adapter, UINT NodeAndAdapter, OU
     RtlZeroMemory(M, sizeof *M);
     M->EngineType = DXGK_ENGINE_TYPE_OTHER;
     M->GpuMmuSupported = 1;
-    return RtlStringCbCopyW(M->FriendlyName, sizeof M->FriendlyName, L"Compute");
+    return RtlStringCbCopyW(M->FriendlyName, sizeof M->FriendlyName, names[node]);
 }
 
 // ---- processes, devices, contexts, memory: only bookkeeping ----

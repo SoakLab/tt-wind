@@ -49,9 +49,10 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Finding a card | `/dev/tenstorrent/N`, created once the firmware is ready | device interface `GUID_DEVINTERFACE_TTWIND`, there at once; until the firmware is ready, calls that need the card fail with `ERROR_NOT_READY` |
 | Identity | `GET_DEVICE_INFO`, sysfs | `GET_DEVICE_INFO`; the PCI domain is always 0 |
 | PCIe link | sysfs | `LINK_STATUS` |
-| Clock, power, temperatures | sysfs, hwmon | `TELEMETRY`: the firmware's table, and whether the card rests |
+| Clock, power, temperatures | sysfs, hwmon | `TELEMETRY`: the firmware's table up to entry 63, and whether the card rests. `TELEMETRY_LIST`: all entries, with their numbers |
+| Traffic | sysfs: `pcie_perf_counters`, the raw counters of the PCIe tile | `TRAFFIC`: 64-byte words to and from the card, and in and out of its memory, added up by the driver. While the card is awake, each call reads registers of the memory tiles, which answer wrongly when two ask them at once (BH-50 in tt-isa-documentation, NoC/MemoryMap.md). A program that reads the network registers of a memory tile itself should do so while nothing watches the card. Data in the memory is not affected |
 | Load and memory in use | not in the driver | `SET_USE`: a program tells what it uses, about once a second. `GET_USE`: the sum over all open handles. The driver only passes the numbers on |
-| Watching without waking the card | sysfs files need no open device | open the device with `\monitor` after its name; only `GET_DEVICE_INFO`, `LINK_STATUS`, `TELEMETRY` and `GET_USE` work on such a handle |
+| Watching without waking the card | sysfs files need no open device | open the device with `\monitor` after its name; only `GET_DEVICE_INFO`, `LINK_STATUS`, `TELEMETRY`, `TELEMETRY_LIST`, `TRAFFIC` and `GET_USE` work on such a handle |
 | BARs | `QUERY_MAPPINGS`, then `mmap` | `MAP_BAR`, `UNMAP_BAR`; at most 8 MiB per call |
 | Open handles when the PC sleeps | kept; Linux freezes the programs first | ended, and their mappings of the card taken away, because Windows lets the programs run on; requests fail with `ERROR_DEVICE_REMOVED`, as after a reset, until the program opens the card again |
 | TLB windows | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `mmap`, `FREE_TLB`; 2 MiB and 4 GiB | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `MAP_TLB`, `FREE_TLB`; 2 MiB |
@@ -62,7 +63,7 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message, and 18.12 leaves the compute cores alone: before 19.0 the driver stops the clock of the compute cores by itself and starts it again before an open returns. The cores keep their state. It does so only when the processors of all cores are stopped already, so not after a program was killed. The GDDR interface stays on. tt-kmd does nothing with such firmware |
 | Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |
 | A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED` |
-| Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS` |
+| Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS`; `ttwind-info check` makes the checks of tt-metal's `kmd_triage` that only read |
 | Not here | `GET_DRIVER_INFO`, `NOC_READ`, `NOC_WRITE`, `SET_NOC_CLEANUP`, `MAP_PEER_BAR`, `EXPORT_TLB_DMABUF`, `READ_EVENTS`, the firmware's log, telemetry in sysfs | |
 
 ## How many compute cores a card has

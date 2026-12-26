@@ -16,6 +16,7 @@
  *
  * Changed in the p150 fork, 2026-12-26: that direct path, the state in
  * which the driver still waits for the firmware, LINK_STATUS, TELEMETRY,
+ * TELEMETRY_LIST, TRAFFIC,
  * SET_USE and GET_USE, and the handles that only watch.
  */
 
@@ -181,6 +182,8 @@ TtWindIoctlOnlyWatches(
     return IoControlCode == IOCTL_TTWIND_GET_DEVICE_INFO ||
            IoControlCode == IOCTL_TTWIND_LINK_STATUS ||
            IoControlCode == IOCTL_TTWIND_TELEMETRY ||
+           IoControlCode == IOCTL_TTWIND_TELEMETRY_LIST ||
+           IoControlCode == IOCTL_TTWIND_TRAFFIC ||
            IoControlCode == IOCTL_TTWIND_GET_USE;
 }
 
@@ -394,6 +397,14 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_TELEMETRY:
         status = TtWindIoctlTelemetry(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_TELEMETRY_LIST:
+        status = TtWindIoctlTelemetryList(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_TRAFFIC:
+        status = TtWindIoctlTraffic(device, Request, &bytesWritten);
         break;
 
     case IOCTL_TTWIND_SET_USE:

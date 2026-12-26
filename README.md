@@ -62,8 +62,10 @@ The driver now reads which connection the card is on, and leaves that range alon
 - `ttwind-monitor` shows load, memory in use, power, clock, temperatures and current as graphs, like the
   Performance tab of Task Manager, and which programs use the card. `ttwind-info status` prints the same in a terminal.
   Neither wakes a card at rest.
-- Task Manager shows each card as an NPU (Windows 11 24H2 and later): load, dedicated memory in use, temperature,
-  driver version and PCI location. Work for the card does not pass through the graphics kernel of Windows,
+- Task Manager shows each card as an NPU (Windows 11 24H2 and later). Its graphs are compute, memory read, memory
+  write, copy to card and copy from card; four are visible at a time, and a click on the title of a graph chooses
+  another. Memory and copies are shares of what the memory and the slot can move. There are also the dedicated
+  memory in use, the temperature, the driver version and the PCI location. Work for the card does not pass through the graphics kernel of Windows,
   which is what Task Manager watches, so two small drivers and a service (`taskmgr/`) pass the numbers on.
   They do not touch the card, and Device Manager lists the card only once.
 - Load and memory in use come from the programs themselves, because neither the firmware nor the driver can
@@ -74,6 +76,9 @@ The driver now reads which connection the card is on, and leaves that range alon
   second one, and the setup program checks them all. This was tried with made-up cards only.
 - Device Manager lists the card under "Neural processors", the class of Windows for compute
   accelerators, instead of "System devices".
+- `ttwind-info check` looks for problems: the slot, hardware errors in the log of Windows, the firmware, the
+  memory, temperatures, and whether all 204 places of the network on the chip answer. These are the checks of
+  tt-metal's Linux tool `kmd_triage` that only read. `ttwind-info telemetry` lists all that the firmware reports.
 - `ttwind-info` shows the speed of the PCIe slot and what the firmware could not start.
   `ttwind-info bench` measures how fast data gets into the card's memory.
 - Device Manager shows the board as p100a, p150a, p150b, p300a, p300b or p300c. Other Blackhole boards get a
@@ -242,8 +247,9 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
   설치 창과 상태 창은 윈도우 표시 언어를 따라 영어, 한국어, 일본어, 중국어(간체, 번체), 독일어, 프랑스어, 스페인어로 나옵니다.
 - **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 부하, 메모리 사용량, 전력, 클럭, 온도, 전류와
   카드를 쓰는 프로그램을 보여 줍니다. 명령 창에서는 `ttwind-info status`로 봅니다. 둘 다 쉬는 카드를 깨우지 않습니다.
-- **작업 관리자에도 나옵니다.** 윈도우 11 24H2부터 카드마다 NPU로 나오고 부하, 전용 메모리 사용량, 온도, 드라이버
-  버전, 꽂힌 자리가 보입니다. 작은 드라이버 두 개와 서비스(`taskmgr/`)가 숫자만 전해 주고, 카드는 건드리지 않습니다.
+- **작업 관리자에도 나옵니다.** 윈도우 11 24H2부터 카드마다 NPU로 나옵니다. 그래프는 계산(Compute), 메모리 읽기와
+  쓰기(Memory read, Memory write), PC에서 카드로 복사(Copy to card), 카드에서 PC로 복사(Copy from card)입니다. 한 번에
+  네 개가 보이고, 그래프 제목을 누르면 다른 것으로 바꿀 수 있습니다. 전용 메모리 사용량, 온도, 드라이버 버전, 꽂힌 자리도 보입니다. 작은 드라이버 두 개와 서비스(`taskmgr/`)가 숫자만 전해 주고, 카드는 건드리지 않습니다.
   장치 관리자에는 카드가 하나로만 나옵니다.
 - **부하와 메모리 사용량은 프로그램이 알려 주는 값입니다.** 카드의 펌웨어도 드라이버도 이 값을 알 수 없어서,
   프로그램이 드라이버에 직접 알려야 합니다. [이 드라이버용 tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)이
@@ -253,6 +259,9 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 - **p300도 알아봅니다.** p300은 칩이 두 개라서 장치도 두 개로 나옵니다. 재시작은 두 칩을 함께 꺼 버리므로 드라이버가
   거절합니다. 흉내 낸 카드로만 시험했습니다.
 - **장치 관리자에서 찾기 쉽습니다.** "시스템 장치"가 아니라 윈도우의 AI 계산 장치 분류("Neural processors")에 나옵니다.
+- **카드에 문제가 있는지 점검합니다.** `ttwind-info check`가 슬롯, 윈도우에 남은 하드웨어 오류, 펌웨어, 메모리, 온도,
+  칩 안 통신망의 204곳이 모두 답하는지를 봅니다. tt-metal의 리눅스용 점검 도구 `kmd_triage`에서 읽기만 하는 점검을
+  옮긴 것입니다. `ttwind-info telemetry`는 펌웨어가 알려 주는 값을 모두 보여 줍니다.
 - **`ttwind-info`가 더 많이 알려 줍니다.** PCIe 슬롯의 속도와 펌웨어 오류를 보여 주고, `ttwind-info bench`로
   속도를 잴 수 있습니다.
 
