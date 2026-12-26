@@ -12,8 +12,9 @@ Not made or supported by Tenstorrent.
 | ttwind-info | Checks the driver and the card | `ttwind-info` in any command window |
 | ttwind-taskmgr | Shows the cards in Task Manager as NPUs. Load and memory come from the programs that use the card; those that do not tell read as 0 | Runs by itself, on Windows 11 24H2 and later |
 
-tt-smi is there only if it was built into the setup program. On p150 cards do not use `tt-smi -r` or
-the commands `reset`, `arcmsg` and `sysmemtest` of ttwind-info: they have not been tried there.
+tt-smi is there only if it was built into the setup program. `tt-smi -r` and `ttwind-info reset`
+restart the card without restarting the PC. They refuse while a program uses the card, and on a p300. The first
+program after that waits up to 40 seconds for the card.
 
 ## Folders
 
@@ -48,8 +49,8 @@ Tenstorrent가 만들거나 지원하지 않습니다.
 | ttwind-info | 드라이버와 카드를 점검합니다 | 아무 명령 창에서나 `ttwind-info` |
 | ttwind-taskmgr | 작업 관리자에 카드를 NPU로 보여 줍니다. 부하와 메모리는 카드를 쓰는 프로그램이 알려 주는 값이고, 알려 주지 않으면 0입니다 | 윈도우 11 24H2부터 저절로 돕니다 |
 
-tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. p150에서는 `tt-smi -r`과 ttwind-info의 `reset`,
-`arcmsg`, `sysmemtest` 명령을 쓰지 마세요. 아직 시험해 보지 않았습니다.
+tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. `tt-smi -r`이나 `ttwind-info reset`은 PC를 끄지 않고
+카드만 다시 시작합니다. 카드를 쓰는 프로그램이 있을 때와 p300에서는 거절합니다. 그 뒤 첫 프로그램은 길게는 40초쯤 기다립니다.
 
 ## 폴더
 

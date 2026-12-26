@@ -1931,7 +1931,8 @@ static int usage(void)
             "       ttwind-info tlbreadx addr=<a> xend=<x> yend=<y> [xstart=] [ystart=]\n"
             "                   [noc=] [mcast=] [ordering=] [linked=] [staticvc=] [wc=]\n"
             "                                         read u32, every TLB field settable\n"
-            "       ttwind-info arcmsg <hdr> [w1..w7] send raw ARC/SMC message\n"
+            "       ttwind-info arcmsg <hdr> [w1..w7] send any message to the firmware;\n"
+            "                                         only those whose meaning you know\n"
             "       ttwind-info arcstatus             probe ARC queue discovery\n"
             "       ttwind-info status                clock, power, temperatures\n"
             "       ttwind-info check                 look for problems with the card\n"
@@ -1939,7 +1940,7 @@ static int usage(void)
             "       ttwind-info sysmem                query host sysmem buffer\n"
             "       ttwind-info sysmemtest            sysmem write + NOC-readback test\n"
             "       ttwind-info bench                 measure the way into the card's memory\n"
-            "       ttwind-info reset                 reset the device\n"
+            "       ttwind-info reset                 restart the card, unless a program uses it\n"
             "With more than one card, card=<n> before the command chooses the one it is for\n"
             "(ttwind-info card=2 status); without it, that is the first.\n");
     return 2;

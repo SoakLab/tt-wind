@@ -4,9 +4,9 @@ Windows driver for Tenstorrent Blackhole PCIe cards. This is a fork of
 [InputNamePlz/tt-wind](https://github.com/InputNamePlz/tt-wind) in which one driver serves both
 p100 and p150 boards. It is a community project, not made or supported by Tenstorrent.
 
-> **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). Restarting the card
-> (`ttwind-info reset`) and sleep of the PC have not been tried on it. This version has
-> not run on a p100, p150b or p300; the p100a and the p300 were only simulated.
+> **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). Sleep of the PC
+> has not been tried on it. This version has not run on a p100, p150b or p300; the p100a and
+> the p300 were only simulated.
 
 [한국어 안내](#한국어-안내)
 
@@ -132,9 +132,14 @@ the driver version as 0.0.0 on Windows.
 - Windows only accepts this driver with Secure Boot off and test signing on. That makes the PC
   less secure.
 - A fault in the driver can freeze or restart the PC.
-- On p150 boards, do not run `ttwind-info reset`, `arcmsg` or `sysmemtest`. They have not been
-  tried there. During a reset a p150 leaves the PCIe bus for a moment, and nobody knows yet how
-  Windows takes that.
+- `ttwind-info reset` and `tt-smi -r` restart the card without restarting the PC. On a p150a with firmware
+  19.18 that worked all eight times, also right after a program was killed in the middle of a calculation, and
+  calculations were right afterwards. While a program uses the card, the reset is refused and the program goes on.
+  The first program after a reset waits up to 40 seconds for the card's Ethernet. On a p300 a reset is always refused.
+- Reset the card, or shut the PC down and start it again, when you change from a tt-metal made before
+  firmware 19.12 to a newer one or back. Each closes other ways into the card's memory, and they stay closed
+  until then. Without it, results are wrong.
+- `ttwind-info arcmsg` passes any message on to the firmware, except a reset. Send only those whose meaning you know.
 - The driver alone does not run models. That also takes Windows ports of tt-umd and tt-metal, both by the
   original author: [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) with the changes that go with
   this driver, and [tt-metal](https://github.com/InputNamePlz/tt-metal/tree/windows).
@@ -204,7 +209,7 @@ that file first.
 - Windows of 4 GiB into the card's memory. There are 201 windows of 2 MiB, which reach all of it.
 - Access of the card to a program's own memory. One buffer of up to 1 GiB, shared by all programs,
   takes its place.
-- A watchdog that resets the card when its firmware hangs. Windows would lose the card.
+- A watchdog that resets the card when its firmware hangs. On p150 boards it is the firmware that does the reset.
 - Power settings per program. The card's parts stay on while the driver runs, as they do on Linux
   for a program that asks for nothing else.
 - Events, the firmware's log and telemetry files.
@@ -215,8 +220,8 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 [원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 모두 쓰게 했습니다.
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
-> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. 카드 재시작(`ttwind-info reset`),
-> PC 절전은 해 보지 않았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
+> **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. PC 절전은
+> 해 보지 않았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
 
 **p150a에서 확인한 결과**
 
@@ -269,8 +274,13 @@ Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니�
 
 - 보안 부팅을 끄고 "테스트 서명"을 켜야 합니다. 그만큼 PC 보안이 약해집니다.
 - 드라이버에 문제가 있으면 PC가 멈추거나 다시 시작될 수 있습니다.
-- p150에서는 `ttwind-info`의 `reset`, `arcmsg`, `sysmemtest` 명령을 쓰지 마세요. 아직 시험해 보지
-  않았습니다.
+- `ttwind-info reset`이나 `tt-smi -r`로 PC를 끄지 않고 카드만 다시 시작할 수 있습니다. 펌웨어 19.18의 p150a에서
+  여덟 번 모두 되었고, 계산 도중 프로그램을 강제로 끊은 직후에도 되었으며, 그 뒤의 계산도 맞았습니다. 다른 프로그램이
+  카드를 쓰고 있으면 거절하고, 그 프로그램은 계속 돕니다. 다시 시작한 뒤 첫 프로그램은 카드의 이더넷이 준비될 때까지
+  길게는 40초쯤 기다립니다. p300에서는 항상 거절합니다.
+- 펌웨어 19.12보다 먼저 나온 tt-metal과 그 뒤에 나온 tt-metal을 바꿔 쓸 때는 카드를 다시 시작하거나 PC를 껐다
+  켜세요. 둘은 카드 메모리로 가는 통로를 서로 다르게 닫아 두고, 그것이 그때까지 남아서 계산 결과가 틀립니다.
+- `ttwind-info arcmsg`는 카드 재시작을 뺀 모든 메시지를 펌웨어에 그대로 전합니다. 뜻을 아는 것만 보내세요.
 - 드라이버만으로 AI 모델이 돌지는 않습니다. 원본 제작자의 윈도우용 tt-umd와 tt-metal도 필요합니다.
 
 **설치**
