@@ -144,7 +144,7 @@ TtWindGetDeviceInfo(
 /*
  * The ioctls that are answered while the card cannot be used, because it
  * is in the middle of a reset, hung, or its firmware is still starting.
- * None of them needs the hardware: some only look at what the driver
+ * None of them needs the tiles: some only look at what the driver
  * knows or at config space, the status reports leave out the registers,
  * UNMAP_BAR takes away a view of the card (RESET_DEVICE is refused while
  * there is one), and the two reset ioctls are the way out.
@@ -220,10 +220,11 @@ TtWindEvtIoDeviceControl(
      *
      * While the firmware is still starting, the card must be left alone
      * as well; tt-kmd does not even show the device before that is over.
+     * The same goes for a card that did not wake up from its rest.
      */
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     restricted = ctx->NeedsHwInit;
-    starting = ctx->FirmwarePending;
+    starting = ctx->FirmwarePending || ctx->PowerFailed;
     WdfWaitLockRelease(ctx->ArcLock);
 
     if ((restricted || starting) &&
@@ -265,6 +266,10 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_SMC_MSG:
         status = TtWindIoctlSmcMsg(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_SET_POWER_STATE:
+        status = TtWindIoctlSetPowerState(device, Request);
         break;
 
     case IOCTL_TTWIND_RESET_DEVICE:

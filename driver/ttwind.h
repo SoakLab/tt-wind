@@ -147,6 +147,9 @@
 #define TTWIND_BH_NOC_PCIE_OFFSET    (4ull << 58)
 #define TTWIND_BH_DMA_ADDRESS_LIMIT  ((1ull << 58) - 1)
 
+/* PowerFlags when nobody knows what the firmware has done. */
+#define TTWIND_POWER_UNKNOWN 0xFFFFFFFFu
+
 /*
  * One ARC (SMC) firmware mailbox message: 8 32-bit words, word 0 is the
  * header (message type in the low byte). Same layout as tt-kmd's
@@ -383,6 +386,26 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     WDFTIMER FirmwareTimer;
 
     /*
+     * Which parts of the card have power (arc.c TtWindPowerUpdate).
+     * OpenHandles lists the TTWIND_FILE_CONTEXT of every open handle;
+     * each says what its program needs. PowerFlags is what the firmware
+     * was last told, or TTWIND_POWER_UNKNOWN.
+     *
+     * PowerManaged is TRUE once the firmware has taken the first power
+     * message after a start. Without that the card is left as it is.
+     * PowerFailed is TRUE when it did not take a later one that a program
+     * depends on; the dispatcher then lets nothing reach the card, because
+     * a read of a tile without a clock can stop the PC. IdleTimer puts the
+     * card to rest a while after the last program is done with it. All
+     * guarded by ArcLock.
+     */
+    LIST_ENTRY OpenHandles;
+    UINT32     PowerFlags;
+    BOOLEAN    PowerManaged;
+    BOOLEAN    PowerFailed;
+    WDFTIMER   IdleTimer;
+
+    /*
      * Reset generation. Bumped (under StateLock) every time
      * RESET_DEVICE arms a reset, and when the card loses its power or its
      * driver (TtWindExpireHandles). Each open handle captures the value
@@ -452,10 +475,17 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_DEVICE_CONTEXT, TtWindGetDeviceContext
  * close a handle while a request on it is still at work; that request
  * must not leave a mapping or a window behind, because nobody would clean
  * it up.
+ *
+ * PowerFlags is what this handle asks for (TTWIND_POWER_*), and OpenEntry
+ * its place in the device's OpenHandles from create until EvtFileClose;
+ * both are guarded by ArcLock.
  */
 typedef struct _TTWIND_FILE_CONTEXT {
-    UINT64  ResetGeneration;
-    BOOLEAN Closed;
+    UINT64     ResetGeneration;
+    BOOLEAN    Closed;
+    BOOLEAN    Listed;
+    UINT32     PowerFlags;
+    LIST_ENTRY OpenEntry;
 } TTWIND_FILE_CONTEXT, *PTTWIND_FILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_FILE_CONTEXT, TtWindGetFileContext)
@@ -464,6 +494,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_FILE_CONTEXT, TtWindGetFileContext)
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD TtWindEvtDeviceAdd;
 EVT_WDF_DEVICE_FILE_CREATE TtWindEvtDeviceFileCreate;
+EVT_WDF_FILE_CLOSE TtWindEvtFileClose;
 
 /* device.c */
 EVT_WDF_DEVICE_PREPARE_HARDWARE TtWindEvtDevicePrepareHardware;
@@ -527,6 +558,11 @@ EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT TtWindEvtDeviceSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART TtWindEvtDeviceSelfManagedIoRestart;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND TtWindEvtDeviceSelfManagedIoSuspend;
 EVT_WDF_TIMER TtWindEvtFirmwareTimer;
+EVT_WDF_TIMER TtWindEvtIdleTimer;
+NTSTATUS TtWindPowerUpdate(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
+                           _In_ BOOLEAN RestNow);
+NTSTATUS TtWindIoctlSetPowerState(_In_ WDFDEVICE Device,
+                                  _In_ WDFREQUEST Request);
 VOID TtWindArcExpectFirmware(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 BOOLEAN TtWindArcBringUp(_In_ WDFDEVICE Device);
 NTSTATUS TtWindArcMsgSendSync(_In_ WDFDEVICE Device,

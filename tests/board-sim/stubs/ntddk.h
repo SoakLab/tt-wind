@@ -363,10 +363,12 @@ typedef struct {
 
 typedef struct {
     EVT_WDF_DEVICE_FILE_CREATE *EvtDeviceFileCreate;
+    EVT_WDF_FILE_CLOSE *EvtFileClose;
     EVT_WDF_FILE_CLEANUP       *EvtFileCleanup;
 } WDF_FILEOBJECT_CONFIG;
 #define WDF_FILEOBJECT_CONFIG_INIT(c, create, close, cleanup) \
-    ((c)->EvtDeviceFileCreate = (create), (c)->EvtFileCleanup = (cleanup))
+    ((c)->EvtDeviceFileCreate = (create), (c)->EvtFileClose = (close), \
+     (c)->EvtFileCleanup = (cleanup))
 
 typedef struct {
     int DispatchType;

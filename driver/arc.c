@@ -188,6 +188,7 @@ C_ASSERT(ARRAYSIZE(TtWindArcRouteOrder) == 3);
 #define TTWIND_ARC_MSG_ASIC_STATE0      0xA0u
 #define TTWIND_ARC_MSG_ASIC_STATE3     0xA3u
 #define TTWIND_ARC_MSG_POWER_SETTING    0x21u
+#define TTWIND_ARC_MSG_AICLK_LONG_IDLE  0x54u
 #define TTWIND_ARC_MSG_TEST             0x90u
 #define TTWIND_ARC_MSG_TRIGGER_RESET    0x56u
 
@@ -202,8 +203,12 @@ C_ASSERT(ARRAYSIZE(TtWindArcRouteOrder) == 3);
  * (chardev.c:1075-1077 with the aggregation in chardev.c:626-681).
  */
 #define TTWIND_ARC_POWER_VALIDITY       0x0Fu
-#define TTWIND_ARC_POWER_FLAGS_UP       0x7FFEu
+#define TTWIND_ARC_POWER_FLAGS_UP       TTWIND_POWER_DEFAULT
 #define TTWIND_ARC_POWER_FLAGS_DOWN     0x0000u
+
+/* How long nobody needs the card before it is put to rest (tt-kmd's
+ * idle_power_down_grace_ms). */
+#define TTWIND_POWER_REST_AFTER_MS      5000u
 
 /* Sleep for Microseconds at PASSIVE_LEVEL. */
 static VOID
@@ -910,19 +915,15 @@ TtWindArcExchange(
  * that require success check it themselves, and the SMC_MSG ioctl hands
  * it to userspace (matching tt-kmd's SMC_MSG POLL semantics, ioctl.h).
  *
- * Runs at PASSIVE_LEVEL. ArcLock serializes the mailbox.
+ * Runs at PASSIVE_LEVEL. ArcLock serializes the mailbox; the caller holds
+ * it (TtWindArcMsgSendSync takes it).
  */
-NTSTATUS
-TtWindArcMsgSendSync(
-    _In_ WDFDEVICE Device,
+static NTSTATUS
+TtWindArcMsgSendLocked(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
     _Inout_ PTTWIND_ARC_MSG Msg
     )
 {
-    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-    NTSTATUS status;
-
-    WdfWaitLockAcquire(ctx->ArcLock, NULL);
-
     /*
      * Restricted state (armed reset not yet recovered, see reset.c):
      * every access in an exchange is MMIO through BAR0 (kernel TLB
@@ -933,14 +934,30 @@ TtWindArcMsgSendSync(
      * blocks SMC_MSG etc.; this check is the guard for the paths that do
      * NOT go through dispatch - power-up and power-down.
      */
-    if (ctx->NeedsHwInit) {
-        status = STATUS_REINITIALIZATION_NEEDED;
-    } else if (ctx->KernelTlb == NULL || ctx->TlbRegs == NULL) {
-        status = STATUS_DEVICE_NOT_READY;
-    } else {
-        status = TtWindArcExchange(ctx, Msg);
+    if (Ctx->NeedsHwInit) {
+        return STATUS_REINITIALIZATION_NEEDED;
     }
+    if (Ctx->KernelTlb == NULL || Ctx->TlbRegs == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return TtWindArcExchange(Ctx, Msg);
+}
 
+NTSTATUS
+TtWindArcMsgSendSync(
+    _In_ WDFDEVICE Device,
+    _Inout_ PTTWIND_ARC_MSG Msg
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    const UINT32 type = Msg->Header & 0xFFu; /* the reply overwrites it */
+    NTSTATUS status;
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    status = TtWindArcMsgSendLocked(ctx, Msg);
+    if (type == TTWIND_ARC_MSG_POWER_SETTING) {
+        ctx->PowerFlags = TTWIND_POWER_UNKNOWN;
+    }
     WdfWaitLockRelease(ctx->ArcLock);
     return status;
 }
@@ -992,12 +1009,12 @@ TtWindArcTriggerReset(
 }
 
 /*
- * Send one kernel-internal message and require firmware success (a zero
- * response header, like arc_msg_send_sync's -EREMOTEIO check,
- * msgqueue.c:212-213).
+ * Send one kernel-internal message. A firmware that answers but refuses it
+ * is only logged: firmware before 18.12 does not know POWER_SETTING. It
+ * leaves everything on then, and nothing depends on the message.
  */
 static NTSTATUS
-TtWindArcSendChecked(
+TtWindArcSendLogged(
     _In_ WDFDEVICE Device,
     _In_ UINT32 Header,
     _In_ const char *What
@@ -1021,7 +1038,6 @@ TtWindArcSendChecked(
     if (msg.Header != 0) {
         KdPrint(("ttwind: ARC message %s (0x%08X): firmware status "
                  "0x%08X\n", What, Header, msg.Header));
-        return STATUS_DEVICE_PROTOCOL_ERROR;
     }
     return STATUS_SUCCESS;
 }
@@ -1047,13 +1063,13 @@ TtWindArcPowerUp(
 {
     NTSTATUS status;
 
-    status = TtWindArcSendChecked(Device, TTWIND_ARC_MSG_ASIC_STATE0,
+    status = TtWindArcSendLogged(Device, TTWIND_ARC_MSG_ASIC_STATE0,
                                   "ASIC_STATE0");
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    return TtWindArcSendChecked(
+    return TtWindArcSendLogged(
         Device,
         TTWIND_ARC_MSG_POWER_SETTING |
             (TTWIND_ARC_POWER_VALIDITY << 8) |
@@ -1073,15 +1089,140 @@ TtWindArcPowerDown(
     _In_ WDFDEVICE Device
     )
 {
-    (VOID)TtWindArcSendChecked(
+    (VOID)TtWindArcSendLogged(
         Device,
         TTWIND_ARC_MSG_POWER_SETTING |
             (TTWIND_ARC_POWER_VALIDITY << 8) |
             ((UINT32)TTWIND_ARC_POWER_FLAGS_DOWN << 16),
         "POWER_SETTING(down)");
 
-    (VOID)TtWindArcSendChecked(Device, TTWIND_ARC_MSG_ASIC_STATE3,
+    (VOID)TtWindArcSendLogged(Device, TTWIND_ARC_MSG_ASIC_STATE3,
                                "ASIC_STATE3");
+}
+
+/*
+ * TtWindPowerUpdate - give the card the power that the open handles ask
+ * for together (tt-kmd: tenstorrent_update_power_state_locked, chardev.c).
+ *
+ * More power goes out at once, so a program that has just opened the card
+ * finds it awake. When nobody needs anything, the card is put to rest only
+ * after TTWIND_POWER_REST_AFTER_MS, by IdleTimer: programs often close the
+ * card and open it again right away. RestNow is TRUE in that timer.
+ *
+ * Rest begins with AICLK_GO_LONG_IDLE. The firmware keeps the highest
+ * clock from a program's AICLK_GO_BUSY until it gets this message, and a
+ * program that was killed never sent it. (tt-kmd does not do this.)
+ *
+ * Handles from before a reset or a sleep do not count. Nothing is sent
+ * while the card starts, stops or resets; TtWindArcBringUp comes back
+ * here when it is up. Caller holds ArcLock.
+ */
+NTSTATUS
+TtWindPowerUpdate(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ BOOLEAN RestNow
+    )
+{
+    PLIST_ENTRY entry;
+    TTWIND_ARC_MSG msg;
+    UINT32 wanted = 0;
+    NTSTATUS status;
+
+    if (!Ctx->PowerManaged || Ctx->NeedsHwInit || Ctx->FirmwarePending ||
+        Ctx->Stopping) {
+        return STATUS_SUCCESS;
+    }
+
+    for (entry = Ctx->OpenHandles.Flink; entry != &Ctx->OpenHandles;
+         entry = entry->Flink) {
+        const TTWIND_FILE_CONTEXT *file =
+            CONTAINING_RECORD(entry, TTWIND_FILE_CONTEXT, OpenEntry);
+
+        if (file->ResetGeneration == Ctx->ResetGeneration) {
+            wanted |= file->PowerFlags;
+        }
+    }
+
+    if (wanted == Ctx->PowerFlags) {
+        return STATUS_SUCCESS;
+    }
+    if (wanted == 0) {
+        if (!RestNow) {
+            (VOID)WdfTimerStart(
+                Ctx->IdleTimer,
+                WDF_REL_TIMEOUT_IN_MS(TTWIND_POWER_REST_AFTER_MS));
+            return STATUS_SUCCESS;
+        }
+        RtlZeroMemory(&msg, sizeof(msg));
+        msg.Header = TTWIND_ARC_MSG_AICLK_LONG_IDLE;
+        (VOID)TtWindArcMsgSendLocked(Ctx, &msg);
+    }
+
+    RtlZeroMemory(&msg, sizeof(msg));
+    msg.Header = TTWIND_ARC_MSG_POWER_SETTING |
+                 (TTWIND_ARC_POWER_VALIDITY << 8) | (wanted << 16);
+    status = TtWindArcMsgSendLocked(Ctx, &msg);
+
+    /*
+     * An answer other than 0 means that some part did not follow, for
+     * instance one GDDR chip that has failed, or that the firmware is
+     * older than 18.12, does not know this message and leaves everything
+     * on. Either way the card stays usable, as with tt-kmd.
+     */
+    KdPrint(("ttwind: power flags 0x%04X: 0x%08X, firmware status 0x%08X\n",
+             wanted, status, msg.Header));
+    Ctx->PowerFlags = NT_SUCCESS(status) ? wanted : TTWIND_POWER_UNKNOWN;
+    Ctx->PowerFailed = !NT_SUCCESS(status) && wanted != 0;
+    TtWindUpdateTlbGate(Ctx);
+    return status;
+}
+
+/* Nobody has needed the card for a while, unless somebody has come back. */
+VOID
+TtWindEvtIdleTimer(
+    _In_ WDFTIMER Timer
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx =
+        TtWindGetDeviceContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    (VOID)TtWindPowerUpdate(ctx, TRUE);
+    WdfWaitLockRelease(ctx->ArcLock);
+}
+
+/*
+ * Handler for IOCTL_TTWIND_SET_POWER_STATE - what this handle needs from
+ * now on.
+ */
+NTSTATUS
+TtWindIoctlSetPowerState(
+    _In_ WDFDEVICE Device,
+    _In_ WDFREQUEST Request
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
+    WDFFILEOBJECT fileObject = WdfRequestGetFileObject(Request);
+    TTWIND_SET_POWER_STATE_IN *in;
+    NTSTATUS status;
+
+    if (fileObject == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
+                                           (PVOID *)&in, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (in->PowerFlags > TTWIND_POWER_ALL || in->Reserved != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    TtWindGetFileContext(fileObject)->PowerFlags = in->PowerFlags;
+    status = TtWindPowerUpdate(ctx, FALSE);
+    WdfWaitLockRelease(ctx->ArcLock);
+    return status;
 }
 
 /*
@@ -1097,6 +1238,8 @@ TtWindArcExpectFirmware(
 {
     Ctx->NeedsHwInit = FALSE;
     Ctx->FirmwarePending = TRUE;
+    Ctx->PowerManaged = FALSE;
+    Ctx->PowerFailed = FALSE;
     Ctx->FirmwareDeadline = TtWindArcDeadline(TTWIND_ARC_BOOT_TIMEOUT_MS);
     TtWindUpdateTlbGate(Ctx);
 }
@@ -1176,7 +1319,10 @@ TtWindArcBringUp(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     ctx->FirmwarePending = FALSE;
+    ctx->PowerManaged = NT_SUCCESS(status);
+    ctx->PowerFlags = TTWIND_ARC_POWER_FLAGS_UP;
     TtWindUpdateTlbGate(ctx);
+    (VOID)TtWindPowerUpdate(ctx, FALSE); /* nobody may need it yet */
     WdfWaitLockRelease(ctx->ArcLock);
 
     return TRUE;

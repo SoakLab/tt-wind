@@ -83,6 +83,7 @@ TtWindMappingInitDevice(
     NTSTATUS status;
 
     InitializeListHead(&ctx->MappingList);
+    InitializeListHead(&ctx->OpenHandles);
     RtlInitializeBitMap(&ctx->TlbBitmap, ctx->TlbBitmapBits,
                         TTWIND_BH_TLB_2M_COUNT);
     RtlClearAllBits(&ctx->TlbBitmap);

@@ -115,7 +115,7 @@ TtWindEvtDeviceAdd(
      */
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig,
                                TtWindEvtDeviceFileCreate,
-                               WDF_NO_EVENT_CALLBACK, /* close   */
+                               TtWindEvtFileClose,
                                TtWindEvtFileCleanup);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             TTWIND_FILE_CONTEXT);
@@ -158,6 +158,15 @@ TtWindEvtDeviceAdd(
         return status;
     }
 
+    /* And the one that puts the card to rest; the same rules apply. */
+    timerConfig.EvtTimerFunc = TtWindEvtIdleTimer;
+    status = WdfTimerCreate(&timerConfig, &attributes,
+                            &TtWindGetDeviceContext(device)->IdleTimer);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("ttwind: WdfTimerCreate failed 0x%08X\n", status));
+        return status;
+    }
+
     status = TtWindQueueInitialize(device);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -186,9 +195,10 @@ TtWindEvtDeviceAdd(
  * bumps the device generation; the ioctl dispatcher (queue.c) then
  * fails everything from stale handles with STATUS_DEVICE_REMOVED.
  *
- * The plain 64-bit read is safe: aligned, and a create racing a reset
- * at worst captures the pre-bump value, making the handle immediately
- * stale - the same outcome as opening just before the reset.
+ * It also wakes the card if that is at rest, before the program can do
+ * anything with it. If this fails, the open still succeeds, and the
+ * dispatcher refuses what needs the card (Ctx->PowerFailed): the status
+ * reports stay available to find out why.
  */
 VOID
 TtWindEvtDeviceFileCreate(
@@ -199,8 +209,38 @@ TtWindEvtDeviceFileCreate(
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
 
-    TtWindGetFileContext(FileObject)->ResetGeneration =
-        ctx->ResetGeneration;
+    PTTWIND_FILE_CONTEXT file = TtWindGetFileContext(FileObject);
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    file->ResetGeneration = ctx->ResetGeneration;
+    file->PowerFlags = TTWIND_POWER_DEFAULT;
+    file->Listed = TRUE;
+    InsertTailList(&ctx->OpenHandles, &file->OpenEntry);
+    (VOID)TtWindPowerUpdate(ctx, FALSE);
+    WdfWaitLockRelease(ctx->ArcLock);
 
     WdfRequestComplete(Request, STATUS_SUCCESS);
+}
+
+/*
+ * TtWindEvtFileClose - the handle is gone, and so are its requests and
+ * its views of the card (EvtFileCleanup came first). From now on it does
+ * not count when the card's power is decided.
+ */
+VOID
+TtWindEvtFileClose(
+    _In_ WDFFILEOBJECT FileObject
+    )
+{
+    PTTWIND_DEVICE_CONTEXT ctx =
+        TtWindGetDeviceContext(WdfFileObjectGetDevice(FileObject));
+    PTTWIND_FILE_CONTEXT file = TtWindGetFileContext(FileObject);
+
+    WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    if (file->Listed) {
+        RemoveEntryList(&file->OpenEntry);
+        file->Listed = FALSE;
+        (VOID)TtWindPowerUpdate(ctx, FALSE);
+    }
+    WdfWaitLockRelease(ctx->ArcLock);
 }

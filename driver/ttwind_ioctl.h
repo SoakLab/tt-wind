@@ -15,7 +15,7 @@
  * numbers (as this header always said), RESET_DEVICE uses the firmware's
  * own reset on p150 boards, and a TLB window can be declared for reads or
  * for writes (Direction, a reserved byte before). No structure changed
- * its size.
+ * its size. SET_POWER_STATE is new in 100.4.3.0.
  */
 
 #pragma once
@@ -76,6 +76,8 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x80D, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_TTWIND_LINK_STATUS \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x80E, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_TTWIND_SET_POWER_STATE \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* A PCI device decodes at most six 32-bit BARs. */
 #define TTWIND_MAX_BARS 6u
@@ -452,6 +454,37 @@ typedef struct _TTWIND_SYSMEM_STATUS_OUT {
 typedef struct _TTWIND_SMC_MSG_INOUT {
     unsigned int Message[8];
 } TTWIND_SMC_MSG_INOUT;
+
+/*
+ * Input of IOCTL_TTWIND_SET_POWER_STATE. No output buffer.
+ *
+ * Which parts of the card this handle needs. The card gets what all open
+ * handles together ask for, as with tt-kmd. A new handle asks for
+ * TTWIND_POWER_DEFAULT, so a program that never sends this ioctl finds
+ * everything on. When nobody asks for anything any more, because the last
+ * handle has closed or by this ioctl, the driver waits five seconds and
+ * then puts the card to rest: lowest clock, compute cores and GDDR
+ * interface off. The next handle wakes it before its open returns.
+ *
+ * A handle that has given up a part must not touch it: an access to a
+ * tile without a clock can freeze the PC. Reading the firmware's telemetry
+ * is safe in any state.
+ *
+ * When the firmware does not take the message that wakes the card, this
+ * call fails, and everything that could reach the card fails with
+ * STATUS_DEVICE_NOT_READY until a later try succeeds.
+ */
+#define TTWIND_POWER_MAX_AI_CLK       (1u << 0) /* the highest AI clock  */
+#define TTWIND_POWER_MRISC_PHY_WAKEUP (1u << 1) /* the GDDR interface    */
+#define TTWIND_POWER_TENSIX_ENABLE    (1u << 2) /* the compute cores     */
+#define TTWIND_POWER_L2CPU_ENABLE     (1u << 3) /* the big RISC-V cores  */
+#define TTWIND_POWER_ALL              0x7FFFu   /* and what may follow   */
+#define TTWIND_POWER_DEFAULT (TTWIND_POWER_ALL & ~TTWIND_POWER_MAX_AI_CLK)
+
+typedef struct _TTWIND_SET_POWER_STATE_IN {
+    unsigned int PowerFlags;     /* TTWIND_POWER_*, at most POWER_ALL */
+    unsigned int Reserved;       /* must be 0 */
+} TTWIND_SET_POWER_STATE_IN;
 
 /*
  * Input of IOCTL_TTWIND_RESET_DEVICE. No output buffer.

@@ -117,6 +117,9 @@ static struct {
     UINT32  Request[8];
     UINT32  Messages[64];     /* headers it received, in order             */
     UINT32  MessageCount;
+    BOOLEAN OldFirmware;      /* before 18.12: no message 0x21           */
+    BOOLEAN Busy;             /* 0x52 came, and no 0x54 since            */
+    UINT32  Power;            /* flags of the last 0x21                  */
 
     UINT32  Reads;            /* BAR accesses                              */
     UINT32  Accesses;
@@ -350,6 +353,9 @@ static void RunFirmware(BOOLEAN Doorbell)
             response = q + 8 + (n + q[5] % n) * 8;
             memset(response, 0, 32);           /* header 0 = success     */
             response[1] = Card.Request[1] + 1;
+            if (Card.OldFirmware && (Card.Request[0] & 0xFF) == 0x21) {
+                response[0] = 0xFF;            /* unknown message       */
+            }
             response[7] = Card.Request[0];     /* which one this answers */
             q[5] = (q[5] + 1) % (2 * n);
             Doorbell = TRUE;                   /* and on to the next one */
@@ -362,6 +368,13 @@ static void RunFirmware(BOOLEAN Doorbell)
         q[4] = (q[4] + 1) % (2 * n);
         if (Card.MessageCount < ARRAYSIZE(Card.Messages)) {
             Card.Messages[Card.MessageCount++] = Card.Request[0];
+        }
+        switch (Card.Request[0] & 0xFF) {
+        case 0x52: Card.Busy = TRUE;  break;
+        case 0x54: Card.Busy = FALSE; break;
+        case 0x21:
+            Card.Power = Card.OldFirmware ? 0x7FFF : Card.Request[0] >> 16;
+            break;
         }
         if (Card.Request[0] == 0xA3) {
             CHECK(CardViews == 0); /* the power goes next */
@@ -562,7 +575,10 @@ static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
 static WDFDEVICE Device;
 static PTTWIND_DEVICE_CONTEXT Ctx;
 static struct SIM_LOCK Locks[2];
-static struct SIM_TIMER Timer;
+static struct SIM_TIMER Timers[2];
+#define Timer (Timers[0]) /* waits for the firmware  */
+#define Rest  (Timers[1]) /* puts the card to rest   */
+static UINT32 TimersCreated;
 static struct SIM_QUEUE Queue;
 static BOOLEAN QueueRunning;
 static BOOLEAN QueueBusy;  /* a request from the queue is at work */
@@ -911,9 +927,10 @@ NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *Config,
     /* The callback takes wait locks, and must not wait for the queue. */
     CHECK(Attributes->ExecutionLevel == WdfExecutionLevelPassive);
     CHECK(!Config->AutomaticSerialization && Config->Period == 0);
-    Timer.Callback = Config->EvtTimerFunc;
-    Timer.Parent = Attributes->ParentObject;
-    *NewTimer = &Timer;
+    CHECK(TimersCreated < ARRAYSIZE(Timers));
+    Timers[TimersCreated].Callback = Config->EvtTimerFunc;
+    Timers[TimersCreated].Parent = Attributes->ParentObject;
+    *NewTimer = &Timers[TimersCreated++];
     return STATUS_SUCCESS;
 }
 
@@ -1087,10 +1104,18 @@ static void Advance(UINT64 Milliseconds)
 {
     UINT64 end = Card.Now + Milliseconds * MS;
 
-    while (Timer.Armed && Timer.Due <= end) {
-        Card.Now = max(Card.Now, Timer.Due);
-        Timer.Armed = FALSE;
-        Timer.Callback(&Timer);
+    for (;;) {
+        struct SIM_TIMER *next = &Timers[0];
+
+        if (!next->Armed || (Timers[1].Armed && Timers[1].Due < next->Due)) {
+            next = &Timers[1];
+        }
+        if (!next->Armed || next->Due > end) {
+            break;
+        }
+        Card.Now = max(Card.Now, next->Due);
+        next->Armed = FALSE;
+        next->Callback(next);
         Quiet();
     }
     Card.Now = max(Card.Now, end);
@@ -1122,7 +1147,8 @@ static void Install(const BOARD *Board)
 {
     memset(&Card, 0, sizeof(Card));
     memset(Locks, 0, sizeof(Locks));
-    memset(&Timer, 0, sizeof(Timer));
+    memset(Timers, 0, sizeof(Timers));
+    TimersCreated = 0;
     memset(&Raw, 0, sizeof(Raw));
     memset(&Translated, 0, sizeof(Translated));
     LocksCreated = 0;
@@ -1176,7 +1202,7 @@ static void PowerOff(void)
     QueueRunning = FALSE;
     CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Exit(Device, WdfPowerDeviceD3)));
     Quiet();
-    CHECK(!Timer.Armed && CardViews == 0);
+    CHECK(!Timer.Armed && !Rest.Armed && CardViews == 0);
     CHECK(OffBus() || (Config16(COMMAND) & 4) == 0);
 }
 
@@ -1187,22 +1213,33 @@ static void PowerDown(void)
     PowerOff();
 }
 
-static void Open(WDFFILEOBJECT File)
-{
-    struct SIM_REQUEST request = { 0 };
-
-    memset(File, 0, sizeof(TTWIND_FILE_CONTEXT)); /* as KMDF does */
-    FileConfig.EvtDeviceFileCreate(Device, &request, File);
-    CHECK(request.Completed == 1 && request.Status == STATUS_SUCCESS);
-}
-
 static void Close(WDFFILEOBJECT File)
 {
     FileConfig.EvtFileCleanup(File);
     Quiet();
+    FileConfig.EvtFileClose(File);
+    Quiet();
 }
 
-static void CloseA(void) { Close(A); }
+static void Open(WDFFILEOBJECT File)
+{
+    struct SIM_REQUEST request = { 0 };
+
+    if (((TTWIND_FILE_CONTEXT *)File)->Listed) {
+        Close(File);
+    }
+    memset(File, 0, sizeof(TTWIND_FILE_CONTEXT)); /* as KMDF does */
+    FileConfig.EvtDeviceFileCreate(Device, &request, File);
+    CHECK(request.Completed == 1 && request.Status == STATUS_SUCCESS);
+    Quiet();
+}
+
+/* Windows sends the close only when no request of the handle is left. */
+static void CloseA(void)
+{
+    FileConfig.EvtFileCleanup(A);
+    Quiet();
+}
 
 static void Start(const BOARD *Board)
 {
@@ -1237,7 +1274,7 @@ static void Stop(void)
     for (i = 0; i < ARRAYSIZE(Maps); i++) {
         CHECK(Maps[i].Va == NULL);
     }
-    CHECK(HostVa == NULL && !Timer.Armed);
+    CHECK(HostVa == NULL && !Timer.Armed && !Rest.Armed);
     CHECK(PoolBlocks == 0 && Mdls == 0 && CardViews == 0 && HostViews == 0);
     CHECK(Card.ReservedHits == 0);
     free(Ctx);
@@ -1369,6 +1406,13 @@ static NTSTATUS PostReset(WDFFILEOBJECT File)
     return Ioctl(File, IOCTL_TTWIND_POST_RESET, &in, sizeof(in), NULL, 0);
 }
 
+static NTSTATUS SetPower(WDFFILEOBJECT File, UINT32 Flags)
+{
+    TTWIND_SET_POWER_STATE_IN in = { Flags, 0 };
+
+    return Ioctl(File, IOCTL_TTWIND_SET_POWER_STATE, &in, sizeof(in), NULL, 0);
+}
+
 static TTWIND_ARC_STATUS_OUT ArcStatus(void)
 {
     TTWIND_ARC_STATUS_OUT out;
@@ -1431,6 +1475,17 @@ static void CheckUp(BOOLEAN FirmwareTalks)
     CHECK(FreeTlb(A, id) == STATUS_SUCCESS);
 }
 
+/* Usable, whatever messages the firmware has had. */
+static void CheckUpAgain(void)
+{
+    UINT32 id;
+
+    CHECK(QuerySysmem().TotalSize == HOST_SIZE);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS && !LastQueued);
+    CHECK(FreeTlb(A, id) == STATUS_SUCCESS);
+}
+
 /* Only the requests that do not need the card, and no access to it. */
 static void CheckRefused(NTSTATUS Expected)
 {
@@ -1444,7 +1499,8 @@ static void CheckRefused(NTSTATUS Expected)
     CHECK(ConfigureTlb(A, 0, 0) == Expected && LastQueued);
     CHECK(MapBar(A, 0, 0, &va) == Expected);
     CHECK(Message(0x90, 0, &id) == Expected);
-    CHECK(QuerySysmem().TotalSize == 0);
+    /* A card at rest still has its window to the PC's memory. */
+    CHECK(QuerySysmem().TotalSize == (Ctx->PowerFailed ? HOST_SIZE : 0));
     CHECK(Ioctl(A, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
                 sizeof(info)) == STATUS_SUCCESS);
     CHECK(Unmap(A, 0x1234000) == STATUS_NOT_FOUND);
@@ -2059,12 +2115,169 @@ static void TestClosedMeanwhile(void)
             Close(A);
         }
         CHECK(CardViews == 0 && HostViews == 0 && PoolBlocks == 0);
+        if (((TTWIND_FILE_CONTEXT *)A)->Listed) {
+            FileConfig.EvtFileClose(A);
+        }
         Open(A);
     }
     CHECK(closed == 7); /* ALLOCATE_TLB has no middle */
     for (i = 0; i < 201; i++) {
         CHECK(AllocateTlb(B, &id) == STATUS_SUCCESS);
     }
+    Stop();
+}
+
+/* The card rests while nobody needs it, and is awake before anybody can. */
+static void TestRest(void)
+{
+    UINT32 answer, count, id;
+
+    /* Nobody opens it after the start. */
+    Install(&P150);
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(TRUE);
+    CHECK(Card.Power == 0x7FFE && Rest.Armed);
+    Advance(4900);
+    CHECK(Card.Power == 0x7FFE);
+    Advance(200);
+    CHECK(Card.Power == 0);
+
+    /* Awake as soon as the open returns, for as long as one is open. */
+    Open(A);
+    CHECK(Card.Power == 0x7FFE);
+    CheckUpAgain();
+    Open(B);
+    CHECK(Message(0x52, 0, &answer) == STATUS_SUCCESS && Card.Busy);
+    Close(A);
+    Advance(60000);
+    CHECK(Card.Power == 0x7FFE && Card.Busy && !Rest.Armed);
+
+    /* B is killed: it never said that it is done. */
+    Close(B);
+    Advance(4000);
+    CHECK(Card.Power == 0x7FFE && Card.Busy);
+    count = Card.MessageCount;
+    Open(A); /* back in time, so the firmware hears nothing of it */
+    Advance(3000);
+    CHECK(Card.MessageCount == count && Card.Power == 0x7FFE);
+    Close(A);
+    Advance(4900);
+    CHECK(Card.Power == 0x7FFE); /* five seconds from the last close */
+    Advance(200);
+    CHECK(Card.Power == 0 && !Card.Busy);
+    CHECK(Card.Messages[Card.MessageCount - 2] == 0x54);
+    CHECK(Card.Messages[Card.MessageCount - 1] == 0x00000F21);
+
+    /* A sleep of the PC, and the card is up again after it. */
+    PowerDown();
+    ChipReset();
+    ConfigByWindows();
+    Card.PowerOnAt = Card.Now;
+    PowerUp(FALSE);
+    CHECK(Card.Power == 0x7FFE);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+    Open(A);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+
+    /* A handle from before a reset does not keep the card awake. */
+    Open(B);
+    CHECK(ResetDevice(B) == STATUS_SUCCESS);
+    Advance(2000);
+    CHECK(PostReset(B) == STATUS_SUCCESS && Card.Power == 0x7FFE);
+    Close(B);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+    Stop();
+}
+
+static void TestPowerRequests(void)
+{
+    TTWIND_SET_POWER_STATE_IN bad = { 2, 1 };
+    UINT32 answer, count;
+
+    Start(&P150);
+    CHECK(SetPower(A, 0x8000) == STATUS_INVALID_PARAMETER);
+    CHECK(Ioctl(A, IOCTL_TTWIND_SET_POWER_STATE, &bad, sizeof(bad), NULL, 0) ==
+          STATUS_INVALID_PARAMETER);
+    count = Card.MessageCount;
+    CHECK(SetPower(A, 0) == STATUS_SUCCESS);
+    CHECK(Card.MessageCount == count); /* B needs it all */
+    CHECK(SetPower(B, TTWIND_POWER_TENSIX_ENABLE) == STATUS_SUCCESS);
+    CHECK(Card.Power == 4);
+    CHECK(SetPower(A, TTWIND_POWER_MRISC_PHY_WAKEUP) == STATUS_SUCCESS);
+    CHECK(Card.Power == 6);
+    CHECK(SetPower(A, 0) == STATUS_SUCCESS && Card.Power == 4);
+    CHECK(SetPower(B, 0) == STATUS_SUCCESS && Card.Power == 4);
+    Advance(5100);
+    CHECK(Card.Power == 0);
+    CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS); /* both still open */
+
+    /* A power message that a program sends by itself. */
+    CHECK(Message(0x7FFF0F21, 0, &answer) == STATUS_SUCCESS);
+    CHECK(Card.Power == 0x7FFF);
+    CHECK(SetPower(A, 0) == STATUS_SUCCESS);
+    Advance(5100);
+    CHECK(Card.Power == 0);
+    Stop();
+}
+
+/* It does not wake up: nothing may reach a tile then. */
+static void TestDoesNotWake(void)
+{
+    UINT32 id;
+
+    Start(&P150);
+    Close(A);
+    Close(B);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+    Card.Board.AnswerUs = 5000000;
+    Open(A);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    CHECK(ArcStatus().Stage == TTWIND_ARC_STAGE_QUEUE_OK);
+    Card.Board.AnswerUs = 50;
+    Advance(10000);
+    CheckRefused(STATUS_DEVICE_NOT_READY);
+    Open(B); /* a second try */
+    CHECK(Card.Power == 0x7FFE);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS && !LastQueued);
+
+    /* The same for a program that has it open all the time. */
+    CHECK(SetPower(A, 0) == STATUS_SUCCESS);
+    CHECK(SetPower(B, 0) == STATUS_SUCCESS);
+    Advance(6000);
+    CHECK(Card.Power == 0);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS && !LastQueued);
+    Card.Board.AnswerUs = 5000000;
+    CHECK(!NT_SUCCESS(SetPower(A, TTWIND_POWER_DEFAULT)));
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_DEVICE_NOT_READY);
+    Card.Board.AnswerUs = 50;
+    Advance(10000);
+    Open(B);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS && !LastQueued);
+    Stop();
+}
+
+/* Firmware 18.10 has no power message, but it keeps the clock up as well. */
+static void TestRestOldFirmware(void)
+{
+    UINT32 answer;
+
+    Install(&P150);
+    Card.OldFirmware = TRUE;
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    PowerUp(TRUE);
+    Open(A);
+    CheckUpAgain();
+    CHECK(Message(0x52, 0, &answer) == STATUS_SUCCESS && Card.Busy);
+    Close(A);
+    Advance(6000);
+    CHECK(!Card.Busy);
+    Open(A);
+    CheckUpAgain();
+    CHECK(Message(0x90, 0, &answer) == STATUS_SUCCESS);
     Stop();
 }
 
@@ -2131,6 +2344,10 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "reset that never comes, then a restart",         TestResetNeverComes },
     { "reset by a message from a program",              TestResetByMessage },
     { "handle closed while a request is at work",       TestClosedMeanwhile },
+    { "rest while nobody needs the card",               TestRest },
+    { "rest with a firmware from before 18.12",         TestRestOldFirmware },
+    { "programs that say what they need",               TestPowerRequests },
+    { "card that does not wake up",                     TestDoesNotWake },
     { "window that does not lead to the buffer",        TestBadWindow },
     { "power cable, link and host memory reports",      TestReports },
 };

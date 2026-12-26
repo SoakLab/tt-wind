@@ -408,6 +408,7 @@ TtWindEvtDeviceD0Exit(
      * stopped.
      */
     (VOID)WdfTimerStop(ctx->FirmwareTimer, TRUE);
+    (VOID)WdfTimerStop(ctx->IdleTimer, TRUE);
 
     /*
      * Windows does not promise to stop programs before a device goes to
