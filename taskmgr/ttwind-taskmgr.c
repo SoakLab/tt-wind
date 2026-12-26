@@ -8,7 +8,9 @@
 //   taken away is noticed. The devices stay when this program ends.
 // - Windows counts an engine as busy only while it has work from a program.
 //   For each of those devices, this submits a packet ten times a second;
-//   ttwindtm.sys keeps each one for as long as the card's power calls for.
+//   ttwindtm.sys keeps each one for as long as the load of the card calls
+//   for. Likewise it holds as much of the device's memory as is in use on
+//   the card. Nothing is stored there.
 //
 // From a command window:
 //
@@ -17,9 +19,11 @@
 //   ttwind-taskmgr run [N]  does the work of the service, for N seconds (administrator)
 
 #include <windows.h>
+#include <winioctl.h>
 #include <winternl.h>
 #include <initguid.h>
 #include <devpropdef.h>
+#include <devpkey.h>
 #include <cfgmgr32.h>
 #include <setupapi.h>
 #include <newdev.h>
@@ -86,15 +90,50 @@ static void DeviceId(PCWSTR Link, WCHAR Id[MAX_DEVICE_ID_LEN])
     Id[at] = 0;
 }
 
+// "&DEV_B140&SUBSYS_00401E52" of the card makes the first hardware ID, the plain one follows.
+static DWORD HardwareIds(PCWSTR Link, WCHAR Ids[2 * MAX_DEVICE_ID_LEN])
+{
+    PCWSTR board = wcsstr(Link, L"&DEV_"), end = board ? wcsstr(board, L"&REV_") : NULL;
+    WCHAR *at = Ids;
+
+    ZeroMemory(Ids, 2 * MAX_DEVICE_ID_LEN * sizeof *Ids);
+    if (end && end - board < 60) {
+        at += swprintf_s(at, MAX_DEVICE_ID_LEN, L"%ls%.*ls", TTWINDTM_HARDWARE_ID, (int)(end - board), board) + 1;
+    }
+    at += swprintf_s(at, MAX_DEVICE_ID_LEN, L"%ls", TTWINDTM_HARDWARE_ID) + 2;
+    return (DWORD)(at - Ids) * sizeof *Ids;
+}
+
+// Where the card sits, in the words of Windows ("PCI bus 2, device 0, function 0").
+static void CopyLocation(PCWSTR Link, HDEVINFO Set, SP_DEVINFO_DATA *Device)
+{
+    WCHAR id[MAX_DEVICE_ID_LEN], location[200];
+    ULONG idSize = sizeof id, size = sizeof location;
+    DEVPROPTYPE type;
+    DEVINST card;
+
+#ifdef TTWINDTM_DEMO
+    static const WCHAR made[] = L"PCI bus 2, device 0, function 0";
+    SetupDiSetDeviceRegistryPropertyW(Set, Device, SPDRP_LOCATION_INFORMATION, (const BYTE *)made, sizeof made);
+#endif
+    if (CM_Get_Device_Interface_PropertyW(Link, &DEVPKEY_Device_InstanceId, &type, (PBYTE)id, &idSize, 0) == CR_SUCCESS
+        && CM_Locate_DevNodeW(&card, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+        && CM_Get_DevNode_Registry_PropertyW(card, CM_DRP_LOCATION_INFORMATION, NULL, location, &size, 0) == CR_SUCCESS) {
+        SetupDiSetDeviceRegistryPropertyW(Set, Device, SPDRP_LOCATION_INFORMATION, (const BYTE *)location, size);
+    }
+}
+
 static DWORD AddCard(PCWSTR Link, PCWSTR Id)
 {
-    static const WCHAR hardware[] = TTWINDTM_HARDWARE_ID L"\0";
+    WCHAR hardware[2 * MAX_DEVICE_ID_LEN];
+    DWORD hardwareSize = HardwareIds(Link, hardware);
     HDEVINFO set = SetupDiCreateDeviceInfoList(&computeAccelerator, NULL);
     SP_DEVINFO_DATA device = { .cbSize = sizeof device };
     BOOL restart, registered = FALSE;
     BOOL ok = set != INVALID_HANDLE_VALUE
         && SetupDiCreateDeviceInfoW(set, Id, &computeAccelerator, NAME, NULL, 0, &device)
-        && SetupDiSetDeviceRegistryPropertyW(set, &device, SPDRP_HARDWAREID, (const BYTE *)hardware, sizeof hardware)
+        && SetupDiSetDeviceRegistryPropertyW(set, &device, SPDRP_HARDWAREID, (const BYTE *)hardware, hardwareSize)
+        && (CopyLocation(Link, set, &device), TRUE)
         && (registered = SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &device)) != FALSE
         && SetupDiSetDevicePropertyW(set, &device, &DEVPKEY_TTWindTM_Card, DEVPROP_TYPE_STRING, (PBYTE)Link,
                                      (DWORD)(wcslen(Link) + 1) * sizeof(WCHAR), 0)
@@ -152,7 +191,7 @@ static BOOL ListCards(WCHAR *List, ULONG Chars, int Pretend)
 #ifdef TTWINDTM_DEMO
     int at = 0;
     for (int i = 0; i < Pretend; i++) {
-        at += swprintf_s(List + at, Chars - at, L"\\\\?\\demo#card#%d#{0}", i) + 1;
+        at += swprintf_s(List + at, Chars - at, L"\\\\?\\PCI#VEN_1E52&DEV_B140&SUBSYS_00401E52&REV_00#4&218bd16b&0&%04X#{0}", i) + 1;
     }
     List[at] = 0;
     return TRUE;
@@ -298,26 +337,133 @@ typedef struct {
 
 static FEEDER feeders[MAX_CARDS];
 
+// Memory is held in pieces: up to 32 of the largest size, then one of each
+// half as large, down to 16 MB. Which ones follows from the amount alone.
+#define LARGE_PIECES 32
+#define LARGE_PIECE (1ull << 30)
+#define PIECES (LARGE_PIECES + 6)
+
+//
+// Windows wants a place in this process to page a piece out to, and would
+// set memory of the PC aside for all of it. An empty (sparse) file takes its
+// place: nothing is ever written there.
+typedef struct {
+    D3DKMT_HANDLE Allocation;               // 0: not held
+    void *Place;
+} PIECE;
+
+static HANDLE EmptyFile(void)
+{
+    static HANDLE mapping;
+    WCHAR folder[MAX_PATH], path[MAX_PATH];
+    LARGE_INTEGER size = { .QuadPart = LARGE_PIECE };
+    DWORD done;
+
+    if (!mapping && GetTempPathW(MAX_PATH, folder) && GetTempFileNameW(folder, L"ttw", 0, path)) {
+        HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            if (DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &done, NULL)
+                && SetFilePointerEx(file, size, NULL, FILE_BEGIN) && SetEndOfFile(file)) {
+                mapping = CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL);
+            }
+            if (!mapping) {
+                CloseHandle(file);          // else it stays open, and the file with it, to the end of the program
+            }
+        }
+    }
+    return mapping;
+}
+
+static void Release(D3DKMT_HANDLE Device, PIECE *Piece)
+{
+    if (Piece->Allocation) {
+        D3DKMTDestroyAllocation2(&(D3DKMT_DESTROYALLOCATION2){ .hDevice = Device, .phAllocationList = &Piece->Allocation, .AllocationCount = 1 });
+    }
+    if (Piece->Place) {
+        UnmapViewOfFile(Piece->Place);
+    }
+    *Piece = (PIECE){ 0 };
+}
+
+static NTSTATUS Hold(D3DKMT_HANDLE Device, D3DKMT_HANDLE Queue, PIECE *Piece, UINT64 Size)
+{
+    TTWINDTM_ALLOCATION data = { Size };
+    D3DDDI_ALLOCATIONINFO2 info = { .pPrivateDriverData = &data, .PrivateDriverDataSize = sizeof data };
+    D3DKMT_CREATEALLOCATION create = { .hDevice = Device, .NumAllocations = 1, .pAllocationInfo2 = &info };
+    D3DDDI_MAKERESIDENT resident = { .hPagingQueue = Queue, .NumAllocations = 1, .AllocationList = &Piece->Allocation };
+    HANDLE file = EmptyFile();
+    NTSTATUS status;
+
+    info.pSystemMem = Piece->Place = file ? MapViewOfFile(file, FILE_MAP_WRITE, 0, 0, (SIZE_T)Size) : NULL;
+    status = Piece->Place ? D3DKMTCreateAllocation2(&create) : NOT_FOUND;
+    if (NT_SUCCESS(status)) {
+        Piece->Allocation = info.hAllocation;
+        status = D3DKMTMakeResident(&resident); // success also means "soon"
+    }
+    if (!NT_SUCCESS(status)) {
+        Release(Device, Piece);
+    }
+    return status;
+}
+
+static void HoldMemory(D3DKMT_HANDLE Device, D3DKMT_HANDLE Queue, PIECE Pieces[PIECES], UINT64 Used)
+{
+    static NTSTATUS last;
+
+    for (int i = 0; i < PIECES; i++) {
+        UINT64 size = i < LARGE_PIECES ? LARGE_PIECE : LARGE_PIECE >> (i - LARGE_PIECES + 1);
+        BOOL wanted = i < LARGE_PIECES ? Used / LARGE_PIECE > (UINT64)i : (Used & size) != 0;
+
+        if (wanted && !Pieces[i].Allocation) {
+            NTSTATUS status = Hold(Device, Queue, &Pieces[i], size);
+            if (!NT_SUCCESS(status)) {
+                if (status != last) {
+                    Say(EVENTLOG_WARNING_TYPE, L"memory of the card: %08lx", status);
+                }
+                last = status;
+                return;
+            }
+        } else if (!wanted) {
+            Release(Device, &Pieces[i]);
+        }
+    }
+}
+
 static DWORD WINAPI Feed(LPVOID Context)
 {
     D3DKMT_HANDLE adapter = ((FEEDER *)Context)->Adapter.hAdapter;
     D3DKMT_CREATEDEVICE device = { .hAdapter = adapter };
     D3DKMT_CREATECONTEXTVIRTUAL context = { .NodeOrdinal = 0, .EngineAffinity = 1, .ClientHint = D3DKMT_CLIENTHINT_UNKNOWN };
+    D3DKMT_CREATEPAGINGQUEUE queue = { .Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL };
+    PIECE pieces[PIECES] = { 0 };
+    unsigned round = 0;
     NTSTATUS status = D3DKMTCreateDevice(&device);
 
     if (NT_SUCCESS(status)) {
-        context.hDevice = device.hDevice;
+        context.hDevice = queue.hDevice = device.hDevice;
         status = D3DKMTCreateContextVirtual(&context);
+        BOOL memory = NT_SUCCESS(D3DKMTCreatePagingQueue(&queue));
         // Ends when the card, its device or the driver goes away.
         while (NT_SUCCESS(status)) {
             // Nothing reads the commands, but Windows drops a submission of length 0.
             D3DKMT_SUBMITCOMMAND s = { .Commands = 0x10000, .CommandLength = 16, .BroadcastContextCount = 1,
                                        .BroadcastContext = { context.hContext } };
             status = D3DKMTSubmitCommand(&s);
+            if (memory && ++round % 10 == 0) {
+                TTWINDTM_STATE state;
+                if (Query(adapter, KMTQAITYPE_UMDRIVERPRIVATE, &state, sizeof state)) {
+                    HoldMemory(device.hDevice, queue.hPagingQueue, pieces, state.MemoryUsed);
+                }
+            }
             Sleep(TTWINDTM_PERIOD_MS);
         }
-        // Takes the context and what is still queued with it.
+        // Takes the context, what is still queued with it and the memory.
         D3DKMTDestroyDevice(&(D3DKMT_DESTROYDEVICE){ .hDevice = device.hDevice });
+        for (int i = 0; i < PIECES; i++) {
+            pieces[i].Allocation = 0;
+            Release(0, &pieces[i]);
+        }
     }
     CloseAdapter(adapter);
     return status;

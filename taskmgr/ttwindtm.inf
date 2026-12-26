@@ -20,12 +20,20 @@ DefaultDestDir = 13
 
 [SourceDisksFiles]
 ttwindtm.sys = 1
+ttwindhd.sys = 1
 
 [Manufacturer]
 %ManufacturerName% = Standard,NT$ARCH$.10.0...19041
 
 [Standard.NT$ARCH$.10.0...19041]
-%DeviceDesc% = View, TTWindTaskManager
+; The names are those of the cards in ttwind.inf.
+%P100A%     = View28, TTWindTaskManager&DEV_B140&SUBSYS_00431E52
+%P150A%     = View32, TTWindTaskManager&DEV_B140&SUBSYS_00401E52
+%P150B%     = View32, TTWindTaskManager&DEV_B140&SUBSYS_00411E52
+%P300A%     = View32, TTWindTaskManager&DEV_B140&SUBSYS_00451E52
+%P300B%     = View32, TTWindTaskManager&DEV_B140&SUBSYS_00441E52
+%P300C%     = View32, TTWindTaskManager&DEV_B140&SUBSYS_00461E52
+%Blackhole% = View, TTWindTaskManager
 
 [View.NT]
 CopyFiles = View_Files
@@ -33,16 +41,45 @@ AddReg    = View_Names
 
 ; "Registering Hardware Information" in Microsoft's documentation.
 [View_Names]
-HKR,,HardwareInformation.AdapterString,,%DeviceDesc%
+HKR,,HardwareInformation.AdapterString,,%Blackhole%
 HKR,,HardwareInformation.ChipType,,"Blackhole"
-; "DXCore adapter attribute GUIDs": a compute accelerator.
-HKR,,DXAttributes,0x00010000,"{e0b195da-58ef-4a22-90f1-1f28169cab8d}"
+; "DXCore adapter attribute GUIDs": an NPU, "with or without compute shader
+; support". Task Manager looks for name, version, date and location of anything
+; else among the display adapters only, and leaves them out.
+HKR,,DXAttributes,0x00010000,"{d46140c4-add7-451b-9e56-06fe8c3b58ed}"
+
+;
+; The memory on the board: 28 GB (p100a) and 32 GB (p150, each chip of a p300). Task Manager shows what it
+; has more than ttwindtm.sys reports as "Hardware reserved": 16 MB of each bank.
+[View28_Memory]
+HKR,,HardwareInformation.qwMemorySize,0x000B0001,00,00,00,00,07,00,00,00
+
+[View32_Memory]
+HKR,,HardwareInformation.qwMemorySize,0x000B0001,00,00,00,00,08,00,00,00
+
+[View28.NT]
+CopyFiles = View_Files
+AddReg    = View_Names, View28_Memory
+
+[View32.NT]
+CopyFiles = View_Files
+AddReg    = View_Names, View32_Memory
 
 [View_Files]
 ttwindtm.sys
+ttwindhd.sys
 
 [View.NT.Services]
 AddService = ttwindtm, 0x00000002, View_Service
+AddService = ttwindhd,, Hide_Service
+
+[View28.NT.Services]
+AddService = ttwindtm, 0x00000002, View_Service
+AddService = ttwindhd,, Hide_Service
+
+[View32.NT.Services]
+AddService = ttwindtm, 0x00000002, View_Service
+AddService = ttwindhd,, Hide_Service
 
 [View_Service]
 DisplayName   = %ServiceDesc%
@@ -51,9 +88,48 @@ StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %13%\ttwindtm.sys
 
+; Device Manager lists only the card itself. See ttwindhd.c.
+[View.NT.Filters]
+AddFilter = ttwindhd,, Hide_Filter
+
+[View28.NT.Filters]
+AddFilter = ttwindhd,, Hide_Filter
+
+[View32.NT.Filters]
+AddFilter = ttwindhd,, Hide_Filter
+
+[Hide_Filter]
+FilterPosition = Lower
+
+[Hide_Service]
+DisplayName   = %HideDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ttwindhd.sys
+
+[View.NT.Wdf]
+KmdfService = ttwindhd, Hide_Wdf
+
+[View28.NT.Wdf]
+KmdfService = ttwindhd, Hide_Wdf
+
+[View32.NT.Wdf]
+KmdfService = ttwindhd, Hide_Wdf
+
+[Hide_Wdf]
+KmdfLibraryVersion = $KMDFVERSION$
+
 [Strings]
 ProviderName     = "tt-wind (community driver)"
 ManufacturerName = "Tenstorrent"
 DiskName         = "tt-wind Installation Disk"
-DeviceDesc       = "Tenstorrent Blackhole (Task Manager view)"
+P100A            = "Tenstorrent Blackhole p100a"
+P150A            = "Tenstorrent Blackhole p150a"
+P150B            = "Tenstorrent Blackhole p150b"
+P300A            = "Tenstorrent Blackhole p300a"
+P300B            = "Tenstorrent Blackhole p300b"
+P300C            = "Tenstorrent Blackhole p300c"
+Blackhole        = "Tenstorrent Blackhole"
 ServiceDesc      = "tt-wind Task Manager view"
+HideDesc         = "tt-wind Task Manager view, one entry per card"

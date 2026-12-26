@@ -99,6 +99,10 @@ static const BOARD P150 = { P150_X, 0x40,  4, 0,     0,     50 };
 static const BOARD P150_120 = { P150_X, 0x40, 4, 0,   0,     50, .LostColumns = 2, .LostMask = 0x3000 };
 static const BOARD P150_130 = { P150_X, 0x40, 4, 0,   0,     50, .LostColumns = 1, .LostMask = 0x0010 };
 static const BOARD P100 = { P100_X, 0x43,  4, 0,     0,     50, .LostColumns = 2 };
+/* The two chips of a p300c. The left one is linked to the host through the PCIe
+   tile that a p100 uses (tt-system-firmware, P300C_L and P300C_R/fw_table.txt). */
+static const BOARD P300_L = { P100_X, 0x46, 4, 0,    0,     50, .LostColumns = 2 };
+static const BOARD P300_R = { P150_X, 0x46, 4, 0,    0,     50, .LostColumns = 2 };
 
 /* --- Card ------------------------------------------------------------------ */
 
@@ -1638,6 +1642,8 @@ static void StartAndStop(const BOARD *Board, UINT32 Route)
 
 static void TestStart150(void) { StartAndStop(&P150, TTWIND_ARC_ROUTE_NOC_LOW); }
 static void TestStart100(void) { StartAndStop(&P100, TTWIND_ARC_ROUTE_NOC_LOW); }
+static void TestStart300L(void) { StartAndStop(&P300_L, TTWIND_ARC_ROUTE_NOC_LOW); }
+static void TestStart300R(void) { StartAndStop(&P300_R, TTWIND_ARC_ROUTE_NOC_LOW); }
 
 static void TestStart100Axi(void)
 {
@@ -2081,6 +2087,24 @@ static void ResetAndBack(const BOARD *Board)
 
 static void TestReset150(void) { ResetAndBack(&P150); }
 static void TestReset100(void) { ResetAndBack(&P100); }
+
+/* A reset would take the other chip of the board along. */
+static void TestReset300(void)
+{
+    const BOARD *boards[] = { &P300_L, &P300_R };
+    UINT32 i, count, timer;
+
+    for (i = 0; i < 2; i++) {
+        Start(boards[i]);
+        count = Card.MessageCount;
+        timer = Card.TimerTarget;
+        CHECK(ResetDevice(A) == STATUS_NOT_SUPPORTED);
+        Advance(3000);
+        CHECK(Card.Resets == 0 && Card.TimerTarget == timer && Card.MessageCount == count);
+        CHECK(SetPower(B, TTWIND_POWER_DEFAULT) == STATUS_SUCCESS); /* still at work */
+        Stop();
+    }
+}
 
 static void TestResetEarly(void)
 {
@@ -2625,7 +2649,77 @@ static void TestMonitor(void)
     Stop();
 }
 
+static NTSTATUS SetUse(WDFFILEOBJECT File, UINT64 Memory, UINT32 Busy, UINT32 Reserved)
+{
+    TTWIND_USE use = { Memory, Busy, Reserved };
+    return Ioctl(File, IOCTL_TTWIND_SET_USE, &use, sizeof(use), NULL, 0);
+}
+
+static BOOLEAN UseIs(WDFFILEOBJECT File, UINT64 Memory, UINT32 Busy)
+{
+    TTWIND_USE use;
+    return Ioctl(File, IOCTL_TTWIND_GET_USE, NULL, 0, &use, sizeof(use)) == STATUS_SUCCESS &&
+           use.MemoryUsed == Memory && use.BusyPerMille == Busy && use.Reserved == 0;
+}
+
+/* What programs tell about their use of the card. */
+static void TestUse(void)
+{
+    TTWIND_USE use = { 0 };
+    UINT32 count;
+
+    Start(&P150);
+    OpenAs(M, L"\\monitor");
+    CHECK(UseIs(M, 0, 0));
+    CHECK(SetUse(A, 5ull << 30, 400, 0) == STATUS_SUCCESS);
+    CHECK(UseIs(M, 5ull << 30, 400) && UseIs(B, 5ull << 30, 400));
+    CHECK(SetUse(B, 1ull << 30, 700, 0) == STATUS_SUCCESS);
+    CHECK(UseIs(M, 6ull << 30, 1000));
+
+    /* Nonsense is refused and changes nothing. */
+    CHECK(SetUse(A, 0, 1001, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(SetUse(A, 0, 0, 1) == STATUS_INVALID_PARAMETER);
+    CHECK(Ioctl(A, IOCTL_TTWIND_SET_USE, &use, sizeof(use) - 1, NULL, 0) != STATUS_SUCCESS);
+    CHECK(Ioctl(M, IOCTL_TTWIND_GET_USE, NULL, 0, &use, sizeof(use) - 1) != STATUS_SUCCESS);
+    CHECK(SetUse(M, 0, 0, 0) == STATUS_ACCESS_DENIED);
+    CHECK(UseIs(M, 6ull << 30, 1000));
+    CHECK(SetUse(B, ~0ull, 0, 0) == STATUS_SUCCESS && UseIs(M, ~0ull, 400));
+
+    /* A program that hangs keeps its memory, but is not busy for ever. */
+    CHECK(SetUse(B, 1ull << 30, 100, 0) == STATUS_SUCCESS);
+    Advance(2000);
+    CHECK(SetUse(A, 5ull << 30, 400, 0) == STATUS_SUCCESS);
+    CHECK(UseIs(M, 6ull << 30, 500));
+    Advance(1500);
+    CHECK(UseIs(M, 6ull << 30, 400));
+
+    /* What it told goes with it, and the next one starts from nothing. */
+    Close(A);
+    CHECK(UseIs(M, 1ull << 30, 0));
+    Open(A);
+    CHECK(UseIs(M, 1ull << 30, 0));
+    Close(A);
+    Close(B);
+    CHECK(UseIs(M, 0, 0));
+    Advance(6000);
+    count = Card.MessageCount;
+    CHECK(Card.Power == 0 && UseIs(M, 0, 0) && Card.MessageCount == count);
+    Close(M);
+    Open(A);
+
+    /* It works while the card cannot be used. */
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    CHECK(SetUse(A, 0, 0, 0) == STATUS_SUCCESS && UseIs(A, 0, 0));
+    Advance(2000);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    Stop();
+}
+
 static const struct { const char *Name; void (*Run)(void); } Tests[] = {
+    { "p300: left chip, start and stop",                TestStart300L },
+    { "p300: right chip, start and stop",               TestStart300R },
+    { "p300: no reset",                                 TestReset300 },
+    { "what programs tell about their use",             TestUse },
     { "p150a: start and stop",                          TestStart150 },
     { "p100a: start and stop",                          TestStart100 },
     { "p100a: ARC registers only behind BAR0",          TestStart100Axi },

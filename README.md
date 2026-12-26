@@ -6,7 +6,7 @@ p100 and p150 boards. It is a community project, not made or supported by Tensto
 
 > **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). Restarting the card
 > (`ttwind-info reset`) and sleep of the PC have not been tried on it. This version has
-> not run on a p100 or p150b; the p100a was only simulated.
+> not run on a p100, p150b or p300; the p100a and the p300 were only simulated.
 
 [한국어 안내](#한국어-안내)
 
@@ -59,21 +59,26 @@ The driver now reads which connection the card is on, and leaves that range alon
   It and the monitor follow the display language of Windows: English, Korean, Japanese, Chinese
   (simplified and traditional), German, French and Spanish (`tools/common/languages.txt`). The details
   that the setup program can show are in English or Korean.
-- `ttwind-monitor` shows power, clock, temperatures and current as graphs, like the Performance tab of
-  Task Manager, and which programs use the card. `ttwind-info status` prints the same in a terminal.
+- `ttwind-monitor` shows load, memory in use, power, clock, temperatures and current as graphs, like the
+  Performance tab of Task Manager, and which programs use the card. `ttwind-info status` prints the same in a terminal.
   Neither wakes a card at rest.
-- Task Manager shows each card as an NPU, with its temperature (Windows 11 24H2 and later). The percentage
-  is the board's power as a share of its limit, not the use of the compute cores: work for the card does not
-  pass through the graphics kernel of Windows, which is what Task Manager watches. A second, small driver
-  and a service (`taskmgr/`) pass the numbers on. Neither touches the card.
+- Task Manager shows each card as an NPU (Windows 11 24H2 and later): load, dedicated memory in use, temperature,
+  driver version and PCI location. Work for the card does not pass through the graphics kernel of Windows,
+  which is what Task Manager watches, so two small drivers and a service (`taskmgr/`) pass the numbers on.
+  They do not touch the card, and Device Manager lists the card only once.
+- Load and memory in use come from the programs themselves, because neither the firmware nor the driver can
+  know them. A program tells the driver with `SET_USE` ([docs/contract.md](docs/contract.md)). The
+  [tt-metal for this driver](https://github.com/luxlith/tt-metal/tree/p150-windows) does so; with other
+  programs both read 0. Load is the share of the time in which at least one compute core was at work.
 - With several cards, the monitor has a numbered field for each, `ttwind-info card=2 status` asks the
   second one, and the setup program checks them all. This was tried with made-up cards only.
 - Device Manager lists the card under "Neural processors", the class of Windows for compute
   accelerators, instead of "System devices".
 - `ttwind-info` shows the speed of the PCIe slot and what the firmware could not start.
   `ttwind-info bench` measures how fast data gets into the card's memory.
-- Device Manager shows the board as p100a, p150a or p150b. Other Blackhole boards get a general
-  name.
+- Device Manager shows the board as p100a, p150a, p150b, p300a, p300b or p300c. Other Blackhole boards get a
+  general name. A p300 has two chips, and each is a device of its own. The driver does not reset a p300: that
+  would take both chips off the bus at once.
 - `setup\build.ps1` builds, tests and signs the driver without an installed Windows Driver Kit.
 - `tests/board-sim` runs the whole driver against a simulated card.
 
@@ -95,6 +100,9 @@ Power of the whole card, as it reports it, with firmware 18.10 and nothing runni
 | Idle, but held open by a program | 138 to 144 W |
 | At rest | 111 to 118 W |
 
+With 100.4.7.0 and the tt-metal mentioned above, a program that kept the cores at work all the time was shown
+with a load of 97 to 98 %, one that worked for 32 % of the time with 30 to 31 %, and 8 GB of data as 8.0 GB.
+
 The driver loaded with Memory Integrity on, after one restart. The tests below ran with version
 100.4.2.0.
 
@@ -103,7 +111,7 @@ compute units of the p150a stopped answering: every calculation hung, while copy
 The likely cause, not proven yet, is that this version stopped the processors of cores that were still
 calculating for a killed program. 100.4.4.0 never stops them. On the p150a, a program was killed three
 times in the middle of a calculation; each time the card rested (113 to 114 W) and then calculated again
-with the right result. 100.4.5.0 passed the same test, with the card monitor open; the card also rests
+with the right result. 100.4.5.0 and 100.4.7.0 passed the same test, 100.4.5.0 with the card monitor open; the card also rests
 while only the monitor is open. Large matrix multiplications with ttnn, checked against the PC, ran at up to
 300 W, and 5.4 GB written behind the first 24 GB of the card's memory came back without an error.
 
@@ -198,21 +206,22 @@ that file first.
 
 ## 한국어 안내
 
-Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p100a로 개발된
-[원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 두 카드를 모두 쓰게 했습니다.
+Tenstorrent Blackhole 카드(p100, p150, p300)용 윈도우 드라이버입니다. p100a로 개발된
+[원본](https://github.com/InputNamePlz/tt-wind)을 고쳐, 드라이버 하나로 모두 쓰게 했습니다.
 개인들이 만드는 드라이버이며 Tenstorrent가 만들거나 지원하지 않습니다.
 
 > **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11)에서만 확인했습니다. 카드 재시작(`ttwind-info reset`),
-> PC 절전은 해 보지 않았습니다. 이 버전을 p100과 p150b에서 돌려 본 적은 없습니다.
+> PC 절전은 해 보지 않았습니다. 이 버전을 p100, p150b, p300에서 돌려 본 적은 없습니다.
 
 **p150a에서 확인한 결과**
 
 - PCIe Gen4 x4 슬롯(초당 7.9GB)에서 카드 메모리에 쓰는 속도는 초당 5.5~5.7GB, 4바이트를 읽는 시간은
   0.93~0.99마이크로초였습니다.
+- 100.4.7.0의 부하와 메모리 값: 쉬지 않고 계산하면 97~98%, 32%의 시간만 계산하면 30~31%, 8GB를 올리면 8.0GB로 나왔습니다.
 - 쉴 때 카드 전체 전력이 138~144W에서 111~118W로 내려갔습니다(펌웨어 18.10). 최고 클럭을 켜 놓은 채 끝난 프로그램이
   있으면 199W에 머물던 것도 저절로 내려갑니다.
 - 계산 도중에 프로그램을 강제로 끊기를 세 번 되풀이했고, 그때마다 카드가 쉬었다가 다시 바르게 계산했습니다
-  (100.4.4.0과 100.4.5.0). 상태 창만 켜 두었을 때도 카드는 쉽니다. **100.4.3.0은 쓰지 마세요.** 이런 일을 겪은 뒤 카드가 계산을 못 하게 된 적이 있습니다.
+  (100.4.4.0, 100.4.5.0, 100.4.7.0). 상태 창만 켜 두었을 때도 카드는 쉽니다. **100.4.3.0은 쓰지 마세요.** 이런 일을 겪은 뒤 카드가 계산을 못 하게 된 적이 있습니다.
 - "메모리 무결성"을 켜 둔 채로, 다시 시작 한 번으로 설치되었습니다.
 - [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)의 시험 262개를 통과했고 실패는 없었습니다. 카드 없이 도는
   시험도 일부 있습니다. 카드를 재시작하거나 전력 한계를 바꾸는 시험은 뺐습니다. RISC-V 코어에서 작은 프로그램을
@@ -231,13 +240,18 @@ Tenstorrent Blackhole 카드(p100, p150)용 윈도우 드라이버입니다. p10
   펌웨어는 계산 코어를 끄는 기능이 없어서 드라이버가 대신 끕니다.
 - **파일 하나로 설치합니다.** `tt-wind-setup.exe`가 설치, 업데이트, 제거를 모두 합니다. 처음 한 번만 다시 시작합니다.
   설치 창과 상태 창은 윈도우 표시 언어를 따라 영어, 한국어, 일본어, 중국어(간체, 번체), 독일어, 프랑스어, 스페인어로 나옵니다.
-- **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 전력, 클럭, 온도, 전류와 카드를 쓰는
-  프로그램을 보여 줍니다. 명령 창에서는 `ttwind-info status`로 봅니다. 둘 다 쉬는 카드를 깨우지 않습니다.
-- **작업 관리자에도 나옵니다.** 윈도우 11 24H2부터 카드마다 NPU로 나오고 온도도 보입니다. 퍼센트는 계산 코어를 쓰는
-  비율이 아니라 전력 한계에 대한 지금 전력의 비율입니다. 카드가 하는 일은 작업 관리자가 지켜보는 윈도우 그래픽 체계를
-  거치지 않기 때문입니다. 작은 드라이버와 서비스(`taskmgr/`)가 숫자만 전해 주고, 카드는 건드리지 않습니다.
+- **카드 상태를 그래프로 봅니다.** `ttwind-monitor`는 작업 관리자의 성능 탭처럼 부하, 메모리 사용량, 전력, 클럭, 온도, 전류와
+  카드를 쓰는 프로그램을 보여 줍니다. 명령 창에서는 `ttwind-info status`로 봅니다. 둘 다 쉬는 카드를 깨우지 않습니다.
+- **작업 관리자에도 나옵니다.** 윈도우 11 24H2부터 카드마다 NPU로 나오고 부하, 전용 메모리 사용량, 온도, 드라이버
+  버전, 꽂힌 자리가 보입니다. 작은 드라이버 두 개와 서비스(`taskmgr/`)가 숫자만 전해 주고, 카드는 건드리지 않습니다.
+  장치 관리자에는 카드가 하나로만 나옵니다.
+- **부하와 메모리 사용량은 프로그램이 알려 주는 값입니다.** 카드의 펌웨어도 드라이버도 이 값을 알 수 없어서,
+  프로그램이 드라이버에 직접 알려야 합니다. [이 드라이버용 tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)이
+  그렇게 하고, 다른 프로그램을 쓰면 둘 다 0으로 나옵니다. 부하는 계산 코어가 하나라도 일한 시간의 비율입니다.
 - **카드를 여러 장 꽂을 수 있게 준비했습니다.** 상태 창에 카드마다 번호 칸이 생기고, `ttwind-info card=2 status`처럼
   고를 수 있으며, 설치 프로그램은 모든 카드를 확인합니다. 지어낸 카드로만 시험했고, 진짜 여러 장으로는 해 보지 못했습니다.
+- **p300도 알아봅니다.** p300은 칩이 두 개라서 장치도 두 개로 나옵니다. 재시작은 두 칩을 함께 꺼 버리므로 드라이버가
+  거절합니다. 흉내 낸 카드로만 시험했습니다.
 - **장치 관리자에서 찾기 쉽습니다.** "시스템 장치"가 아니라 윈도우의 AI 계산 장치 분류("Neural processors")에 나옵니다.
 - **`ttwind-info`가 더 많이 알려 줍니다.** PCIe 슬롯의 속도와 펌웨어 오류를 보여 주고, `ttwind-info bench`로
   속도를 잴 수 있습니다.

@@ -15,7 +15,7 @@ Remove|제거|削除|移除|移除|Entfernen|Supprimer|Quitar
 Tenstorrent card driver|Tenstorrent 카드 드라이버|Tenstorrent カードドライバー|Tenstorrent 加速卡驱动程序|Tenstorrent 加速卡驅動程式|Treiber für Tenstorrent-Karten|Pilote pour cartes Tenstorrent|Controlador para Tenstorrent
 Version {0}|버전 {0}|バージョン {0}|版本 {0}|版本 {0}|Version {0}|Version {0}|Versión {0}
 Driver|드라이버|ドライバー|驱动程序|驅動程式|Treiber|Pilote|Controlador
-For p100a, p150a and p150b|p100a, p150a, p150b를 윈도우에서 씁니다.|p100a、p150a、p150b に対応|适用于 p100a、p150a 和 p150b|適用於 p100a、p150a 和 p150b|Für p100a, p150a und p150b|Pour p100a, p150a et p150b|Para p100a, p150a y p150b
+For p100a, p150 and p300|p100a, p150, p300을 윈도우에서 씁니다.|p100a、p150、p300 に対応|适用于 p100a、p150 和 p300|適用於 p100a、p150 和 p300|Für p100a, p150 und p300|Pour p100a, p150 et p300|Para p100a, p150 y p300
 Card monitor|카드 상태 창|カードモニター|加速卡监视器|加速卡監視器|Kartenmonitor|Moniteur de carte|Monitor de la tarjeta
 Power, clock and temperatures as graphs|전력, 클럭, 온도를 그래프로 봅니다.|電力、クロック、温度をグラフで表示|以图表显示功耗、频率和温度|以圖表顯示功耗、時脈和溫度|Leistung, Takt und Temperaturen als Diagramme|Puissance, fréquence et températures en graphiques|Potencia, frecuencia y temperaturas en gráficos
 Command-line tools|명령 창 도구|コマンドラインツール|命令行工具|命令列工具|Befehlszeilenwerkzeuge|Outils en ligne de commande|Herramientas de línea de comandos
@@ -56,6 +56,8 @@ This needs driver {0} or newer.|드라이버 {0} 이상이 필요합니다.|ド�
 Looking for the card...|카드를 찾는 중입니다...|カードを探しています...|正在查找加速卡...|正在尋找加速卡...|Karte wird gesucht...|Recherche de la carte...|Buscando la tarjeta...
 No Tenstorrent card with the tt-wind driver was found.|tt-wind 드라이버로 작동하는 Tenstorrent 카드가 없습니다.|tt-wind ドライバーで動作する Tenstorrent カードが見つかりません。|未找到使用 tt-wind 驱动程序的 Tenstorrent 加速卡。|找不到使用 tt-wind 驅動程式的 Tenstorrent 加速卡。|Keine Tenstorrent-Karte mit dem tt-wind-Treiber gefunden.|Aucune carte Tenstorrent avec le pilote tt-wind n’a été détectée.|No se encontró ninguna tarjeta Tenstorrent con el controlador tt-wind.
 The card does not answer: {0}|카드가 답하지 않습니다: {0}|カードが応答しません: {0}|加速卡没有响应：{0}|加速卡沒有回應：{0}|Die Karte antwortet nicht: {0}|La carte ne répond pas : {0}|La tarjeta no responde: {0}
+Load|부하|負荷|负载|負載|Auslastung|Charge|Carga
+Memory in use|메모리 사용량|メモリ使用量|内存占用|記憶體使用量|Belegter Speicher|Mémoire utilisée|Memoria en uso
 Power|전력|電力|功耗|功耗|Leistung|Puissance|Potencia
 Clock|클럭|クロック|频率|時脈|Takt|Fréquence|Frecuencia
 Chip temperature|칩 온도|チップ温度|芯片温度|晶片溫度|Chiptemperatur|Temp. de la puce|Temp. del chip
@@ -71,7 +73,6 @@ State|상태|状態|状态|狀態|Zustand|État|Estado
 At rest|쉬는 중|休止中|休眠|休眠|Ruht|Au repos|En reposo
 In use|사용 중|使用中|使用中|使用中|In Verwendung|Utilisée|En uso
 Awake|깨어 있음|待機中|待机|待機|Wach|Active|Activa
-Chip|칩 온도|チップ温度|芯片温度|晶片溫度|Chip|Puce|Chip
 none|없음|なし|无|無|keine|aucun|ninguno
 Programs using it|쓰는 프로그램|使用中のプログラム|使用它的程序|使用它的程式|Programme|Programmes|Programas
 Compute cores|계산 코어|演算コア|计算核心|運算核心|Rechenkerne|Cœurs de calcul|Núcleos

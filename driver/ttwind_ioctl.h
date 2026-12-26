@@ -16,7 +16,7 @@
  * own reset on p150 boards, and a TLB window can be declared for reads or
  * for writes (Direction, a reserved byte before). No structure changed
  * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
- * only watch in 100.4.5.0.
+ * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0.
  */
 
 #pragma once
@@ -83,11 +83,16 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
 #define IOCTL_TTWIND_TELEMETRY \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+#define IOCTL_TTWIND_SET_USE \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_TTWIND_GET_USE \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 /*
  * A handle that only watches. Add this to the symbolic link of the device
  * and open that. Such a handle does not wake a card at rest and does not
  * keep it awake, so a monitor can stay open all day. It can send
- * GET_DEVICE_INFO, LINK_STATUS and TELEMETRY; everything else fails with
+ * GET_DEVICE_INFO, LINK_STATUS, TELEMETRY and GET_USE; everything else fails with
  * STATUS_ACCESS_DENIED.
  */
 #define TTWIND_MONITOR_SUFFIX L"\\monitor"
@@ -529,6 +534,8 @@ typedef struct _TTWIND_SET_POWER_STATE_IN {
  *    firmware message worked. It needs a firmware that answers. If it
  *    does not, the call fails with STATUS_DEVICE_HARDWARE_ERROR and has
  *    changed nothing: switch the PC off and on again.
+ *  - p300: not at all, STATUS_NOT_SUPPORTED. That message would restart
+ *    both chips of the board, and the other one has its own driver.
  *
  * It is refused with STATUS_DEVICE_BUSY while ANY user mapping of
  * device memory exists on any handle (no user-PTE revocation on
@@ -540,7 +547,7 @@ typedef struct _TTWIND_SET_POWER_STATE_IN {
  *
  * RESTRICTED state: until POST_RESET succeeds, only the ioctls that do
  * not need the hardware are accepted: GET_DEVICE_INFO, LINK_STATUS,
- * UNMAP_BAR, RESET_DEVICE, POST_RESET, and QUERY_SYSMEM, ARC_STATUS and
+ * UNMAP_BAR, RESET_DEVICE, POST_RESET, SET_USE, GET_USE, and QUERY_SYSMEM, ARC_STATUS and
  * SYSMEM_STATUS (which then report without touching the card). Every
  * other ioctl fails with STATUS_REINITIALIZATION_NEEDED before touching
  * hardware. Stale handles (opened before the reset) fail everything with
@@ -714,6 +721,31 @@ typedef struct _TTWIND_TELEMETRY_OUT {
     unsigned int     Values[TTWIND_TELEMETRY_TAGS];
 } TTWIND_TELEMETRY_OUT;
 
+/*
+ * Input of IOCTL_TTWIND_SET_USE and output of IOCTL_TTWIND_GET_USE.
+ *
+ * How much of the card is in use, for people who watch it. Neither the
+ * firmware nor the driver can know this: programs hand out the card's
+ * memory themselves and start the cores through their windows. So a program
+ * tells it about itself with SET_USE, about once a second, and GET_USE
+ * adds up what the open handles have told. What a handle told ends with
+ * it, and its Busy counts for TTWIND_USE_FRESH_MS only.
+ *
+ * The driver bases no decision on these numbers. Neither ioctl touches
+ * the card.
+ *
+ * @MemoryUsed: bytes of the card's memory (GDDR).
+ * @BusyPerMille: share of the time in which cores were at work, 0..1000.
+ * @Reserved: must be 0.
+ */
+#define TTWIND_USE_FRESH_MS 3000u
+
+typedef struct _TTWIND_USE {
+    unsigned __int64 MemoryUsed;
+    unsigned int     BusyPerMille;
+    unsigned int     Reserved;
+} TTWIND_USE;
+
 #ifdef __cplusplus
 static_assert(sizeof(TTWIND_DEVICE_INFO_OUT) == 120,
               "TTWIND_DEVICE_INFO_OUT wire size changed");
@@ -738,6 +770,7 @@ static_assert(sizeof(TTWIND_POST_RESET_IN) == 8, "wire size");
 static_assert(sizeof(TTWIND_ARC_STATUS_OUT) == 40, "wire size");
 static_assert(sizeof(TTWIND_LINK_STATUS_OUT) == 16, "wire size");
 static_assert(sizeof(TTWIND_TELEMETRY_OUT) == 336, "wire size");
+static_assert(sizeof(TTWIND_USE) == 16, "wire size");
 #else
 C_ASSERT(sizeof(TTWIND_DEVICE_INFO_OUT) == 120);
 C_ASSERT(sizeof(TTWIND_MAP_BAR_IN) == 24);
@@ -761,4 +794,5 @@ C_ASSERT(sizeof(TTWIND_POST_RESET_IN) == 8);
 C_ASSERT(sizeof(TTWIND_ARC_STATUS_OUT) == 40);
 C_ASSERT(sizeof(TTWIND_LINK_STATUS_OUT) == 16);
 C_ASSERT(sizeof(TTWIND_TELEMETRY_OUT) == 336);
+C_ASSERT(sizeof(TTWIND_USE) == 16);
 #endif

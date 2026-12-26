@@ -32,11 +32,14 @@ static class Tags
     public const int Vcore = 6, ChipPower = 7, ChipCurrent = 8, ChipTemperature = 11, Clock = 14, MemorySpeed = 23,
         FirmwareBundle = 28, Columns = 34, MemoryChannels = 36, FanRpm = 41, MemoryErrors = 50, MemoryTemperature = 51,
         BoardPowerLimit = 53, BoardPower = 54, CurrentLimit = 55, ThrottleTemperature = 56, ClockLimit = 63;
+    // Not from the firmware, but what the programs tell the driver (TTWIND_USE).
+    public const int Load = 100, MemoryUsed = 101;
 }
 
 sealed class Sample
 {
     public ulong Valid;
+    public double? Load, MemoryUsed;         // %, GB; null: an older driver
     public bool AtRest;
     public uint[] ProcessIds = new uint[0];
     public uint[] Values = new uint[64];
@@ -44,6 +47,7 @@ sealed class Sample
 
     public double? Get(int tag)
     {
+        if (tag >= Tags.Load) return tag == Tags.Load ? Load : MemoryUsed;
         if ((Valid >> tag & 1) == 0 || Values[tag] == 0xFFFFFFFF) return null;
         return tag == Tags.ChipTemperature ? (int)Values[tag] / 65536.0 : Values[tag];
     }
@@ -52,7 +56,7 @@ sealed class Sample
 // The way to the driver. One object for one card.
 sealed class Card : IDisposable
 {
-    const uint GetDeviceInfo = 0x8D802000, LinkStatus = 0x8D802038, Telemetry = 0x8D802040;
+    const uint GetDeviceInfo = 0x8D802000, LinkStatus = 0x8D802038, Telemetry = 0x8D802040, GetUse = 0x8D802048;
     const int InvalidFunction = 1;
     static Guid Interface = new Guid("1f26945f-8d80-4dbe-b4af-7c60eb3c630f");
 
@@ -90,6 +94,9 @@ sealed class Card : IDisposable
                 case 0x40: board = "Blackhole p150a"; break;
                 case 0x41: board = "Blackhole p150b"; break;
                 case 0x43: board = "Blackhole p100a"; break;
+                case 0x44: board = "Blackhole p300b"; break;
+                case 0x45: board = "Blackhole p300a"; break;
+                case 0x46: board = "Blackhole p300c"; break;
                 default: board = "Blackhole"; break;
             }
             ushort status = BitConverter.ToUInt16(Ask(LinkStatus, 16), LinkStatusOffset);
@@ -119,6 +126,13 @@ sealed class Card : IDisposable
         var s = new Sample { Valid = BitConverter.ToUInt64(raw, 0), AtRest = (raw[8] & 1) != 0, Board = board, Link = link };
         s.ProcessIds = Enumerable.Range(0, Math.Min(16, (int)BitConverter.ToUInt32(raw, 12))).Select(i => BitConverter.ToUInt32(raw, 16 + 4 * i)).ToArray();
         Buffer.BlockCopy(raw, 80, s.Values, 0, 256);
+        try
+        {
+            var use = Ask(GetUse, 16);                       // new in 100.4.7.0
+            s.MemoryUsed = BitConverter.ToUInt64(use, 0) / (double)(1 << 30);
+            s.Load = BitConverter.ToUInt32(use, 8) / 10.0;
+        }
+        catch (NotSupportedException) { }
         return s;
     }
 
@@ -127,7 +141,7 @@ sealed class Card : IDisposable
 
 sealed class Metric
 {
-    public string Name, Unit, LimitText;
+    public string Name, Unit, LimitText, Format = "0";
     public int Tag, LimitTag;
     public double Top;                       // the axis ends here, or at the first step above what was seen
     public bool LimitIsLine;                 // the limit lies inside the plot
@@ -139,6 +153,8 @@ sealed class MonitorForm : Form
 {
     const int Seconds = 60;
     static readonly Metric[] Metrics = {
+        new Metric { Name = Words.Of("Load"), Unit = "%", Tag = Tags.Load, Top = 100 },
+        new Metric { Name = Words.Of("Memory in use"), Unit = "GB", Tag = Tags.MemoryUsed, Top = 32, Format = "0.0" },
         new Metric { Name = Words.Of("Power"), Unit = "W", Tag = Tags.BoardPower, LimitTag = Tags.BoardPowerLimit, Top = 350, LimitIsLine = true, LimitText = "limit {0:0} {1}" },
         new Metric { Name = Words.Of("Clock"), Unit = "MHz", Tag = Tags.Clock, LimitTag = Tags.ClockLimit, Top = 1500, LimitIsLine = true, LimitText = "highest {0:0} {1}" },
         new Metric { Name = Words.Of("Chip temperature"), Unit = "°C", Tag = Tags.ChipTemperature, LimitTag = Tags.ThrottleTemperature, Top = 110, LimitIsLine = true, LimitText = "slows down from {0:0} {1}" },
@@ -279,7 +295,7 @@ sealed class MonitorForm : Form
         t += card * 11;
         bool busy = t % 40 > 14;
         double wave = Math.Sin(t * 0.9) * 0.5 + Math.Sin(t * 0.37) * 0.5;
-        var s = new Sample { AtRest = !busy, Board = "Blackhole p150a", Link = "PCIe Gen4 x4" };
+        var s = new Sample { Load = busy ? 88 + 9 * wave : 0, MemoryUsed = busy ? 21.4 + 2 * wave : 0, AtRest = !busy, Board = "Blackhole p150a", Link = "PCIe Gen4 x4" };
         s.ProcessIds = busy ? new[] { (uint)Process.GetCurrentProcess().Id } : new uint[0];
         Action<int, double> set = (tag, v) => { s.Values[tag] = (uint)v; s.Valid |= 1ul << tag; };
         double heat = busy ? Math.Min(1, (t % 40 - 14) / 12.0) : Math.Max(0, 1 - t % 40 / 14.0);
@@ -296,7 +312,7 @@ sealed class MonitorForm : Form
 
     const int SideWidth = 232, RowHeight = 74;
 
-    static string Show(double? v, string unit) { return v == null ? "-" : string.Format("{0:0} {1}", v, unit); }
+    static string Show(double? v, string unit, string format = "0") { return v == null ? "-" : v.Value.ToString(format) + " " + unit; }
 
     void Write(Graphics g, string s, Font f, Color c, float x, float y, StringAlignment align = StringAlignment.Near)
     {
@@ -359,7 +375,7 @@ sealed class MonitorForm : Form
             Line(g, spark, m, AxisTop(m), 1.5f * Scale96, true);
             using (var p = new Pen(axis)) g.DrawRectangle(p, spark);
             Write(g, m.Name, normal, ink, spark.Right + S(8), row.Y + S(14));
-            Write(g, Show(now == null ? null : now.Get(m.Tag), m.Unit), normal, secondInk, spark.Right + S(8), row.Y + S(38));
+            Write(g, Show(now == null ? null : now.Get(m.Tag), m.Unit, m.Format), normal, secondInk, spark.Right + S(8), row.Y + S(38));
         }
 
         int left = S(SideWidth + 28), right = ClientSize.Width - S(24);
@@ -432,7 +448,7 @@ sealed class MonitorForm : Form
         using (var p = new Pen(secondInk)) g.DrawLine(p, x, plot.Y, x, plot.Bottom);
         using (var b = new SolidBrush(surface)) g.FillEllipse(b, x - dot - S(2), y - dot - S(2), 2 * (dot + S(2)), 2 * (dot + S(2)));
         using (var b = new SolidBrush(series)) g.FillEllipse(b, x - dot, y - dot, 2 * dot, 2 * dot);
-        string value = Show(history[i].Get(m.Tag), m.Unit), when = back == 0 ? Words.Of("now") : Words.Of("{0} s ago", back);
+        string value = Show(history[i].Get(m.Tag), m.Unit, m.Format), when = back == 0 ? Words.Of("now") : Words.Of("{0} s ago", back);
         float width = Math.Max(g.MeasureString(value, big).Width, g.MeasureString(when, small).Width) + S(16), height = S(54);
         float bx = x + S(12) + width > plot.Right ? x - S(12) - width : x + S(12), by = Math.Max(plot.Y + S(4), Math.Min(y - height / 2, plot.Bottom - height - S(4)));
         using (var b = new SolidBrush(surface)) g.FillRectangle(b, bx, by, width, height);
@@ -460,9 +476,9 @@ sealed class MonitorForm : Form
         double? bundle = s.Get(Tags.FirmwareBundle), clock = s.Get(Tags.MemorySpeed), rpm = s.Get(Tags.FanRpm);
         var large = new List<string[]> {
             new[] { Words.Of("State"), s.AtRest ? Words.Of("At rest") : s.ProcessIds.Length > 0 ? Words.Of("In use") : Words.Of("Awake") },
+            new[] { Words.Of("Load"), Show(s.Load, "%") },
+            new[] { Words.Of("Memory in use"), Show(s.MemoryUsed, "GB", "0.0") },
             new[] { Words.Of("Power"), Show(s.Get(Tags.BoardPower), "W") },
-            new[] { Words.Of("Clock"), Show(s.Get(Tags.Clock), "MHz") },
-            new[] { Words.Of("Chip"), Show(s.Get(Tags.ChipTemperature), "°C") },
         };
         int step = Math.Min(S(150), (right - x) / 4);
         for (int i = 0; i < large.Count; i++)

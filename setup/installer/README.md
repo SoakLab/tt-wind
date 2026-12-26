@@ -1,16 +1,16 @@
 # Tenstorrent driver for Windows (tt-wind)
 
-An unofficial community driver for the Blackhole cards p100a, p150a and p150b.
+An unofficial community driver for the Blackhole cards p100a, p150 and p300.
 Not made or supported by Tenstorrent.
 
 ## Programs
 
 | Program | What it does | How to start it |
 | --- | --- | --- |
-| Card monitor | Power, clock and temperatures as graphs | Start menu > Tenstorrent, or `ttwind-monitor` |
+| Card monitor | Load, memory, power, clock and temperatures as graphs | Start menu > Tenstorrent, or `ttwind-monitor` |
 | tt-smi | Tenstorrent's status program | `tt-smi` in any command window |
 | ttwind-info | Checks the driver and the card | `ttwind-info` in any command window |
-| ttwind-taskmgr | Shows the cards in Task Manager as NPUs. The percentage is power, as a share of the limit | Runs by itself, on Windows 11 24H2 and later |
+| ttwind-taskmgr | Shows the cards in Task Manager as NPUs. Load and memory come from the programs that use the card; those that do not tell read as 0 | Runs by itself, on Windows 11 24H2 and later |
 
 tt-smi is there only if it was built into the setup program. On p150 cards do not use `tt-smi -r` or
 the commands `reset`, `arcmsg` and `sysmemtest` of ttwind-info: they have not been tried there.
@@ -20,7 +20,7 @@ the commands `reset`, `arcmsg` and `sysmemtest` of ttwind-info: they have not be
 | Folder | Contents |
 | --- | --- |
 | `bin` | The card monitor, ttwind-info and ttwind-taskmgr |
-| `driver` | The driver, the one for Task Manager, and the certificate they are signed with |
+| `driver` | The driver, the two for Task Manager, and the certificate they are signed with |
 | `tt-smi` | tt-smi and the files it needs |
 
 Logs of installing are in `C:\ProgramData\Tenstorrent\Logs`.
@@ -36,17 +36,17 @@ Source code and help: https://github.com/luxlith/tt-wind
 
 # 윈도우용 Tenstorrent 드라이버 (tt-wind)
 
-Blackhole 카드 p100a, p150a, p150b를 윈도우에서 쓰게 해 주는 비공식 드라이버입니다.
+Blackhole 카드 p100a, p150, p300을 윈도우에서 쓰게 해 주는 비공식 드라이버입니다.
 Tenstorrent가 만들거나 지원하지 않습니다.
 
 ## 프로그램
 
 | 프로그램 | 하는 일 | 여는 방법 |
 | --- | --- | --- |
-| 카드 상태 창 | 전력, 클럭, 온도를 그래프로 보여 줍니다 | 시작 메뉴 > Tenstorrent, 또는 `ttwind-monitor` |
+| 카드 상태 창 | 부하, 메모리, 전력, 클럭, 온도를 그래프로 보여 줍니다 | 시작 메뉴 > Tenstorrent, 또는 `ttwind-monitor` |
 | tt-smi | Tenstorrent가 만든 상태 확인 프로그램 | 아무 명령 창에서나 `tt-smi` |
 | ttwind-info | 드라이버와 카드를 점검합니다 | 아무 명령 창에서나 `ttwind-info` |
-| ttwind-taskmgr | 작업 관리자에 카드를 NPU로 보여 줍니다. 퍼센트는 전력 한계에 대한 지금 전력의 비율입니다 | 윈도우 11 24H2부터 저절로 돕니다 |
+| ttwind-taskmgr | 작업 관리자에 카드를 NPU로 보여 줍니다. 부하와 메모리는 카드를 쓰는 프로그램이 알려 주는 값이고, 알려 주지 않으면 0입니다 | 윈도우 11 24H2부터 저절로 돕니다 |
 
 tt-smi는 설치 파일을 만들 때 넣은 경우에만 있습니다. p150에서는 `tt-smi -r`과 ttwind-info의 `reset`,
 `arcmsg`, `sysmemtest` 명령을 쓰지 마세요. 아직 시험해 보지 않았습니다.

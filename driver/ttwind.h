@@ -491,6 +491,9 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_DEVICE_CONTEXT, TtWindGetDeviceContext
  * Monitor is set for a handle that only watches (TTWIND_MONITOR_SUFFIX). It
  * is never in OpenHandles. ProcessId says who opened the handle. Neither
  * changes after create.
+ *
+ * MemoryUsed and BusyPerMille are what the program told with SET_USE, and
+ * UseTold when (KeQueryInterruptTime); guarded by ArcLock.
  */
 typedef struct _TTWIND_FILE_CONTEXT {
     UINT64     ResetGeneration;
@@ -500,6 +503,9 @@ typedef struct _TTWIND_FILE_CONTEXT {
     UINT32     ProcessId;
     UINT32     PowerFlags;
     LIST_ENTRY OpenEntry;
+    UINT64     MemoryUsed;
+    UINT64     UseTold;
+    UINT32     BusyPerMille;
 } TTWIND_FILE_CONTEXT, *PTTWIND_FILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TTWIND_FILE_CONTEXT, TtWindGetFileContext)

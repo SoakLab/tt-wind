@@ -120,6 +120,9 @@ Invoke-Tool "$sdk\bin\$kit\x64\rc.exe" '/nologo', "/dVERSION=$($viewVersion -rep
 Invoke-Tool $cl ($kernelCompile + '/wd4115' + '/std:c17' + '/DDXGKDDI_INTERFACE_VERSION=0xB004' + "/Fo$obj\taskmgr/" + "/Fd$obj\taskmgr\ttwindtm.pdb" + "$repo\taskmgr\ttwindtm.c")
 Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" ($kernelLink + "/OUT:$files\driver\taskmgr\ttwindtm.sys" + "/PDB:$Out\symbols\ttwindtm.pdb" + '/PDBALTPATH:ttwindtm.pdb' +
     '/ENTRY:GsDriverEntry' + 'displib.lib' + 'ntstrsafe.lib' + "$obj\taskmgr\ttwindtm.obj" + "$obj\taskmgr\ttwindtm.res")
+Invoke-Tool $cl ($kernelCompile + '/DKMDF_VERSION_MAJOR=1' + '/DKMDF_VERSION_MINOR=33' + "/Fo$obj\taskmgr/" + "/Fd$obj\taskmgr\ttwindhd.pdb" + "$repo\taskmgr\ttwindhd.c")
+Invoke-Tool "$vc\bin\Hostx64\x64\link.exe" ($kernelLink + "/OUT:$files\driver\taskmgr\ttwindhd.sys" + "/PDB:$Out\symbols\ttwindhd.pdb" + '/PDBALTPATH:ttwindhd.pdb' +
+    '/ENTRY:FxDriverEntry' + 'WdfLdr.lib' + 'WdfDriverEntry.lib' + "$obj\taskmgr\ttwindhd.obj")
 if ((Get-Item "$files\driver\taskmgr\ttwindtm.sys").VersionInfo.FileVersion -ne $viewVersion) { throw 'ttwindtm.sys has the wrong version' }
 Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4204', '/wd4221', '/wd4115', '/O2', '/MT', '/std:c17', '/DUNICODE', '/D_UNICODE',
     '/DDXGKDDI_INTERFACE_VERSION=0xC004', "/Fo$obj\taskmgr/", "/Fe$files\bin\ttwind-taskmgr.exe") + $userInc +
@@ -131,7 +134,7 @@ Invoke-Tool $cl (@('/nologo', '/W4', '/O2', '/MT', '/D_CRT_SECURE_NO_WARNINGS', 
 
 # ---- driver packages ----
 Copy-Item "$repo\taskmgr\ttwindtm.inf" "$files\driver\taskmgr"
-Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\taskmgr\ttwindtm.inf", '-a', 'amd64', '-d', $stamp.DateStamp, '-v', $viewVersion, '-n'
+Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\taskmgr\ttwindtm.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $viewVersion, '-n'
 Copy-Item "$repo\driver\ttwind.inf" "$files\driver\ttwind.inf"
 Invoke-Tool "$wdk\bin\$kit\x64\stampinf.exe" '-f', "$files\driver\ttwind.inf", '-a', 'amd64', '-k', '1.33', '-d', $stamp.DateStamp, '-v', $stamp.TimeStamp, '-n'
 # makes the catalogs of both folders
@@ -141,7 +144,7 @@ Invoke-Tool "$wdk\bin\$kit\x86\Inf2Cat.exe" "/driver:$files\driver", '/os:10_X64
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=tt-wind local test signing' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(10)
 try {
     Invoke-Tool "$sdk\bin\$kit\x64\signtool.exe" 'sign', '/fd', 'sha256', '/sha1', $cert.Thumbprint, '/s', 'My',
-        "$files\driver\ttwind.sys", "$files\driver\ttwind.cat", "$files\driver\taskmgr\ttwindtm.sys", "$files\driver\taskmgr\ttwindtm.cat"
+        "$files\driver\ttwind.sys", "$files\driver\ttwind.cat", "$files\driver\taskmgr\ttwindtm.sys", "$files\driver\taskmgr\ttwindhd.sys", "$files\driver\taskmgr\ttwindtm.cat"
     Export-Certificate -Cert $cert -FilePath "$files\driver\ttwind.cer" | Out-Null
 } finally {
     Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey

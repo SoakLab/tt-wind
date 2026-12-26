@@ -43,6 +43,14 @@
  * Both ways touch only this function, which the PCI driver tolerates
  * from its FDO, and never the bridge.
  *
+ * A p300 is not reset at all. It has two chips, each a PCI device of its
+ * own, and one board controller. The firmware message restarts that
+ * controller (tt-system-firmware, app/dmc/src/main.c,
+ * process_cm2dm_message) and with it both chips. The other chip has its
+ * own instance of this driver, which would go on reading a device that has
+ * left the bus. RESET_DEVICE says STATUS_NOT_SUPPORTED until somebody can
+ * try on such a board how to do it for both together.
+ *
  * Split arm / recover model (v2) - incident 2026-08-30
  * ----------------------------------------------------
  * On 2026-08-30 the previous single-ioctl reset was issued against a
@@ -120,8 +128,11 @@
 #define TTWIND_BH_IFC_TIMER_EN          0x1u
 #define TTWIND_BH_IFC_FORCE_PENDING     0x10u
 
-/* PCI subsystem ID of the p100a. */
+/* PCI subsystem IDs (tt-kmd telemetry.c, tt_show_card_type). */
 #define TTWIND_SUBSYSTEM_P100A 0x0043u
+#define TTWIND_SUBSYSTEM_P300B 0x0044u
+#define TTWIND_SUBSYSTEM_P300A 0x0045u
+#define TTWIND_SUBSYSTEM_P300C 0x0046u
 
 static VOID
 TtWindResetStallMs(
@@ -132,6 +143,17 @@ TtWindResetStallMs(
 
     interval.QuadPart = -((LONGLONG)Milliseconds * 10000); /* 100 ns */
     KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
+/* TRUE for a chip that shares its board with another one. */
+static BOOLEAN
+TtWindTwoChipBoard(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    return Ctx->SubsystemId == TTWIND_SUBSYSTEM_P300A ||
+           Ctx->SubsystemId == TTWIND_SUBSYSTEM_P300B ||
+           Ctx->SubsystemId == TTWIND_SUBSYSTEM_P300C;
 }
 
 /*
@@ -198,7 +220,8 @@ TtWindResetRestoreConfig(
  *
  * Sequence:
  *
- *   checks     input, device started, no user mappings, live vendor ID;
+ *   checks     input, device started, one chip on the board, no user
+ *      |       mappings, live vendor ID;
  *      |       on a p150 also a firmware that answers
  *      |
  *   fence      save config space (skipped on a re-arm - the original
@@ -247,6 +270,10 @@ TtWindIoctlResetDevice(
 
     if (!ctx->BusIfValid || ctx->BarCount == 0) {
         return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (TtWindTwoChipBoard(ctx)) {
+        return STATUS_NOT_SUPPORTED; /* see the file header */
     }
 
     /*

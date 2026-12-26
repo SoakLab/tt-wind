@@ -35,6 +35,10 @@ ttwind.sys = 1
 %TTWind.P100A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00431E52
 %TTWind.P150A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00401E52
 %TTWind.P150B.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00411E52
+; A p300 has two chips, and each is a PCI device of its own.
+%TTWind.P300A.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00451E52
+%TTWind.P300B.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00441E52
+%TTWind.P300C.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00461E52
 %TTWind.Blackhole.DeviceDesc% = TTWind_Device, PCI\VEN_1E52&DEV_B140
 
 [TTWind_Device.NT]
@@ -80,5 +84,8 @@ DiskName                     = "tt-wind Installation Disk"
 TTWind.P100A.DeviceDesc      = "Tenstorrent Blackhole p100a"
 TTWind.P150A.DeviceDesc      = "Tenstorrent Blackhole p150a"
 TTWind.P150B.DeviceDesc      = "Tenstorrent Blackhole p150b"
+TTWind.P300A.DeviceDesc      = "Tenstorrent Blackhole p300a"
+TTWind.P300B.DeviceDesc      = "Tenstorrent Blackhole p300b"
+TTWind.P300C.DeviceDesc      = "Tenstorrent Blackhole p300c"
 TTWind.Blackhole.DeviceDesc  = "Tenstorrent Blackhole"
 TTWind.SvcDesc               = "Tenstorrent tt-wind driver"

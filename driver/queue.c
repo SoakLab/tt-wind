@@ -15,8 +15,8 @@
  * mapping of the sysmem buffer in some other program).
  *
  * Changed in the p150 fork, 2026-12-26: that direct path, the state in
- * which the driver still waits for the firmware, LINK_STATUS, TELEMETRY and
- * the handles that only watch.
+ * which the driver still waits for the firmware, LINK_STATUS, TELEMETRY,
+ * SET_USE and GET_USE, and the handles that only watch.
  */
 
 #include "ttwind.h"
@@ -164,6 +164,8 @@ TtWindIoctlNeedsNoHardware(
     case IOCTL_TTWIND_SYSMEM_STATUS:
     case IOCTL_TTWIND_RESET_DEVICE:
     case IOCTL_TTWIND_POST_RESET:
+    case IOCTL_TTWIND_SET_USE:
+    case IOCTL_TTWIND_GET_USE:
         return TRUE;
     default:
         return FALSE;
@@ -178,7 +180,79 @@ TtWindIoctlOnlyWatches(
 {
     return IoControlCode == IOCTL_TTWIND_GET_DEVICE_INFO ||
            IoControlCode == IOCTL_TTWIND_LINK_STATUS ||
-           IoControlCode == IOCTL_TTWIND_TELEMETRY;
+           IoControlCode == IOCTL_TTWIND_TELEMETRY ||
+           IoControlCode == IOCTL_TTWIND_GET_USE;
+}
+
+/* Handler for IOCTL_TTWIND_SET_USE: the note stays with the handle. */
+static NTSTATUS
+TtWindIoctlSetUse(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ WDFREQUEST Request
+    )
+{
+    WDFFILEOBJECT fileObject = WdfRequestGetFileObject(Request);
+    PTTWIND_FILE_CONTEXT file;
+    TTWIND_USE *in;
+    NTSTATUS status;
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
+                                           (PVOID *)&in, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (fileObject == NULL || in->Reserved != 0 || in->BusyPerMille > 1000) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    file = TtWindGetFileContext(fileObject);
+    WdfWaitLockAcquire(Ctx->ArcLock, NULL);
+    file->MemoryUsed = in->MemoryUsed;
+    file->BusyPerMille = in->BusyPerMille;
+    file->UseTold = KeQueryInterruptTime();
+    WdfWaitLockRelease(Ctx->ArcLock);
+    return STATUS_SUCCESS;
+}
+
+/* Handler for IOCTL_TTWIND_GET_USE. */
+static NTSTATUS
+TtWindIoctlGetUse(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ WDFREQUEST Request,
+    _Out_ size_t *BytesWritten
+    )
+{
+    UINT64 now = KeQueryInterruptTime();
+    PLIST_ENTRY link;
+    TTWIND_USE *out;
+    NTSTATUS status;
+
+    *BytesWritten = 0;
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
+                                            (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlZeroMemory(out, sizeof(*out));
+
+    WdfWaitLockAcquire(Ctx->ArcLock, NULL);
+    for (link = Ctx->OpenHandles.Flink; link != &Ctx->OpenHandles;
+         link = link->Flink) {
+        const TTWIND_FILE_CONTEXT *file =
+            CONTAINING_RECORD(link, TTWIND_FILE_CONTEXT, OpenEntry);
+
+        /* A program can tell any number: do not run over. */
+        out->MemoryUsed += min(file->MemoryUsed,
+                               0xFFFFFFFFFFFFFFFFull - out->MemoryUsed);
+        if (now < file->UseTold + TTWIND_USE_FRESH_MS * 10000ull) {
+            out->BusyPerMille = min(1000, out->BusyPerMille +
+                                              file->BusyPerMille);
+        }
+    }
+    WdfWaitLockRelease(Ctx->ArcLock);
+
+    *BytesWritten = sizeof(*out);
+    return STATUS_SUCCESS;
 }
 
 /*
@@ -320,6 +394,14 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_TELEMETRY:
         status = TtWindIoctlTelemetry(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_SET_USE:
+        status = TtWindIoctlSetUse(ctx, Request);
+        break;
+
+    case IOCTL_TTWIND_GET_USE:
+        status = TtWindIoctlGetUse(ctx, Request, &bytesWritten);
         break;
 
     default:

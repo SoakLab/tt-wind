@@ -1396,7 +1396,9 @@ static int cmd_status(void)
     wchar_t *card;
     wchar_t path[512];
     TTWIND_TELEMETRY_OUT t;
+    TTWIND_USE use;
     DWORD returned;
+    BOOL told;
     HANDLE h;
     unsigned i;
 
@@ -1423,11 +1425,19 @@ static int cmd_status(void)
         CloseHandle(h);
         return 1;
     }
+    /* New in 100.4.7.0. */
+    told = DeviceIoControl(h, IOCTL_TTWIND_GET_USE, NULL, 0, &use, sizeof(use),
+                           &returned, NULL);
     CloseHandle(h);
 
     /* Tag numbers: tt-umd, TelemetryTag. */
     printf("%-16s: %s\n", "State",
            t.Flags & TTWIND_TELEMETRY_AT_REST ? "at rest" : "awake");
+    if (told) {
+        printf("%-16s: %u %%\n", "Load", (use.BusyPerMille + 5) / 10);
+        printf("%-16s: %.2f GB\n", "Memory in use",
+               (double)use.MemoryUsed / (1u << 30));
+    }
     print_value(&t, 54, 1, "Board power", "W");
     print_value(&t, 7, 1, "Chip power", "W");
     print_value(&t, 14, 1, "Clock", "MHz");

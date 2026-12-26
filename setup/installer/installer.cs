@@ -166,7 +166,7 @@ sealed class Setup
         {
             Label("Heading").Text = Say("Tenstorrent card driver");
             Label("Sub").Text = Say("Version {0}", version) + "  ·  Windows 10, 11";
-            Feature("\uE950", Say("Driver"), Say("For p100a, p150a and p150b"));
+            Feature("\uE950", Say("Driver"), Say("For p100a, p150 and p300"));
             Feature("\uE9D9", Say("Card monitor"), Say("Power, clock and temperatures as graphs"));
             Feature("\uE756", Say("Command-line tools"), Say("{0}, from any folder", hasTtSmi ? "tt-smi, ttwind-info" : "ttwind-info"));
             var notice = Label("NoticeText");

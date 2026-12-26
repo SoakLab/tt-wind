@@ -10,13 +10,15 @@
 // watches, and hands the numbers on. There is one such adapter per card; the
 // helper program makes them and tells each one which card is its own.
 //
-// Task Manager's percentage is the share of time an engine is busy. Work for
-// the card does not pass through here, so the engine is kept busy for the
-// share of its power limit that the card draws, and is named "Power". A
-// helper program has to submit one packet per PERIOD_MS for that; what is
-// in the packet does not matter.
+// Task Manager's percentage is the share of time the busiest engine is busy.
+// Work for the card does not pass through here, so there is one engine,
+// "Compute", which is kept busy for the share of time that the cores of the
+// card compute. A helper program has to submit one packet per PERIOD_MS for
+// that; what is in the packet does not matter. The memory of the card is a
+// segment that nothing is stored in; the helper program fills it as far as
+// the memory of the card is in use.
 //
-// The engine runs in software: one thread per node. Nothing here reads or
+// The engine runs in software, on a thread of its own. Nothing here reads or
 // writes memory through the page tables that Windows sets up for the adapter.
 
 #include <initguid.h>
@@ -30,11 +32,16 @@
 #define PERIOD_MS   TTWINDTM_PERIOD_MS
 #define QUEUE       64          // more than Windows ever has waiting
 
-// Values Windows does not explain, taken from Microsoft's compute-only sample
-// (github.com/microsoft/graphics-driver-samples, compute-only-sample). For
-// page tables its documentation says 0 is system memory; the sample, which
-// has one segment as well, says 2. To be settled by running it.
-#define SYSTEM_MEMORY_SEGMENT 2
+// The segments. Windows puts system memory after those of the driver: with
+// one segment it is 2, as in Microsoft's compute-only sample
+// (github.com/microsoft/graphics-driver-samples, compute-only-sample).
+enum { SEGMENT_APERTURE = 1, SEGMENT_CARD, SEGMENTS = SEGMENT_CARD, SEGMENT_SYSTEM };
+
+// A bank of the card's memory without its top 16 MiB, which the network on the
+// chip cannot reach (tt-isa-documentation, BlackholeA0/DRAMTiles).
+#define BANK_BYTES 0xFF000000ull
+
+// Values Windows does not explain, from the same sample.
 #define APERTURE_BASE 0xC0000000ull
 #define APERTURE_CPU_ADDRESS 0xFFFFFFFE00000000ull
 
@@ -43,11 +50,14 @@
 #define PAGE_TABLE_BYTES ((1u << PAGE_TABLE_BITS) * sizeof(DXGK_PTE))
 #define MAX_ALLOCATION (1ull << 30)
 
-enum { NODE_POWER, NODE_PAGING, NODES };
+// Windows' own paging work shares the node, or an engine that never does
+// anything would be in Task Manager as well.
+enum { NODE_COMPUTE, NODES };
 
 // The firmware's telemetry tags used here: telemetry.h in tenstorrent's
 // tt-system-firmware, the same numbers as in tools/ttwind-monitor.
-enum { TagTemperature = 11, TagClock = 14, TagFanRpm = 41, TagPowerLimit = 53, TagPower = 54, TagClockLimit = 63 };
+enum { TagVoltage = 6, TagTemperature = 11, TagClock = 14, TagFanRpm = 41,
+       TagPowerLimit = 53, TagPower = 54, TagClockLimit = 63 };
 
 typedef struct {
     UINT Fence;
@@ -80,16 +90,14 @@ struct _ADAPTER {
     KEVENT StopPolling;
     BOOLEAN Started;
     // Written by the poller alone; each is read as one value.
-    volatile LONG PowerPerMille, Temperature, ClockMhz, MaxClockMhz, FanRpm;
+    volatile LONG LoadPerMille, PowerPerMille, Temperature, ClockMhz, MaxClockMhz, MilliVolts, FanRpm;
+    volatile LONG64 MemoryUsed;
+    UINT64 MemorySize;          // set by StartDevice
 };
-
-typedef struct {
-    UINT64 Size;
-} ALLOCATION_DATA;              // private data of an allocation
 
 // ---- telemetry ----
 
-static NTSTATUS AskCard(PCWSTR Link, TTWIND_TELEMETRY_OUT *Out)
+static NTSTATUS AskCard(PCWSTR Link, TTWIND_TELEMETRY_OUT *Out, TTWIND_USE *Use)
 {
     WCHAR name[300];
     UNICODE_STRING path;
@@ -115,6 +123,10 @@ static NTSTATUS AskCard(PCWSTR Link, TTWIND_TELEMETRY_OUT *Out)
     if (NT_SUCCESS(status) && io.Information != sizeof *Out) {
         status = STATUS_INVALID_BUFFER_SIZE;
     }
+    // New in 100.4.7.0; with an earlier driver of the card it stays at 0.
+    if (!NT_SUCCESS(ZwDeviceIoControlFile(file, NULL, NULL, NULL, &io, IOCTL_TTWIND_GET_USE, NULL, 0, Use, sizeof *Use))) {
+        RtlZeroMemory(Use, sizeof *Use);
+    }
     ZwClose(file);
     return status;
 }
@@ -124,34 +136,43 @@ static ULONG Value(const TTWIND_TELEMETRY_OUT *T, UINT Tag, ULONG Missing)
     return (T->Valid >> Tag) & 1 ? T->Values[Tag] : Missing;
 }
 
+static LONG Share(ULONG Part, ULONG Whole)
+{
+    return Whole ? (LONG)min(1000, (ULONG64)Part * 1000 / Whole) : 0;
+}
+
 static void Poll(ADAPTER *A)
 {
     TTWIND_TELEMETRY_OUT t = { 0 };
-    ULONG limit;
+    TTWIND_USE use = { 0 };
 
 #ifdef TTWINDTM_DEMO
     // Made-up numbers, for a test PC without a card.
     LARGE_INTEGER now;
     KeQuerySystemTime(&now);
     // Every made-up card is at another point of the same curve.
-    limit = (ULONG)((now.QuadPart / 10000000 + (A->Card[0] ? A->Card[wcslen(A->Card) - 5] : 0) * 9) % 40);
+    ULONG limit = (ULONG)((now.QuadPart / 10000000 + (A->Card[0] ? A->Card[wcslen(A->Card) - 5] : 0) * 9) % 40);
     limit = limit < 20 ? limit : 40 - limit;
     t.Valid = 1ull << TagTemperature | 1ull << TagClock | 1ull << TagPower | 1ull << TagPowerLimit | 1ull << TagClockLimit;
+    use.BusyPerMille = limit * 50;
+    use.MemoryUsed = limit * 1500000000ull;
     t.Values[TagClockLimit] = 1350;
     t.Values[TagPower] = 110 + limit * 9;
     t.Values[TagPowerLimit] = 300;
     t.Values[TagTemperature] = (50 + limit) << 16;
     t.Values[TagClock] = 800 + limit * 25;
 #else
-    if (!NT_SUCCESS(AskCard(A->Card, &t))) {
+    if (!NT_SUCCESS(AskCard(A->Card, &t, &use))) {
         RtlZeroMemory(&t, sizeof t);    // no card: everything reads 0
     }
 #endif
-    limit = Value(&t, TagPowerLimit, 0);
-    A->PowerPerMille = limit ? (LONG)min(1000, (ULONG64)Value(&t, TagPower, 0) * 1000 / limit) : 0;
+    A->PowerPerMille = Share(Value(&t, TagPower, 0), Value(&t, TagPowerLimit, 0));
+    A->LoadPerMille = (LONG)min(use.BusyPerMille, 1000);
+    A->MemoryUsed = (LONG64)min(use.MemoryUsed, A->MemorySize);
     A->Temperature = (LONG)max(0, (LONG64)(LONG)Value(&t, TagTemperature, 0) * 10 / 65536);
     A->ClockMhz = (LONG)Value(&t, TagClock, 0);
     A->MaxClockMhz = (LONG)Value(&t, TagClockLimit, 0);
+    A->MilliVolts = (LONG)Value(&t, TagVoltage, 0);
     A->FanRpm = (LONG)Value(&t, TagFanRpm, 0);
 }
 
@@ -216,14 +237,14 @@ static BOOLEAN Interrupted(NODE *N)
     return *(volatile BOOLEAN *)&N->Preempt || *(volatile BOOLEAN *)&N->Reset || *(volatile BOOLEAN *)&N->Exit;
 }
 
-// Stays busy for the card's share of its power limit. The timer is coarse,
+// Stays busy for the share of time that the cores of the card compute. The timer is coarse,
 // so what one packet runs too long or too short, the next ones make up for.
 static void RunPacket(NODE *N)
 {
     LARGE_INTEGER wait;
     ULONG64 start = KeQueryInterruptTimePrecise(&(ULONG64){ 0 });
 
-    N->Owed = min(N->Owed + (LONGLONG)N->Adapter->PowerPerMille * PERIOD_MS * 10, PERIOD_MS * 10000ll);
+    N->Owed = min(N->Owed + (LONGLONG)N->Adapter->LoadPerMille * PERIOD_MS * 10, PERIOD_MS * 10000ll);
     if (N->Owed <= 0 || N->Count > 1) {
         return;                 // nothing due, or falling behind
     }
@@ -430,6 +451,9 @@ static NTSTATUS StartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_INFO Info, IN
     *Sources = *Children = 0;   // no display outputs
     RtlZeroMemory(&a->Dxgk, sizeof *a - FIELD_OFFSET(ADAPTER, Dxgk));
     a->Dxgk = *Dxgk;
+    // Banks of memory on the board: 7 on a p100a, 8 on the others. Not asked
+    // of the card, which may start later than this device when the PC does.
+    a->MemorySize = (wcsstr(a->Card, L"SUBSYS_00431E52") || wcsstr(a->Card, L"subsys_00431e52") ? 7 : 8) * BANK_BYTES;
     a->Started = TRUE;
     KeInitializeEvent(&a->StopPolling, NotificationEvent, FALSE);
     for (UINT i = 0; i < NODES; i++) {
@@ -465,7 +489,7 @@ static NTSTATUS FillCaps(DXGK_DRIVERCAPS *C)
     C->MemoryManagementCaps.VirtualAddressingSupported = 1;
     C->MemoryManagementCaps.GpuMmuSupported = 1;
     C->MemoryManagementCaps.ParavirtualizationSupported = 1;
-    C->MemoryManagementCaps.PagingNode = NODE_PAGING;
+    C->MemoryManagementCaps.PagingNode = NODE_COMPUTE;
     C->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
     C->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
     C->SupportPerEngineTDR = TRUE;
@@ -473,14 +497,12 @@ static NTSTATUS FillCaps(DXGK_DRIVERCAPS *C)
 }
 
 // Windows asks twice: first for the number of segments, then for them.
-static NTSTATUS FillSegments(DXGK_QUERYSEGMENTOUT4 *S)
+static NTSTATUS FillSegments(const ADAPTER *A, DXGK_QUERYSEGMENTOUT4 *S)
 {
     if (!S->pSegmentDescriptor) {
-        S->NbSegment = 1;
+        S->NbSegment = SEGMENTS;
         return STATUS_SUCCESS;
     }
-    // One segment is the least that Windows accepts. It has no memory of its
-    // own, so that no made-up card memory shows up in Task Manager.
     DXGK_SEGMENTDESCRIPTOR4 *d = (DXGK_SEGMENTDESCRIPTOR4 *)S->pSegmentDescriptor;
     RtlZeroMemory(d, sizeof *d);
     d->Flags.Aperture = 1;
@@ -492,6 +514,12 @@ static NTSTATUS FillSegments(DXGK_QUERYSEGMENTOUT4 *S)
     d->CpuTranslatedAddress.QuadPart = (LONGLONG)APERTURE_CPU_ADDRESS;
     d->Size = APERTURE_SIZE;
     d->CommitLimit = APERTURE_SIZE;
+    // "Dedicated memory" in Task Manager.
+    d = (DXGK_SEGMENTDESCRIPTOR4 *)(S->pSegmentDescriptor + S->SegmentDescriptorStride);
+    RtlZeroMemory(d, sizeof *d);
+    d->Flags.PreservedDuringStandby = 1;
+    d->Flags.PreservedDuringHibernate = 1;
+    d->Size = d->CommitLimit = A->MemorySize;
     S->PagingBufferSegmentId = 0;
     S->PagingBufferSize = PAGE_SIZE;
     S->PagingBufferPrivateDataSize = sizeof(PACKET);
@@ -511,7 +539,11 @@ static NTSTATUS QueryAdapterInfo(IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_QUER
         return FillCaps(out);
     case DXGKQAITYPE_QUERYSEGMENT4:
         NEED(DXGK_QUERYSEGMENTOUT4);
-        return FillSegments(out);
+        return FillSegments(a, out);
+    case DXGKQAITYPE_UMDRIVERPRIVATE:
+        NEED(TTWINDTM_STATE);
+        ((TTWINDTM_STATE *)out)->MemoryUsed = (UINT64)a->MemoryUsed;
+        return STATUS_SUCCESS;
     case DXGKQAITYPE_NUMPOWERCOMPONENTS:
         NEED(UINT);
         *(UINT *)out = 0;
@@ -535,7 +567,7 @@ static NTSTATUS QueryAdapterInfo(IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_QUER
     case DXGKQAITYPE_PAGETABLELEVELDESC: {
         NEED(DXGK_PAGE_TABLE_LEVEL_DESC);
         *(DXGK_PAGE_TABLE_LEVEL_DESC *)out = (DXGK_PAGE_TABLE_LEVEL_DESC){
-            PAGE_TABLE_BITS, SYSTEM_MEMORY_SEGMENT, SYSTEM_MEMORY_SEGMENT, PAGE_TABLE_BYTES, 0 };
+            PAGE_TABLE_BITS, SEGMENT_SYSTEM, SEGMENT_SYSTEM, PAGE_TABLE_BYTES, 0 };
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_NODEPERFDATA: {
@@ -544,6 +576,7 @@ static NTSTATUS QueryAdapterInfo(IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_QUER
         RtlZeroMemory(p, sizeof *p);
         p->Frequency = a->ClockMhz * 1000000ull;
         p->MaxFrequency = a->MaxClockMhz * 1000000ull;
+        p->Voltage = a->MilliVolts;
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_ADAPTERPERFDATA: {
@@ -580,9 +613,9 @@ static NTSTATUS GetNodeMetadata(IN_CONST_HANDLE Adapter, UINT NodeAndAdapter, OU
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(M, sizeof *M);
-    M->EngineType = node == NODE_POWER ? DXGK_ENGINE_TYPE_OTHER : DXGK_ENGINE_TYPE_COPY;
+    M->EngineType = DXGK_ENGINE_TYPE_OTHER;
     M->GpuMmuSupported = 1;
-    return RtlStringCbCopyW(M->FriendlyName, sizeof M->FriendlyName, node == NODE_POWER ? L"Power" : L"Paging");
+    return RtlStringCbCopyW(M->FriendlyName, sizeof M->FriendlyName, L"Compute");
 }
 
 // ---- processes, devices, contexts, memory: only bookkeeping ----
@@ -631,7 +664,7 @@ static NTSTATUS CreateContext(IN_CONST_HANDLE Device, INOUT_PDXGKARG_CREATECONTE
         C->ContextInfo.AllocationListSize = 1;
         C->ContextInfo.PatchLocationListSize = 1;
     }
-    C->ContextInfo.PagingCompanionNodeId = NODE_PAGING;
+    C->ContextInfo.PagingCompanionNodeId = NODE_COMPUTE;
     return STATUS_SUCCESS;
 }
 static DXGKDDI_DESTROYCONTEXT DestroyContext;
@@ -647,27 +680,26 @@ static NTSTATUS CreateAllocation(IN_CONST_HANDLE Adapter, INOUT_PDXGKARG_CREATEA
     // The sizes come from a program: check them all before using any.
     for (UINT i = 0; i < C->NumAllocations; i++) {
         const DXGK_ALLOCATIONINFO *info = &C->pAllocationInfo[i];
-        const ALLOCATION_DATA *data = info->pPrivateDriverData;
+        const TTWINDTM_ALLOCATION *data = info->pPrivateDriverData;
         if (!data || info->PrivateDriverDataSize < sizeof *data || !data->Size || data->Size > MAX_ALLOCATION) {
             return STATUS_INVALID_PARAMETER;
         }
     }
     for (UINT i = 0; i < C->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *info = &C->pAllocationInfo[i];
-        info->Size = (SIZE_T)ROUND_TO_PAGES(((ALLOCATION_DATA *)info->pPrivateDriverData)->Size);
+        info->Size = (SIZE_T)ROUND_TO_PAGES(((TTWINDTM_ALLOCATION *)info->pPrivateDriverData)->Size);
         info->Alignment = 0;
         info->PitchAlignedSize = 0;
         info->HintedBank.Value = 0;
         info->PreferredSegment.Value = 0;
-        info->PreferredSegment.SegmentId0 = SYSTEM_MEMORY_SEGMENT;
-        info->SupportedReadSegmentSet = 1 << (SYSTEM_MEMORY_SEGMENT - 1);
-        info->SupportedWriteSegmentSet = 1 << (SYSTEM_MEMORY_SEGMENT - 1);
+        info->PreferredSegment.SegmentId0 = SEGMENT_CARD;
+        info->SupportedReadSegmentSet = 1 << (SEGMENT_CARD - 1);
+        info->SupportedWriteSegmentSet = 1 << (SEGMENT_CARD - 1);
         info->EvictionSegmentSet = 0;
         info->PhysicalAdapterIndex = 0;
         info->hAllocation = Adapter;
         info->FlagsWddm2.Value = 0;
-        info->FlagsWddm2.CpuVisible = 1;
-        info->FlagsWddm2.Cached = 1;
+        info->FlagsWddm2.ExistingSysMem = 1;    // the helper brings the place to page out to
         info->pAllocationUsageHint = NULL;
         info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     }
@@ -747,7 +779,7 @@ static NTSTATUS BuildPagingBuffer(IN_CONST_HANDLE Adapter, IN_PDXGKARG_BUILDPAGI
 static DXGKDDI_SUBMITCOMMANDVIRTUAL SubmitCommandVirtual;
 static NTSTATUS SubmitCommandVirtual(IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_SUBMITCOMMANDVIRTUAL S)
 {
-    return Submit(Adapter, S->NodeOrdinal, S->SubmissionFenceId, S->NodeOrdinal == NODE_POWER && !S->Flags.Paging);
+    return Submit(Adapter, S->NodeOrdinal, S->SubmissionFenceId, !S->Flags.Paging);
 }
 static DXGKDDI_SUBMITCOMMAND SubmitCommand;
 static NTSTATUS SubmitCommand(IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_SUBMITCOMMAND S)

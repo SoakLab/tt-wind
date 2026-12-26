@@ -50,14 +50,15 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Identity | `GET_DEVICE_INFO`, sysfs | `GET_DEVICE_INFO`; the PCI domain is always 0 |
 | PCIe link | sysfs | `LINK_STATUS` |
 | Clock, power, temperatures | sysfs, hwmon | `TELEMETRY`: the firmware's table, and whether the card rests |
-| Watching without waking the card | sysfs files need no open device | open the device with `\monitor` after its name; only `GET_DEVICE_INFO`, `LINK_STATUS` and `TELEMETRY` work on such a handle |
+| Load and memory in use | not in the driver | `SET_USE`: a program tells what it uses, about once a second. `GET_USE`: the sum over all open handles. The driver only passes the numbers on |
+| Watching without waking the card | sysfs files need no open device | open the device with `\monitor` after its name; only `GET_DEVICE_INFO`, `LINK_STATUS`, `TELEMETRY` and `GET_USE` work on such a handle |
 | BARs | `QUERY_MAPPINGS`, then `mmap` | `MAP_BAR`, `UNMAP_BAR`; at most 8 MiB per call |
 | Open handles when the PC sleeps | kept; Linux freezes the programs first | ended, and their mappings of the card taken away, because Windows lets the programs run on; requests fail with `ERROR_DEVICE_REMOVED`, as after a reset, until the program opens the card again |
 | TLB windows | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `mmap`, `FREE_TLB`; 2 MiB and 4 GiB | `ALLOCATE_TLB`, `CONFIGURE_TLB`, `MAP_TLB`, `FREE_TLB`; 2 MiB |
 | Aiming a window quickly | tt-umd writes the registers itself, through BAR0 | `CONFIGURE_TLB` runs on the caller's thread, not in the queue |
 | Host memory for the card | `PIN_PAGES`, `UNPIN_PAGES`, `ALLOCATE_DMA_BUF`, `FREE_DMA_BUF` | one buffer of up to 1 GiB: `QUERY_SYSMEM`, `MAP_SYSMEM` |
 | Firmware messages | `SMC_MSG`: post, poll, abandon | `SMC_MSG`: one call, which waits up to a second for its own reply; the reset message (0x56) only through `RESET_DEVICE` |
-| Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back |
+| Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back. Not on a p300, whose two chips would both go: `ERROR_NOT_SUPPORTED` |
 | Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message: the driver then stops the clock of the compute cores by itself and starts it again before an open returns. The cores keep their state. It does so only when the processors of all cores are stopped already, so not after a program was killed. The GDDR interface stays on. tt-kmd does nothing with such firmware |
 | Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |
 | A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED` |
@@ -74,6 +75,7 @@ Never a fixed number. The firmware decides at its start and says so in telemetry
 | p150a, p150b | before 19.5.0 | up to 140 |
 | p150a, p150b | 19.5.0 and later | 120, also on cards that had 140 |
 | p100a | any | 120 |
+| p300a, p300b, p300c | any | 120 on each of the two chips |
 
 It leaves out broken columns first, then the last working ones until two are off (tt-system-firmware,
 `harvesting.c` and `tensix_col_disable_count` in the board's `fw_table.txt`). The coordinates that
@@ -81,9 +83,17 @@ programs use are translated so that the missing columns come last. tt-umd and tt
 too; tt-metal keeps one column for itself, so programs compute on 13x10, 12x10 or 11x10 cores. The
 driver needs the number only to rest the cores with firmware before 18.12, and counts the same bits.
 
+## From chip to chip over Ethernet
+
+The driver has no part in it, on Linux as here. The chips' Ethernet cores move the data themselves, and
+tt-metal (its fabric) loads their programs through ordinary TLB windows. tt-kmd only reserves lock numbers
+for those cores (`TENSTORRENT_LOCK_INDEX_ETH00` and on), for which tt-kmd-lib has named mutexes here. Each
+chip of a p300 has its own PCIe connection, so no chip has to be reached through another one. On Windows
+this was only prepared for made-up cards (a p300, four p150), never run between real ones.
+
 ## Reaching the card's memory
 
-A p150a has 8 banks of 4 GiB, a p100a has 7. The top 16 MiB of each bank (from `0xFF000000`) cannot be
+A p150 and each chip of a p300 have 8 banks of 4 GiB, a p100a has 7. The top 16 MiB of each bank (from `0xFF000000`) cannot be
 reached over the NOC, so not through a window either; 31.875 GiB of a p150a remain
 (tt-isa-documentation, `BlackholeA0/README.md` and `PCIExpressTile/HostToDeviceTLBs.md`). As on Linux, the
 driver does not check addresses inside a window: programs must leave that part alone. tt-metal does,
