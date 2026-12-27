@@ -18,7 +18,7 @@
 param(
     [string]$Out,      # result folder, default build\package
     [string]$Packages, # downloaded packages, default build\packages
-    [string]$TtSmi,    # optional: a folder with tt-smi.exe, to go into the setup program
+    [string]$TtSmi,    # optional: a folder with tt-smi.exe, to go into the setup program; tools\tt-smi\build.ps1 makes build\tt-smi
     [string]$DriverFrom # optional: an earlier result folder whose signed drivers to use, when only the programs
                        # changed. Otherwise there would be two different drivers with the same version.
 )

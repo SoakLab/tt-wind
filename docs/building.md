@@ -8,6 +8,9 @@
 runs `tests/board-sim`, builds and signs both drivers, and puts `tt-wind-setup.exe` in
 `build\package`. The rest of this page is for an installed WDK.
 
+`tools\tt-smi\build.ps1` tests and builds tt-smi into `build\tt-smi`. It needs [Rust](https://rustup.rs).
+`setup\build.ps1 -TtSmi build\tt-smi` puts it into the setup program.
+
 ## Prerequisites
 
 - Visual Studio 2022 Build Tools (MSVC v143) — full VS not required
