@@ -34,6 +34,8 @@ Tenstorrent Blackhole 카드용 윈도우 드라이버입니다. 설치 프로�
 | [TT-Lang](https://github.com/SoakLab/tt-lang/blob/windows/windows/README.ko.md) | 카드의 코어에서 돌 프로그램을 파이썬으로 직접 쓰기 |
 | [tt-exalens](https://github.com/SoakLab/tt-exalens/blob/windows/windows/README.ko.md) | 카드의 코어와 메모리 들여다보기 |
 
+**[무엇이 필요한가요](docs/which.ko.md)**: 하고 싶은 일마다 무엇을 설치하면 되는지, 어떤 버전끼리 맞는지 정리했습니다.
+
 바탕이 되는 [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows)과
 [tt-umd](https://github.com/SoakLab/tt-umd/tree/p100-p150)를 처음 윈도우로 옮긴 사람은 이 드라이버의 원본 제작자입니다.
 

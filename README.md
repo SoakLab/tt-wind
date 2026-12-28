@@ -33,6 +33,8 @@ The driver alone does not run models. These Windows ports use it. All of them ca
 | [TT-Lang](https://github.com/SoakLab/tt-lang/tree/windows/windows) | your own kernels, written in Python |
 | [tt-exalens](https://github.com/SoakLab/tt-exalens/tree/windows/windows) | looks into the cores and the memory of the card |
 
+**[Which parts you need](docs/which.md)**: what to install for what you want to do, and which versions fit together.
+
 They stand on [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows) and
 [tt-umd](https://github.com/SoakLab/tt-umd/tree/p100-p150), whose first Windows versions are by the original author of this driver.
 
