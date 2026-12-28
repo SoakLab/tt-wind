@@ -27,14 +27,14 @@ The driver alone does not run models. These Windows ports use it. All of them ca
 
 | Port | What it is for |
 |---|---|
-| [TT-Forge](https://github.com/luxlith/tt-forge/tree/windows/windows) | runs models of PyTorch, JAX and ONNX without rewriting them |
-| [TT-NN and TT-Train](https://github.com/luxlith/tt-metal/tree/p150-windows/windows) | matrix and neural network functions for Python, and training |
-| [TT-WinBLAS](https://github.com/luxlith/tt-winblas) | BLAS and LAPACK, for C, Fortran, NumPy, R and others |
-| [TT-Lang](https://github.com/luxlith/tt-lang/tree/windows/windows) | your own kernels, written in Python |
-| [tt-exalens](https://github.com/luxlith/tt-exalens/tree/windows/windows) | looks into the cores and the memory of the card |
+| [TT-Forge](https://github.com/SoakLab/tt-forge/tree/windows/windows) | runs models of PyTorch, JAX and ONNX without rewriting them |
+| [TT-NN and TT-Train](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows) | matrix and neural network functions for Python, and training |
+| [TT-WinBLAS](https://github.com/SoakLab/tt-winblas) | BLAS and LAPACK, for C, Fortran, NumPy, R and others |
+| [TT-Lang](https://github.com/SoakLab/tt-lang/tree/windows/windows) | your own kernels, written in Python |
+| [tt-exalens](https://github.com/SoakLab/tt-exalens/tree/windows/windows) | looks into the cores and the memory of the card |
 
-They stand on [tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows) and
-[tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150), whose first Windows versions are by the original author of this driver.
+They stand on [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows) and
+[tt-umd](https://github.com/SoakLab/tt-umd/tree/p100-p150), whose first Windows versions are by the original author of this driver.
 
 ## What has been tested
 
@@ -127,7 +127,7 @@ without the driver, and `Uninstall.exe` removes it. Or switch the PC off, take t
 
 - The monitor, `tt-smi` and `ttwind-info status` do not wake a card at rest.
 - Load and memory in use come from the programs themselves, because neither the firmware nor the driver can know them.
-  The [tt-metal for this driver](https://github.com/luxlith/tt-metal/tree/p150-windows) tells them; with other programs
+  The [tt-metal for this driver](https://github.com/SoakLab/tt-metal/tree/p150-windows) tells them; with other programs
   both read 0. Load is the share of the time in which at least one compute core was at work.
   [docs/contract.md](docs/contract.md) says how a program does it.
 - Task Manager has graphs for compute, memory read, memory write, copy to card and copy from card. Four are visible at a
@@ -243,7 +243,7 @@ Where the driver stands between the programs and the card:
 ```
 tt-metal
    │
-tt-umd  ── user-mode driver (https://github.com/luxlith/tt-umd/tree/p100-p150)
+tt-umd  ── user-mode driver (https://github.com/SoakLab/tt-umd/tree/p100-p150)
    │        └─ tt-kmd-lib: C API (tt_kmd_lib.h), the contract that this driver serves
    │
 tt-wind ── this repo      [on Linux: tt-kmd]

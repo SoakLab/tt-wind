@@ -26,7 +26,7 @@ up to 300 W.
 
 ## Load and memory in use
 
-With 100.4.7.0 and the [tt-metal for this driver](https://github.com/luxlith/tt-metal/tree/p150-windows), a program that
+With 100.4.7.0 and the [tt-metal for this driver](https://github.com/SoakLab/tt-metal/tree/p150-windows), a program that
 kept the cores at work all the time was shown with a load of 97 to 98 %, one that worked for 32 % of the time with 30 to
 31 %, and 8 GB of data as 8.0 GB.
 
@@ -59,7 +59,7 @@ the processors of cores that were still calculating for a killed program. 100.4.
 
 ## tt-umd
 
-262 test cases of [tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) passed, and none failed, first with driver
+262 test cases of [tt-umd](https://github.com/SoakLab/tt-umd/tree/p100-p150) passed, and none failed, first with driver
 100.4.2.0 and firmware 18.10, later again with firmware 19.18. Some of them need no card. The others covered memory
 windows, all DRAM channels, host memory, the firmware, the clock, and small programs on the RISC-V cores.
 

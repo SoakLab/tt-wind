@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Status of Tenstorrent Blackhole cards on Windows, for the tt-wind driver"
 license = "Apache-2.0"
-repository = "https://github.com/luxlith/tt-wind"
+repository = "https://github.com/SoakLab/tt-wind"
 publish = false
 
 [dependencies]

@@ -180,9 +180,9 @@ function Register-Program {
     $size = [int]((Get-ChildItem $Root -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
     New-Item $appKey -Force | Out-Null
     $values = @{
-        DisplayName = 'Tenstorrent driver for Windows (tt-wind, unofficial)'; DisplayVersion = $version; Publisher = 'luxlith'
+        DisplayName = 'Tenstorrent driver for Windows (tt-wind, unofficial)'; DisplayVersion = $version; Publisher = 'SoakLab'
         InstallLocation = $Root; DisplayIcon = $program; UninstallString = "`"$program`""
-        URLInfoAbout = 'https://github.com/luxlith/tt-wind'; Readme = "$Root\README.md"
+        URLInfoAbout = 'https://github.com/SoakLab/tt-wind'; Readme = "$Root\README.md"
     }
     foreach ($name in $values.Keys) { Set-ItemProperty $appKey -Name $name -Value $values[$name] }
     foreach ($name in 'NoModify', 'NoRepair') { Set-ItemProperty $appKey -Name $name -Value 1 -Type DWord }

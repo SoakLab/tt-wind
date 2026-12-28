@@ -28,14 +28,14 @@ Tenstorrent Blackhole 카드용 윈도우 드라이버입니다. 설치 프로�
 
 | 포트 | 쓰는 곳 |
 |---|---|
-| [TT-Forge](https://github.com/luxlith/tt-forge/blob/windows/windows/README.ko.md) | PyTorch, JAX, ONNX 모델을 고쳐 쓰지 않고 돌립니다 |
-| [TT-NN과 TT-Train](https://github.com/luxlith/tt-metal/blob/p150-windows/windows/README.ko.md) | 파이썬용 행렬·신경망 계산 함수와 학습 |
-| [TT-WinBLAS](https://github.com/luxlith/tt-winblas/blob/main/README.ko.md) | C, 포트란, NumPy, R 등에서 쓰는 행렬 계산 라이브러리(BLAS, LAPACK) |
-| [TT-Lang](https://github.com/luxlith/tt-lang/blob/windows/windows/README.ko.md) | 카드의 코어에서 돌 프로그램을 파이썬으로 직접 쓰기 |
-| [tt-exalens](https://github.com/luxlith/tt-exalens/blob/windows/windows/README.ko.md) | 카드의 코어와 메모리 들여다보기 |
+| [TT-Forge](https://github.com/SoakLab/tt-forge/blob/windows/windows/README.ko.md) | PyTorch, JAX, ONNX 모델을 고쳐 쓰지 않고 돌립니다 |
+| [TT-NN과 TT-Train](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/README.ko.md) | 파이썬용 행렬·신경망 계산 함수와 학습 |
+| [TT-WinBLAS](https://github.com/SoakLab/tt-winblas/blob/main/README.ko.md) | C, 포트란, NumPy, R 등에서 쓰는 행렬 계산 라이브러리(BLAS, LAPACK) |
+| [TT-Lang](https://github.com/SoakLab/tt-lang/blob/windows/windows/README.ko.md) | 카드의 코어에서 돌 프로그램을 파이썬으로 직접 쓰기 |
+| [tt-exalens](https://github.com/SoakLab/tt-exalens/blob/windows/windows/README.ko.md) | 카드의 코어와 메모리 들여다보기 |
 
-바탕이 되는 [tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)과
-[tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)를 처음 윈도우로 옮긴 사람은 이 드라이버의 원본 제작자입니다.
+바탕이 되는 [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows)과
+[tt-umd](https://github.com/SoakLab/tt-umd/tree/p100-p150)를 처음 윈도우로 옮긴 사람은 이 드라이버의 원본 제작자입니다.
 
 ## 어디까지 확인했나
 
@@ -125,7 +125,7 @@ C:\ProgramData\Tenstorrent\Logs\    설치 기록
 
 - 상태 창, `tt-smi`, `ttwind-info status`는 쉬는 카드를 깨우지 않습니다.
 - 부하와 메모리 사용량은 카드를 쓰는 프로그램이 알려 주는 값입니다. 카드의 펌웨어(카드 안에서 도는 관리 프로그램)도 드라이버도
-  이 값을 알 수 없습니다. [이 드라이버용 tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)은 알려 주고, 다른
+  이 값을 알 수 없습니다. [이 드라이버용 tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows)은 알려 주고, 다른
   프로그램을 쓰면 둘 다 0으로 나옵니다. 부하는 계산 코어가 하나라도 일한 시간의 비율입니다. 프로그램에서 알려 주는 방법은
   [docs/contract.md](docs/contract.md)(영어)에 있습니다.
 - 작업 관리자의 그래프는 계산(Compute), 메모리 읽기와 쓰기(Memory read, Memory write), PC에서 카드로 복사(Copy to card),
