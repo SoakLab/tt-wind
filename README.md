@@ -23,9 +23,18 @@ and p150 boards. A community project, not made or supported by Tenstorrent.
 
 The setup program of release 100.4.8.0 still has Tenstorrent's own tt-smi. The one described here is newer.
 
-The driver alone does not run models. That also takes Windows ports of tt-umd and tt-metal, both by the original author:
-[tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150) with the changes that go with this driver, and
-[tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows) with ttnn. Both have to be built.
+The driver alone does not run models. These Windows ports use it. All of them can be installed with pip or unpacked, nothing has to be built:
+
+| Port | What it is for |
+|---|---|
+| [TT-Forge](https://github.com/luxlith/tt-forge/tree/windows/windows) | runs models of PyTorch, JAX and ONNX without rewriting them |
+| [TT-NN and TT-Train](https://github.com/luxlith/tt-metal/tree/p150-windows/windows) | matrix and neural network functions for Python, and training |
+| [TT-WinBLAS](https://github.com/luxlith/tt-winblas) | BLAS and LAPACK, for C, Fortran, NumPy, R and others |
+| [TT-Lang](https://github.com/luxlith/tt-lang/tree/windows/windows) | your own kernels, written in Python |
+| [tt-exalens](https://github.com/luxlith/tt-exalens/tree/windows/windows) | looks into the cores and the memory of the card |
+
+They stand on [tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows) and
+[tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150), whose first Windows versions are by the original author of this driver.
 
 ## What has been tested
 
@@ -49,8 +58,8 @@ PC with Windows 11. [docs/results.md](docs/results.md) has the details.
 | p100a, p300, several cards | made-up cards only | not known on real ones |
 | p150b, Windows 10, hibernation, hours of sleep, a Gen5 x16 slot, language models that write text | nothing | not tried |
 
-What does not work: some tools and a few examples of tt-metal that exist for Linux only, PyTorch models without rewriting
-them for ttnn (TT-Forge is not ported), and what is listed [below](#compared-with-the-linux-driver).
+What does not work: some tools and a few examples of tt-metal that exist for Linux only, and what is listed
+[below](#compared-with-the-linux-driver).
 
 **Do not use version 100.4.3.0.** After it, the compute units of the p150a stopped answering
 ([what happened](docs/results.md#100430)).

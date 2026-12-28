@@ -23,9 +23,19 @@ Tenstorrent Blackhole 카드용 윈도우 드라이버입니다. 설치 프로�
 
 배포판 100.4.8.0의 설치 파일에는 아직 Tenstorrent가 만든 tt-smi가 들어 있습니다. 여기서 설명하는 것은 그보다 새것입니다.
 
-드라이버만으로 AI 모델이 돌지는 않습니다. 원본 제작자가 윈도우로 옮긴 것을 이 드라이버에 맞춘
-[tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)와
-[tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)(ttnn 포함)도 필요하고, 둘 다 직접 빌드해야 합니다.
+드라이버만으로 AI 모델이 돌지는 않습니다. 이 드라이버를 쓰는 윈도우용 포트는 아래와 같습니다. 모두 pip으로 설치하거나 압축을 풀면
+되고, 직접 빌드하지 않아도 됩니다.
+
+| 포트 | 쓰는 곳 |
+|---|---|
+| [TT-Forge](https://github.com/luxlith/tt-forge/blob/windows/windows/README.ko.md) | PyTorch, JAX, ONNX 모델을 고쳐 쓰지 않고 돌립니다 |
+| [TT-NN과 TT-Train](https://github.com/luxlith/tt-metal/blob/p150-windows/windows/README.ko.md) | 파이썬용 행렬·신경망 계산 함수와 학습 |
+| [TT-WinBLAS](https://github.com/luxlith/tt-winblas/blob/main/README.ko.md) | C, 포트란, NumPy, R 등에서 쓰는 행렬 계산 라이브러리(BLAS, LAPACK) |
+| [TT-Lang](https://github.com/luxlith/tt-lang/blob/windows/windows/README.ko.md) | 카드의 코어에서 돌 프로그램을 파이썬으로 직접 쓰기 |
+| [tt-exalens](https://github.com/luxlith/tt-exalens/blob/windows/windows/README.ko.md) | 카드의 코어와 메모리 들여다보기 |
+
+바탕이 되는 [tt-metal](https://github.com/luxlith/tt-metal/tree/p150-windows)과
+[tt-umd](https://github.com/luxlith/tt-umd/tree/p100-p150)를 처음 윈도우로 옮긴 사람은 이 드라이버의 원본 제작자입니다.
 
 ## 어디까지 확인했나
 
@@ -49,8 +59,8 @@ x4 슬롯에 꽂혀 있습니다. 자세한 기록은 [docs/results.md](docs/res
 | p100a, p300, 카드 여러 장 | 흉내 낸 카드 | 진짜 카드에서는 모름 |
 | p150b, 윈도우 10, 최대 절전 모드, 몇 시간 절전, Gen5 x16 슬롯, 글을 쓰는 언어 모델 | 없음 | 해 보지 않음 |
 
-**안 되는 것:** 리눅스에만 있는 tt-metal 도구와 예제 몇 개, PyTorch 모델을 고치지 않고 바로 돌리기(TT-Forge는 윈도우로
-옮기지 않았습니다), 그리고 [아래](#리눅스-드라이버와-비교)에 적은 기능입니다.
+**안 되는 것:** 리눅스에만 있는 tt-metal 도구와 예제 몇 개, 그리고 [아래](#리눅스-드라이버와-비교)에 적은
+기능입니다.
 
 **100.4.3.0은 쓰지 마세요.** 이 버전을 쓴 뒤 p150a가 계산을 못 하게 된 적이 있습니다
 ([무슨 일이 있었나, 영어](docs/results.md#100430)).
