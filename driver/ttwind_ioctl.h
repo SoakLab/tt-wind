@@ -19,7 +19,8 @@
  * for writes (Direction, a reserved byte before). No structure changed
  * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
  * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0,
- * TELEMETRY_LIST and TRAFFIC in 100.4.8.0, REPORT_HANG in 100.4.9.0.
+ * TELEMETRY_LIST and TRAFFIC in 100.4.8.0, REPORT_HANG in 100.4.9.0,
+ * PIN_MEMORY, UNPIN_MEMORY and DEVICE_INFO's Flags in 100.4.10.0.
  */
 
 #pragma once
@@ -99,6 +100,11 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
 #define IOCTL_TTWIND_REPORT_HANG \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x815, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+#define IOCTL_TTWIND_PIN_MEMORY \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x816, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_TTWIND_UNPIN_MEMORY \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x817, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 /*
  * A handle that only watches. Add this to the symbolic link of the device
  * and open that. Such a handle does not wake a card at rest and does not
@@ -124,6 +130,12 @@ typedef struct _TTWIND_BAR_DESC {
 } TTWIND_BAR_DESC;
 
 /*
+ * TTWIND_DEVICE_INFO_OUT.Flags: the IOMMU stands between the card and the
+ * memory of the PC, so PIN_MEMORY works.
+ */
+#define TTWIND_DEVICE_CAN_PIN 0x1u
+
+/*
  * Output of IOCTL_TTWIND_GET_DEVICE_INFO. No input buffer.
  *
  * All padding is explicit so the layout is identical for every compiler
@@ -142,7 +154,7 @@ typedef struct _TTWIND_DEVICE_INFO_OUT {
     unsigned short PciDomain;           /* PCI segment/domain            */
     unsigned short Reserved1;           /* explicit pad, zero            */
     unsigned int   BarCount;            /* number of BARs with Size != 0 */
-    unsigned int   Reserved2;           /* explicit pad, zero            */
+    unsigned int   Flags;               /* TTWIND_DEVICE_*; 0 before 100.4.10.0 */
     TTWIND_BAR_DESC Bars[TTWIND_MAX_BARS]; /* indexed by BAR number:
                                             * 0, 2 and 4 on Blackhole    */
 } TTWIND_DEVICE_INFO_OUT;
@@ -321,7 +333,7 @@ typedef struct _TTWIND_MAP_TLB_OUT {
 /*
  * Output of IOCTL_TTWIND_QUERY_SYSMEM. No input buffer.
  *
- * The driver allocates one physically contiguous, cached host buffer at
+ * The driver allocates one cached host buffer, contiguous for the card, at
  * device start and exposes it to the chip through outbound iATU region 0
  * of the PCIe controller: NOC reads/writes addressed to
  * [NocAddress, NocAddress + TotalSize) on the PCIe tile land in the
@@ -354,6 +366,57 @@ typedef struct _TTWIND_QUERY_SYSMEM_OUT {
     unsigned int     PcieTileX;    /* active PCIe tile NOC0 x (y = 0)   */
     unsigned int     Reserved;     /* zero                              */
 } TTWIND_QUERY_SYSMEM_OUT;
+
+/*
+ * Largest Length of one PIN_MEMORY: what one MDL can describe
+ * (learn.microsoft.com, IoAllocateMdl).
+ */
+#define TTWIND_MAX_PIN_BYTES 0xFFFFF000u
+
+/* TTWIND_PIN_MEMORY_IN.Flags: the card may read the memory, not write it. */
+#define TTWIND_PIN_READ_ONLY 0x1u
+
+/*
+ * Input of IOCTL_TTWIND_PIN_MEMORY.
+ *
+ * Holds [UserVa, UserVa + Length) of the calling process in place and lets
+ * the card reach it. UserVa and Length must be page aligned, Length
+ * nonzero and at most TTWIND_MAX_PIN_BYTES. The program must be allowed to
+ * write the memory itself, unless Flags say READ_ONLY. A handle cannot pin
+ * the same UserVa twice (STATUS_OBJECT_NAME_COLLISION).
+ *
+ * STATUS_NOT_SUPPORTED without TTWIND_DEVICE_CAN_PIN, and
+ * STATUS_DEVICE_NOT_READY without a sysmem buffer (QUERY_SYSMEM gives 0):
+ * the card may use the bus only while its way to the buffer is proven.
+ *
+ * The pin ends with UNPIN_MEMORY, or at the latest when the handle is
+ * closed or the process ends. What the card still sends to the address
+ * after that is stopped by the IOMMU and does no harm, but wait for the
+ * end of a transfer before unpinning, or its data is lost.
+ */
+typedef struct _TTWIND_PIN_MEMORY_IN {
+    unsigned __int64 UserVa;
+    unsigned __int64 Length;
+    unsigned int     Flags;        /* TTWIND_PIN_READ_ONLY or 0         */
+    unsigned int     Reserved;     /* must be 0                         */
+} TTWIND_PIN_MEMORY_IN;
+
+/*
+ * Output of IOCTL_TTWIND_PIN_MEMORY.
+ *
+ * @CardAddress: the NOC address of the first byte on the PCIe tile, below
+ *      1 << 58. The rest follows in one piece. It has nothing to do with
+ *      the NocAddress of the sysmem buffer.
+ */
+typedef struct _TTWIND_PIN_MEMORY_OUT {
+    unsigned __int64 CardAddress;
+} TTWIND_PIN_MEMORY_OUT;
+
+/* Input of IOCTL_TTWIND_UNPIN_MEMORY: as given to PIN_MEMORY. No output. */
+typedef struct _TTWIND_UNPIN_MEMORY_IN {
+    unsigned __int64 UserVa;
+    unsigned __int64 Length;
+} TTWIND_UNPIN_MEMORY_IN;
 
 /*
  * Input of IOCTL_TTWIND_MAP_SYSMEM.
@@ -394,11 +457,11 @@ typedef struct _TTWIND_MAP_SYSMEM_OUT {
  *      how), VERIFIED on success, NOT_RUN before the first attempt.
  * @LastStatus: NTSTATUS of the last arm attempt (0 = success; also 0
  *      when no arm has run yet - see Stage).
- * @TotalSize / @SysmemPhys: the achieved contiguous allocation (size 0
- *      / phys 0 when every tier failed). Valid even when unverified.
+ * @TotalSize / @SysmemPhys: the achieved allocation and its address for the
+ *      card (both 0 when every tier failed). Valid even when unverified.
  * @TierBytes / @TierResult: the allocation fallback ladder and each
- *      tier's outcome (Mm returns no NTSTATUS for a failed contiguous
- *      allocation, so the per-tier result is an enum, not a status).
+ *      tier's outcome (Mm returns no NTSTATUS for a failed allocation, so
+ *      the per-tier result is an enum, not a status).
  * @NocIdRaw: raw NOC_ID register value read by the last PCIe-instance
  *      detection (0 when detection never ran; 0xFFFFFFFF = dead read).
  * @PcieTileX: detected active PCIe tile x (0 = not detected).
@@ -442,7 +505,7 @@ typedef struct _TTWIND_SYSMEM_STATUS_OUT {
     unsigned int     Stage;      /* TTWIND_SYSMEM_STAGE_*               */
     unsigned int     LastStatus; /* NTSTATUS of the last arm attempt    */
     unsigned __int64 TotalSize;  /* achieved allocation                 */
-    unsigned __int64 SysmemPhys; /* physical base (diagnostic)          */
+    unsigned __int64 SysmemPhys; /* the card's address (diagnostic)    */
     unsigned __int64 TierBytes[TTWIND_SYSMEM_ALLOC_TIERS];
     unsigned int     TierResult[TTWIND_SYSMEM_ALLOC_TIERS];
     unsigned int     NocIdRaw;   /* raw NOC_ID at last detection        */

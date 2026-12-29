@@ -359,7 +359,11 @@ TtWindEvtDevicePrepareHardware(
                  "sysmem will be unavailable\n"));
     }
 
-    /* 3. The contiguous sysmem buffer itself (1 GiB -> 512 -> 256). */
+    /*
+     * 3. The contiguous sysmem buffer itself (1 GiB -> 512 -> 256), and
+     *    before it whoever gives the card its addresses.
+     */
+    TtWindDmaStart(Device);
     TtWindSysmemAllocate(Device);
 
     return STATUS_SUCCESS;
@@ -497,6 +501,7 @@ TtWindEvtDeviceReleaseHardware(
      * torn down every user view of it (sysmem.c TtWindSysmemFree).
      */
     TtWindSysmemFree(Device);
+    TtWindDmaStop(Device);
 
     /*
      * The power-managed default queue is already purged here, and the

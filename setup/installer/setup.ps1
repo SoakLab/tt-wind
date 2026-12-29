@@ -152,6 +152,13 @@ function Remove-DriverPackage([string]$Inf) {
         if ($LASTEXITCODE -notin 0, 3010) { throw (Say "Windows could not remove $($driver.Driver) (code $LASTEXITCODE)." "윈도우가 $($driver.Driver) 를 지우지 못했습니다(코드 $LASTEXITCODE).") }
     }
 }
+# The INF lets Windows put the card behind the IOMMU, and Windows keeps that setting with the
+# card. Versions before 100.4.10 find no way to the memory of the PC with it.
+function Remove-Remapping {
+    foreach ($key in (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1E52&DEV_B140*\*\Device Parameters\DMA Management' -ErrorAction SilentlyContinue)) {
+        Remove-ItemProperty $key.PSPath -Name RemappingSupported -ErrorAction SilentlyContinue
+    }
+}
 # Earlier versions of the card driver, which Windows keeps after an update. Only when the new
 # one works. Without /force pnputil refuses a package that a device still uses, so that one stays.
 function Remove-OldDriver([string[]]$InUse) {
@@ -322,6 +329,7 @@ try {
         Remove-TaskManagerView
         Remove-DriverPackage 'ttwindtm.inf'
         Remove-DriverPackage 'ttwind.inf'
+        Remove-Remapping
         Remove-Rest
         foreach ($store in $stores) { Get-ChildItem $store | Where-Object Subject -eq $subject | Remove-Item }
         if ($old) {

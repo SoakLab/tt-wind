@@ -32,9 +32,9 @@
  * ZwMapViewOfSection on \Device\PhysicalMemory - relies on an even less
  * documented section object and makes cache-attribute conflicts easier
  * to create, so the MDL route was chosen for device memory. (The sysmem
- * buffer - large, cached host RAM - takes the section route instead
- * precisely because one MDL cannot cover it; see sysmem.c. Those
- * SECTION-kind records share this file's tracking and teardown.)
+ * buffer takes the section route instead when it is contiguous; see
+ * sysmem.c. Those SECTION-kind records share this file's tracking and
+ * teardown.)
  *
  * Process context
  * ---------------
@@ -116,6 +116,48 @@ TtWindMappingInitDevice(
 }
 
 /*
+ * Map the locked pages of Mdl into Process, readable and writable. Runs at
+ * PASSIVE_LEVEL.
+ */
+NTSTATUS
+TtWindMapMdlToUser(
+    _In_ PMDL Mdl,
+    _In_ MEMORY_CACHING_TYPE CacheType,
+    _In_ PEPROCESS Process,
+    _Out_ PVOID *OutVa
+    )
+{
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    BOOLEAN attached = FALSE;
+    KAPC_STATE apcState;
+    PVOID userVa = NULL;
+
+    if (Process != PsGetCurrentProcess()) {
+        KeStackAttachProcess((PRKPROCESS)Process, &apcState);
+        attached = TRUE;
+    }
+
+    __try {
+        userVa = MmMapLockedPagesSpecifyCache(Mdl,
+                                              UserMode,
+                                              CacheType,
+                                              NULL,  /* let Mm pick the VA */
+                                              FALSE, /* no bugcheck        */
+                                              NormalPagePriority |
+                                              MdlMappingNoExecute);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+        userVa = NULL;
+    }
+
+    if (attached) {
+        KeUnstackDetachProcess(&apcState);
+    }
+    *OutVa = userVa;
+    return userVa != NULL ? STATUS_SUCCESS : status;
+}
+
+/*
  * Map Length bytes of I/O space at Phys (both page aligned) into
  * Process with the given cache type. On success *OutMdl/*OutVa describe
  * the mapping. Runs at PASSIVE_LEVEL.
@@ -135,10 +177,7 @@ TtWindMapIoToUser(
     PFN_NUMBER basePfn;
     ULONG pageCount;
     ULONG i;
-    PVOID userVa = NULL;
-    KAPC_STATE apcState;
-    BOOLEAN attached = FALSE;
-    NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS status;
 
     *OutMdl = NULL;
     *OutVa = NULL;
@@ -165,36 +204,13 @@ TtWindMapIoToUser(
     }
     mdl->MdlFlags |= MDL_PAGES_LOCKED;
 
-    if (Process != PsGetCurrentProcess()) {
-        KeStackAttachProcess((PRKPROCESS)Process, &apcState);
-        attached = TRUE;
-    }
-
-    __try {
-        userVa = MmMapLockedPagesSpecifyCache(mdl,
-                                              UserMode,
-                                              CacheType,
-                                              NULL,  /* let Mm pick the VA */
-                                              FALSE, /* no bugcheck        */
-                                              NormalPagePriority |
-                                              MdlMappingNoExecute);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-        userVa = NULL;
-    }
-
-    if (attached) {
-        KeUnstackDetachProcess(&apcState);
-    }
-
-    if (userVa == NULL) {
+    status = TtWindMapMdlToUser(mdl, CacheType, Process, OutVa);
+    if (!NT_SUCCESS(status)) {
         mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
         IoFreeMdl(mdl);
-        return NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+        return status;
     }
-
     *OutMdl = mdl;
-    *OutVa = userVa;
     return STATUS_SUCCESS;
 }
 
@@ -226,16 +242,19 @@ TtWindUnmapUserView(
  * Tear down one mapping record: unmap the user view (attaching to the
  * owning process if needed), free the MDL if any, drop the process
  * reference, free the record. The record must already be off
- * MappingList.
+ * MappingList. A pin (dma.c) has no view.
  */
-static VOID
+VOID
 TtWindDestroyMapping(
     _In_ PTTWIND_USER_MAPPING Mapping
     )
 {
     KAPC_STATE apcState;
 
-    if (Mapping->Process == PsGetCurrentProcess()) {
+    if (Mapping->Kind == TTWIND_MAPPING_KIND_PIN) {
+        TtWindDestroyPin(Mapping);
+        Mapping->Mdl = NULL;
+    } else if (Mapping->Process == PsGetCurrentProcess()) {
         /* Normal path: cleanup/unmap runs in the owning process. */
         TtWindUnmapUserView(Mapping);
     } else if (PsGetProcessExitStatus(Mapping->Process) == STATUS_PENDING) {
@@ -505,6 +524,7 @@ TtWindIoctlUnmapBar(
         PTTWIND_USER_MAPPING m =
             CONTAINING_RECORD(entry, TTWIND_USER_MAPPING, ListEntry);
         if (m->FileObject == fileObject &&
+            m->Kind != TTWIND_MAPPING_KIND_PIN &&
             (unsigned __int64)(ULONG_PTR)m->UserVa == in->UserVa) {
             RemoveEntryList(&m->ListEntry);
             found = m;
@@ -524,7 +544,7 @@ TtWindIoctlUnmapBar(
 /*
  * Take views away from the programs that have them: those that belong to
  * FileObject, or everybody's if it is NULL. With CardOnly, views of the
- * sysmem buffer stay.
+ * sysmem buffer stay, and so do pins; otherwise pins end as well.
  *
  * Caller holds StateLock, and keeps it until the views are gone:
  *  - D0Exit and RESET_DEVICE take a list without views to mean that no
@@ -557,6 +577,36 @@ TtWindRevokeViews(
         RemoveEntryList(&m->ListEntry);
         TtWindDestroyMapping(m);
     }
+}
+
+/*
+ * TtWindRevokePins - end the pins of a process that is about to lose its
+ * address space (dma.c). Its views are left to EvtFileCleanup: Windows
+ * takes them down with the address space.
+ */
+VOID
+TtWindRevokePins(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ HANDLE ProcessId
+    )
+{
+    PLIST_ENTRY entry;
+    PLIST_ENTRY next;
+
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    for (entry = Ctx->MappingList.Flink; entry != &Ctx->MappingList;
+         entry = next) {
+        PTTWIND_USER_MAPPING m =
+            CONTAINING_RECORD(entry, TTWIND_USER_MAPPING, ListEntry);
+
+        next = entry->Flink;
+        if (m->Kind == TTWIND_MAPPING_KIND_PIN &&
+            PsGetProcessId(m->Process) == ProcessId) {
+            RemoveEntryList(&m->ListEntry);
+            TtWindDestroyMapping(m);
+        }
+    }
+    WdfWaitLockRelease(Ctx->StateLock);
 }
 
 /*
@@ -615,7 +665,7 @@ TtWindExpireHandles(
  * (D0Exit), or it has stopped answering (arc.c TtWindCardFailed): unmap
  * every user view of it and expire the handles. Views of the sysmem
  * buffer stay until their handles close: that is the PC's own memory, and
- * it is there until ReleaseHardware.
+ * it is there until ReleaseHardware. The same goes for pinned memory.
  */
 VOID
 TtWindRevokeCard(

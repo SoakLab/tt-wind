@@ -299,6 +299,65 @@ static UINT64 HostPhys;          /* every new one sits somewhere else  */
 static int CardViews, HostViews; /* what programs have mapped          */
 
 /*
+ * The IOMMU between the card and the memory. main runs every test without
+ * it and with it. The driver may give the card only addresses from here,
+ * and everything else is stopped.
+ */
+static struct {
+    BOOLEAN On;
+    BOOLEAN Fail;  /* no address for memory of this size or more */
+    SIZE_T  FailSize;
+    BOOLEAN High;  /* addresses that the card cannot send */
+    int     Adapters, Locked;
+    UINT64  Next;
+    struct { PMDL Mdl; UINT64 At; BOOLEAN ReadOnly; } Maps[8];
+} Iommu;
+
+static UINT32 IommuMaps(void)
+{
+    UINT32 i, n = 0;
+
+    for (i = 0; i < ARRAYSIZE(Iommu.Maps); i++) {
+        n += Iommu.Maps[i].Mdl != NULL;
+    }
+    return n;
+}
+
+/* The memory behind an address of the card, or NULL if that is stopped. */
+static PUCHAR IommuFind(UINT64 Address, BOOLEAN Write)
+{
+    UINT32 i;
+
+    for (i = 0; i < ARRAYSIZE(Iommu.Maps); i++) {
+        PMDL mdl = Iommu.Maps[i].Mdl;
+
+        if (mdl != NULL && Address >= Iommu.Maps[i].At &&
+            Address + 4 <= Iommu.Maps[i].At + mdl->ByteCount) {
+            return Write && Iommu.Maps[i].ReadOnly
+                       ? NULL
+                       : (PUCHAR)mdl->StartVa + (Address - Iommu.Maps[i].At);
+        }
+    }
+    return NULL;
+}
+
+/* Where the card has to look for the driver's buffer. */
+static UINT64 HostTarget(void)
+{
+    UINT32 i;
+
+    if (!Iommu.On) {
+        return HostPhys;
+    }
+    for (i = 0; i < ARRAYSIZE(Iommu.Maps); i++) {
+        if (Iommu.Maps[i].Mdl != NULL && Iommu.Maps[i].Mdl->StartVa == HostVa) {
+            return Iommu.Maps[i].At;
+        }
+    }
+    return 0;
+}
+
+/*
  * While the card may use the bus, its window has to lead to the driver's
  * buffer. Addresses that match no window of the outbound iATU go out
  * unchanged, so without it the card would write to other memory.
@@ -310,7 +369,7 @@ static void CheckReach(void)
     if (Config16(COMMAND) & 4) {
         CHECK(HostVa != NULL && (r[1] >> 31) && r[2] == 0 && r[3] == 0);
         CHECK(r[4] == HOST_SIZE - 1 && r[8] == 0);
-        CHECK((r[5] | ((UINT64)r[6] << 32)) == HostPhys);
+        CHECK((r[5] | ((UINT64)r[6] << 32)) == HostTarget());
     }
 }
 
@@ -486,11 +545,14 @@ static void HostAccess(UINT64 Address, BOOLEAN Write, UINT32 *Value)
         UINT64 phys = Address - base + target;
 
         if ((r[1] >> 31) && Address >= base && Address <= limit) {
-            if (Write || phys < HostPhys || phys + 4 > HostPhys + HOST_SIZE) {
+            if (Iommu.On) {
+                CHECK(IommuFind(phys, FALSE) == HostVa + (phys - HostTarget()));
+            }
+            phys -= HostTarget();
+            if (Write || phys + 4 > HOST_SIZE) {
                 break;
             }
-            *Value = Card.Board.BadWindow
-                         ? 0 : *(UINT32 *)(HostVa + (phys - HostPhys));
+            *Value = Card.Board.BadWindow ? 0 : *(UINT32 *)(HostVa + phys);
             return;
         }
     }
@@ -690,6 +752,7 @@ static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
 static WDFDEVICE Device;
 static PTTWIND_DEVICE_CONTEXT Ctx;
 static struct SIM_LOCK Locks[2];
+static struct SIM_LOCK DriverLock; /* of dma.c, for all cards */
 static struct SIM_TIMER Timers[2];
 #define Timer (Timers[0]) /* waits for the firmware  */
 #define Rest  (Timers[1]) /* puts the card to rest   */
@@ -818,12 +881,10 @@ PVOID MmAllocateContiguousMemorySpecifyCacheNode(
     return HostVa;
 }
 
-VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes,
-                                        MEMORY_CACHING_TYPE CacheType)
+/* The buffer goes back to Windows. */
+static void FreeHostMemory(void)
 {
     UINT32 n;
-
-    CHECK(Va == HostVa && Bytes == HOST_SIZE && CacheType == MmCached);
 
     /*
      * From here on this memory belongs to somebody else. A window can
@@ -836,9 +897,60 @@ VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes,
             CHECK((Card.Iatu[n * 0x200 / 4 + 1] >> 31) == 0);
         }
     }
-    CHECK(CardViews == 0 && HostViews == 0);
-    VirtualFree(Va, 0, MEM_RELEASE);
+    CHECK(CardViews == 0 && HostViews == 0 && !(Iommu.On && HostTarget() != 0));
+    VirtualFree(HostVa, 0, MEM_RELEASE);
     HostVa = NULL;
+}
+
+VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes,
+                                        MEMORY_CACHING_TYPE CacheType)
+{
+    CHECK(Va == HostVa && Bytes == HOST_SIZE && CacheType == MmCached);
+    CHECK(!Iommu.On);
+    FreeHostMemory();
+}
+
+/* Behind the IOMMU the buffer needs no memory in one piece. */
+PMDL MmAllocateNodePagesForMdlEx(PHYSICAL_ADDRESS Lowest, PHYSICAL_ADDRESS Highest,
+                                 PHYSICAL_ADDRESS Skip, SIZE_T Bytes,
+                                 MEMORY_CACHING_TYPE CacheType, ULONG Node,
+                                 ULONG Flags)
+{
+    PMDL mdl;
+    UINT32 i;
+
+    CHECK(Iommu.On && Lowest.QuadPart == 0 && Highest.QuadPart == MAXLONGLONG);
+    CHECK(Skip.QuadPart == 0 && CacheType == MmCached && Node == 0);
+    CHECK(Flags == MM_ALLOCATE_FULLY_REQUIRED);
+    CHECK((Config16(COMMAND) & 4) == 0);
+    if (Bytes != HOST_SIZE) {
+        return NULL;
+    }
+    CHECK(HostVa == NULL);
+    HostVa = VirtualAlloc(NULL, Bytes, MEM_RESERVE | MEM_COMMIT,
+                          PAGE_READWRITE);
+    HostPhys = HostPhys == 0 ? HOST_PHYS : HostPhys + HOST_SIZE;
+    mdl = calloc(1, sizeof(MDL) + (Bytes / PAGE_SIZE) * sizeof(PFN_NUMBER));
+    mdl->MdlFlags = MDL_PAGES_LOCKED;
+    mdl->ByteCount = (ULONG)Bytes;
+    for (i = 0; i < Bytes / PAGE_SIZE; i++) {
+        mdl->Pfns[i] = (HostPhys >> PAGE_SHIFT) + i;
+    }
+    Mdls++;
+    return mdl;
+}
+
+VOID MmFreePagesFromMdl(PMDL Mdl)
+{
+    CHECK(Mdl->ByteCount == HOST_SIZE && Mdl->StartVa == NULL);
+    FreeHostMemory();
+}
+
+VOID ExFreePool(PVOID Block)
+{
+    CHECK(HostVa == NULL && ((PMDL)Block)->ByteCount == HOST_SIZE);
+    Mdls--;
+    free(Block);
 }
 
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID Va)
@@ -858,16 +970,18 @@ NTSTATUS IoGetDeviceNumaNode(PVOID Pdo, PUSHORT Node)
 
 PVOID ExAllocatePool2(ULONG64 Flags, SIZE_T Bytes, ULONG Tag)
 {
+    PVOID block = _aligned_malloc(Bytes, PAGE_SIZE); /* a page is aligned */
+
     CHECK(Flags == POOL_FLAG_NON_PAGED && Tag != 0);
     PoolBlocks++;
-    return calloc(1, Bytes);
+    return memset(block, 0, Bytes);
 }
 
 VOID ExFreePoolWithTag(PVOID Block, ULONG Tag)
 {
     CHECK(Block != NULL && Tag != 0);
     PoolBlocks--;
-    free(Block);
+    _aligned_free(Block);
 }
 
 PMDL IoAllocateMdl(PVOID Va, ULONG Length, BOOLEAN Secondary, BOOLEAN Quota,
@@ -877,6 +991,7 @@ PMDL IoAllocateMdl(PVOID Va, ULONG Length, BOOLEAN Secondary, BOOLEAN Quota,
 
     CHECK(((ULONG_PTR)Va & 0xFFF) == 0 && !Secondary && !Quota && Irp == NULL);
     mdl->ByteCount = Length;
+    mdl->StartVa = Va;
     Mdls++;
     return mdl;
 }
@@ -886,6 +1001,132 @@ VOID IoFreeMdl(PMDL Mdl)
     CHECK((Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0);
     Mdls--;
     free(Mdl);
+}
+
+VOID MmBuildMdlForNonPagedPool(PMDL Mdl)
+{
+    CHECK(Mdl->MdlFlags == 0);
+    Mdl->MdlFlags = MDL_SOURCE_IS_NONPAGED_POOL;
+}
+
+/* Raises, as Windows does, if the program may not use the memory itself. */
+VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE Mode, LOCK_OPERATION Operation)
+{
+    MEMORY_BASIC_INFORMATION info;
+
+    CHECK(Mode == UserMode && Mdl->MdlFlags == 0);
+    if (VirtualQuery(Mdl->StartVa, &info, sizeof(info)) == 0 ||
+        info.State != MEM_COMMIT || info.RegionSize < Mdl->ByteCount ||
+        (info.Protect != PAGE_READWRITE &&
+         (info.Protect != PAGE_READONLY || Operation != IoReadAccess))) {
+        RaiseException((DWORD)STATUS_ACCESS_VIOLATION, 0, 0, NULL);
+    }
+    Mdl->MdlFlags = MDL_PAGES_LOCKED;
+    Iommu.Locked++;
+    OtherThreads();
+}
+
+VOID MmUnlockPages(PMDL Mdl)
+{
+    UINT32 i;
+
+    CHECK(Mdl->MdlFlags & MDL_PAGES_LOCKED);
+    for (i = 0; i < ARRAYSIZE(Iommu.Maps); i++) {
+        CHECK(Iommu.Maps[i].Mdl != Mdl); /* the card's address goes first */
+    }
+    Mdl->MdlFlags = 0;
+    Iommu.Locked--;
+}
+
+PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority)
+{
+    CHECK(Mdl->MdlFlags != 0 && (Priority & MdlMappingNoExecute));
+    if (Mdl->StartVa == NULL) {
+        Mdl->StartVa = HostVa; /* the buffer, until it is unmapped */
+    }
+    return Mdl->StartVa;
+}
+
+static CREATE_PROCESS_NOTIFY *Notify;
+
+NTSTATUS PsSetCreateProcessNotifyRoutine(CREATE_PROCESS_NOTIFY *Routine,
+                                         BOOLEAN Remove)
+{
+    CHECK(Notify == (Remove ? Routine : NULL));
+    Notify = Remove ? NULL : Routine;
+    return STATUS_SUCCESS;
+}
+
+static VOID SimPutDmaAdapter(PDMA_ADAPTER Adapter)
+{
+    CHECK(Adapter != NULL && IommuMaps() == 0);
+    Iommu.Adapters--;
+}
+
+static VOID SimFreeCommonBuffer(PDMA_ADAPTER Adapter, ULONG Length,
+                                PHYSICAL_ADDRESS Logical, PVOID Va,
+                                BOOLEAN Cache)
+{
+    UINT32 i;
+
+    CHECK(Adapter != NULL && Cache);
+    for (i = 0; i < ARRAYSIZE(Iommu.Maps); i++) {
+        PMDL mdl = Iommu.Maps[i].Mdl;
+
+        if (mdl != NULL && Iommu.Maps[i].At == (UINT64)Logical.QuadPart) {
+            CHECK(mdl->ByteCount == Length && mdl->StartVa == Va);
+            Iommu.Maps[i].Mdl = NULL;
+            return;
+        }
+    }
+    CHECK(!"freed an address that the card does not have");
+}
+
+/* Without the IOMMU only what lies in one piece, and no permissions. */
+static NTSTATUS SimCreateCommonBufferFromMdl(
+    PDMA_ADAPTER Adapter, PMDL Mdl,
+    DMA_COMMON_BUFFER_EXTENDED_CONFIGURATION *Configs, ULONG Count,
+    PHYSICAL_ADDRESS *Logical)
+{
+    UINT32 i;
+
+    CHECK(Adapter != NULL && Mdl->MdlFlags != 0 && Count == 1);
+    CHECK(Configs->ConfigType == CommonBufferConfigTypeHardwareAccessPermissions);
+    if (!Iommu.On) {
+        CHECK(Configs->HardwareAccessType == CommonBufferHardwareAccessReadOnly);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Iommu.Fail && Mdl->ByteCount >= Iommu.FailSize) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (i = 0; i < ARRAYSIZE(Iommu.Maps); i++) {
+        if (Iommu.Maps[i].Mdl == NULL) {
+            Iommu.Maps[i].Mdl = Mdl;
+            Iommu.Next += 0x100000000ull;
+            Iommu.Maps[i].At = Iommu.Next + (Iommu.High ? 1ull << 58 : 0);
+            Iommu.Maps[i].ReadOnly =
+                Configs->HardwareAccessType == CommonBufferHardwareAccessReadOnly;
+            Logical->QuadPart = (LONGLONG)Iommu.Maps[i].At;
+            return STATUS_SUCCESS;
+        }
+    }
+    CHECK(!"out of IOMMU slots");
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+PDMA_ADAPTER IoGetDmaAdapter(PVOID Pdo, DEVICE_DESCRIPTION *Description,
+                             PULONG Registers)
+{
+    static DMA_OPERATIONS ops = { sizeof(ops), SimPutDmaAdapter,
+                                  SimFreeCommonBuffer,
+                                  SimCreateCommonBufferFromMdl };
+    static DMA_ADAPTER adapter = { 1, sizeof(adapter), &ops };
+
+    CHECK(Pdo != NULL && Description->Version == DEVICE_DESCRIPTION_VERSION3);
+    CHECK(Description->Master && Description->DmaAddressWidth == 58);
+    *Registers = 16;
+    Iommu.Adapters++;
+    return &adapter;
 }
 
 PVOID MmMapLockedPagesSpecifyCache(PMDL Mdl, KPROCESSOR_MODE Mode,
@@ -898,7 +1139,15 @@ PVOID MmMapLockedPagesSpecifyCache(PMDL Mdl, KPROCESSOR_MODE Mode,
     CHECK(Priority & MdlMappingNoExecute);
     LastUserPhys = (UINT64)Mdl->Pfns[0] << PAGE_SHIFT;
     LastUserCache = CacheType;
-    CardViews++;
+    if (CacheType == MmCached) {
+        CHECK(Iommu.On && LastUserPhys >= HostPhys);
+        CHECK(((UINT64)Mdl->Pfns[Mdl->ByteCount / PAGE_SIZE - 1] << PAGE_SHIFT) ==
+              LastUserPhys + Mdl->ByteCount - PAGE_SIZE);
+        CHECK(LastUserPhys + Mdl->ByteCount <= HostPhys + HOST_SIZE);
+        HostViews++;
+    } else {
+        CardViews++;
+    }
     next += 0x1000000;
     OtherThreads();
     return (PVOID)next;
@@ -917,8 +1166,18 @@ static void CheckViewLock(void)
 VOID MmUnmapLockedPages(PVOID Va, PMDL Mdl)
 {
     CHECK(Va != NULL && Mdl != NULL);
+    if (Va == HostVa) {
+        CHECK(Mdl->StartVa == Va && IommuFind(HostTarget(), FALSE) == NULL);
+        Mdl->StartVa = NULL;
+        return;
+    }
     CheckViewLock();
-    CardViews--;
+    if (Iommu.On && Mdl->Pfns[0] >= HostPhys >> PAGE_SHIFT &&
+        Mdl->Pfns[0] < (HostPhys + HOST_SIZE) >> PAGE_SHIFT) {
+        HostViews--;
+    } else {
+        CardViews--;
+    }
 }
 
 NTSTATUS ZwOpenSection(PHANDLE Section, ACCESS_MASK Access,
@@ -969,6 +1228,7 @@ static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
 static WDF_FILEOBJECT_CONFIG FileConfig;
 static EVT_WDF_IO_IN_CALLER_CONTEXT *InCallerContext;
 static EVT_WDF_DRIVER_DEVICE_ADD *DeviceAdd;
+static EVT_WDF_DRIVER_UNLOAD *Unload;
 static UINT32 LocksCreated;
 
 NTSTATUS WdfDriverCreate(PDRIVER_OBJECT Object, PUNICODE_STRING Path,
@@ -977,6 +1237,7 @@ NTSTATUS WdfDriverCreate(PDRIVER_OBJECT Object, PUNICODE_STRING Path,
 {
     CHECK(Object == NULL && Path == NULL && Attributes == NULL && Driver == NULL);
     DeviceAdd = Config->EvtDriverDeviceAdd;
+    Unload = Config->EvtDriverUnload;
     return STATUS_SUCCESS;
 }
 
@@ -1022,6 +1283,11 @@ NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE d, const GUID *Class,
 
 NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *Attributes, WDFWAITLOCK *Lock)
 {
+    if (Attributes == NULL) { /* the driver's own */
+        memset(&DriverLock, 0, sizeof(DriverLock));
+        *Lock = &DriverLock;
+        return STATUS_SUCCESS;
+    }
     CHECK(Attributes->ParentObject == Device);
     CHECK(LocksCreated < ARRAYSIZE(Locks));
     *Lock = &Locks[LocksCreated++];
@@ -1054,6 +1320,7 @@ VOID WdfWaitLockAcquire(WDFWAITLOCK Lock, PLONGLONG Timeout)
 {
     CHECK(Timeout == NULL && !Lock->Held);
     CHECK(Lock != Ctx->ArcLock || !Ctx->StateLock->Held); /* the order */
+    CHECK(Lock != &DriverLock || (!Locks[0].Held && !Locks[1].Held));
     Lock->Held = 1;
 }
 
@@ -1413,6 +1680,9 @@ static void Stop(void)
     CHECK(HostVa == NULL && !Timer.Armed && !Rest.Armed);
     CHECK(PoolBlocks == 0 && Mdls == 0 && CardViews == 0 && HostViews == 0);
     CHECK(Card.ReservedHits == 0);
+    CHECK(Iommu.Adapters == 0 && Iommu.Locked == 0 && IommuMaps() == 0);
+    Unload(NULL);
+    CHECK(Notify == NULL);
     free(Ctx);
 }
 
@@ -1522,6 +1792,25 @@ static NTSTATUS MapSysmem(WDFFILEOBJECT File, UINT64 Offset, UINT64 *UserVa)
     CHECK(!NT_SUCCESS(status) || out.Length == 0x3000);
     *UserVa = out.UserVa;
     return status;
+}
+
+static NTSTATUS Pin(WDFFILEOBJECT File, const void *Va, UINT64 Length,
+                    UINT32 Flags, UINT64 *CardAddress)
+{
+    TTWIND_PIN_MEMORY_IN in = { (UINT64)(ULONG_PTR)Va, Length, Flags, 0 };
+    TTWIND_PIN_MEMORY_OUT out = { 0 };
+    NTSTATUS status = Ioctl(File, IOCTL_TTWIND_PIN_MEMORY, &in, sizeof(in),
+                            &out, sizeof(out));
+
+    *CardAddress = out.CardAddress;
+    return status;
+}
+
+static NTSTATUS Unpin(WDFFILEOBJECT File, const void *Va, UINT64 Length)
+{
+    TTWIND_UNPIN_MEMORY_IN in = { (UINT64)(ULONG_PTR)Va, Length };
+
+    return Ioctl(File, IOCTL_TTWIND_UNPIN_MEMORY, &in, sizeof(in), NULL, 0);
 }
 
 static NTSTATUS Unmap(WDFFILEOBJECT File, UINT64 UserVa)
@@ -1648,6 +1937,8 @@ static void CheckRefused(NTSTATUS Expected)
     CHECK(Ioctl(A, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
                 sizeof(info)) == STATUS_SUCCESS);
     CHECK(Unmap(A, 0x1234000) == STATUS_NOT_FOUND);
+    CHECK(Unpin(A, (void *)0x1234000, 0x1000) == STATUS_NOT_FOUND);
+    CHECK(Pin(A, (void *)0x1234000, 0x1000, 0, &va) == Expected);
     if (!OffBus()) {
         CHECK(Ioctl(A, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link,
                     sizeof(link)) == STATUS_SUCCESS);
@@ -2208,7 +2499,12 @@ static void TestBars(void)
         CHECK(MapBar(A, 2, BAR2_SIZE - 0x1000, &va) == STATUS_INVALID_PARAMETER);
 
         CHECK(MapSysmem(A, 0x12000, &va) == STATUS_SUCCESS);
-        CHECK(LastUserPhys == HostPhys + 0x10000 && (va & 0xFFFF) == 0x2000);
+        if (Iommu.On) {
+            CHECK(LastUserPhys == HostPhys + 0x12000);
+        } else {
+            CHECK(LastUserPhys == HostPhys + 0x10000 && (va & 0xFFFF) == 0x2000);
+        }
+        CHECK(LastUserCache == MmCached);
         CHECK(MapBar(B, 4, 0, &va) == STATUS_SUCCESS);
         Close(B); /* takes its own view along, and no other */
         CHECK(CardViews == 0 && HostViews == 1);
@@ -2874,8 +3170,8 @@ static void TestReports(void)
     CHECK(Ioctl(A, IOCTL_TTWIND_SYSMEM_STATUS, NULL, 0, &sysmem,
                 sizeof(sysmem)) == STATUS_SUCCESS);
     CHECK(sysmem.Stage == TTWIND_SYSMEM_STAGE_VERIFIED && sysmem.IatuValid);
-    CHECK(sysmem.Iatu[2] == (HostPhys & 0xFFFFFFFF));
-    CHECK(sysmem.Iatu[3] == HostPhys >> 32);
+    CHECK(sysmem.Iatu[2] == (HostTarget() & 0xFFFFFFFF));
+    CHECK(sysmem.Iatu[3] == HostTarget() >> 32);
     CHECK(Ioctl(A, 0x12345678, NULL, 0, NULL, 0) != STATUS_SUCCESS);
     Stop();
 }
@@ -3118,7 +3414,218 @@ static void TestUse(void)
     Stop();
 }
 
+/* --- Memory of programs ---------------------------------------------------- */
+
+#define PINNED 0x10000u
+
+/* What a core of the card gets: -1 if the IOMMU stops it, 0 if it is wrong. */
+static int CardUses(UINT64 Address, const UINT32 *Memory, BOOLEAN Write)
+{
+    PUCHAR first = IommuFind(Address, Write);
+    PUCHAR last = IommuFind(Address + PINNED - 4, Write);
+
+    CHECK((first == NULL) == (last == NULL));
+    if (first == NULL) {
+        return -1;
+    }
+    CHECK(Config16(COMMAND) & 4);
+    return first == (PUCHAR)Memory && last == (PUCHAR)Memory + PINNED - 4;
+}
+
+static UINT32 DeviceFlags(void)
+{
+    TTWIND_DEVICE_INFO_OUT info;
+
+    CHECK(Ioctl(A, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                sizeof(info)) == STATUS_SUCCESS);
+    return info.Flags;
+}
+
+/* A request that comes in the middle of PIN_MEMORY. */
+static void ExitOfProcess(void)
+{
+    Notify(NULL, (HANDLE)(ULONG_PTR)1002, FALSE); /* somebody else's */
+}
+
+static void TestPins(void)
+{
+    UINT32 *memory = VirtualAlloc(NULL, PINNED, MEM_RESERVE | MEM_COMMIT,
+                                  PAGE_READWRITE);
+    TTWIND_PIN_MEMORY_IN in = { (UINT64)(ULONG_PTR)memory, PINNED, 0, 1 };
+    const UINT32 own = Iommu.On ? 1 : 0; /* the driver's buffer */
+    UINT64 at, other, va = 0;
+    DWORD old;
+    UINT32 i;
+
+    Start(&P150);
+    CHECK(DeviceFlags() == (Iommu.On ? TTWIND_DEVICE_CAN_PIN : 0u));
+
+    /* Wrong in any case. */
+    CHECK(Pin(A, memory, 0, 0, &at) == STATUS_INVALID_PARAMETER);
+    CHECK(Pin(A, memory, PINNED - 1, 0, &at) == STATUS_INVALID_PARAMETER);
+    CHECK(Pin(A, (PUCHAR)memory + 4, PINNED, 0, &at) == STATUS_INVALID_PARAMETER);
+    CHECK(Pin(A, memory, 1ull << 32, 0, &at) == STATUS_INVALID_PARAMETER);
+    CHECK(Pin(A, memory, ~0xFFFull, 0, &at) == STATUS_INVALID_PARAMETER);
+    CHECK(Pin(A, memory, PINNED, 2, &at) == STATUS_INVALID_PARAMETER);
+    CHECK(Ioctl(A, IOCTL_TTWIND_PIN_MEMORY, &in, sizeof(in), &at,
+                sizeof(at)) == STATUS_INVALID_PARAMETER);
+    CHECK(Ioctl(A, IOCTL_TTWIND_PIN_MEMORY, &in, 8, &at, sizeof(at)) ==
+          STATUS_BUFFER_TOO_SMALL);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_NOT_FOUND);
+
+    if (!Iommu.On) {
+        CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_NOT_SUPPORTED);
+        CHECK(Iommu.Adapters == 0 && Iommu.Locked == 0);
+        Stop();
+        VirtualFree(memory, 0, MEM_RELEASE);
+        return;
+    }
+
+    /* The card reaches it, and after UNPIN_MEMORY no more. */
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    CHECK((at >> 58) == 0 && CardUses(at, memory, FALSE) == 1);
+    CHECK(CardUses(at, memory, TRUE) == 1);
+    CHECK(Pin(A, memory, PINNED, 0, &other) == STATUS_OBJECT_NAME_COLLISION);
+    CHECK(Pin(B, memory, PINNED, 0, &other) == STATUS_SUCCESS && other != at);
+    CHECK(Unpin(A, memory, PINNED - 0x1000) == STATUS_NOT_FOUND);
+    CHECK(Unmap(A, (UINT64)(ULONG_PTR)memory) == STATUS_NOT_FOUND);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_SUCCESS);
+    CHECK(CardUses(at, memory, FALSE) == -1);
+    CHECK(CardUses(other, memory, TRUE) == 1);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_NOT_FOUND);
+    CHECK(Unpin(B, memory, PINNED) == STATUS_SUCCESS);
+    CHECK(Iommu.Locked == 0 && IommuMaps() == own && PoolBlocks == 0);
+
+    /* Memory that the program itself may only read, or not even that. */
+    CHECK(Pin(A, memory, PINNED, TTWIND_PIN_READ_ONLY, &at) == STATUS_SUCCESS);
+    CHECK(CardUses(at, memory, FALSE) == 1 && CardUses(at, memory, TRUE) == -1);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_SUCCESS);
+    CHECK(VirtualProtect(memory, PINNED, PAGE_READONLY, &old));
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_ACCESS_VIOLATION);
+    CHECK(Pin(A, memory, PINNED, TTWIND_PIN_READ_ONLY, &at) == STATUS_SUCCESS);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_SUCCESS);
+    CHECK(VirtualProtect(memory, PINNED, PAGE_READWRITE, &old));
+    CHECK(Pin(A, memory, PINNED * 16, 0, &at) == STATUS_ACCESS_VIOLATION);
+    CHECK(Mdls == 1 && PoolBlocks == 0);
+
+    /* Windows has no address left, or one that is too high for the card. */
+    Iommu.Fail = TRUE;
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_INSUFFICIENT_RESOURCES);
+    Iommu.Fail = FALSE;
+    Iommu.High = TRUE;
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_INVALID_ADDRESS);
+    Iommu.High = FALSE;
+    CHECK(Iommu.Locked == 0 && IommuMaps() == own && Mdls == 1 &&
+          PoolBlocks == 0);
+
+    /* The handle is closed: afterwards, before, and in the middle. */
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    Close(A);
+    CHECK(CardUses(at, memory, FALSE) == -1 && Iommu.Locked == 0);
+    Open(A);
+    for (i = 0; i < 2; i++) {
+        Meanwhile = CloseA;
+        MeanwhileAfter = i;
+        CHECK(!NT_SUCCESS(Pin(A, memory, PINNED, 0, &at)));
+        CHECK(Meanwhile == NULL && Iommu.Locked == 0 && PoolBlocks == 0);
+        CHECK(IommuMaps() == own);
+        FileConfig.EvtFileClose(A);
+        Open(A);
+    }
+
+    /* The process ends, and another one still has the handle. */
+    Meanwhile = ExitOfProcess;
+    MeanwhileAfter = 1;
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    CHECK(Meanwhile == NULL && MapSysmem(A, 0, &va) == STATUS_SUCCESS);
+    Notify(NULL, (HANDLE)(ULONG_PTR)1001, TRUE);
+    CHECK(CardUses(at, memory, FALSE) == 1);
+    Notify(NULL, (HANDLE)(ULONG_PTR)1001, FALSE);
+    CHECK(CardUses(at, memory, FALSE) == -1 && Iommu.Locked == 0);
+    CHECK(HostViews == 1 && Unmap(A, va) == STATUS_SUCCESS);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_NOT_FOUND);
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+
+    /* No reset under a program that still uses the card. */
+    CHECK(ResetDevice(A) == STATUS_DEVICE_BUSY);
+    CHECK(Unpin(A, memory, PINNED) == STATUS_SUCCESS);
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_REINITIALIZATION_NEEDED);
+    Advance(2000);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+
+    /* Sleep leaves the memory alone, the stop of the device does not. */
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    PowerDown();
+    CHECK(Iommu.Locked == 1);
+    PowerUp(FALSE);
+    CHECK(Iommu.Locked == 1);
+    Reopen();
+    CHECK(Iommu.Locked == 0);
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    Restart();
+    CHECK(Iommu.Locked == 0 && IommuMaps() == own);
+    Reopen();
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    Stop();
+    CHECK(VirtualFree(memory, 0, MEM_RELEASE));
+}
+
+/* The card can be used without the buffer, but it gets no memory. */
+static void TestNoAddress(void)
+{
+    UINT64 at;
+    UINT32 id;
+
+    if (!Iommu.On) {
+        return;
+    }
+    Iommu.Fail = TRUE;
+    Iommu.FailSize = HOST_SIZE;
+    Start(&P150);
+    Iommu.Fail = FALSE;
+    Iommu.FailSize = 0;
+    CHECK(QuerySysmem().TotalSize == 0 && (Config16(COMMAND) & 4) == 0);
+    CHECK(HostVa == NULL && IommuMaps() == 0 && Mdls == 0);
+    CHECK(Pin(A, (void *)0x1234000, PINNED, 0, &at) == STATUS_DEVICE_NOT_READY);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    CHECK(ConfigureTlb(A, id, 0) == STATUS_SUCCESS);
+    CHECK(FreeTlb(A, id) == STATUS_SUCCESS);
+    Restart();
+    Reopen();
+    CheckUpAgain();
+    Stop();
+}
+
+/* The memory stays until the close, and the IOMMU stops the card then. */
+static void TestHangWithPin(void)
+{
+    UINT32 *memory;
+    UINT64 at;
+
+    if (!Iommu.On) {
+        return;
+    }
+    memory = VirtualAlloc(NULL, PINNED, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Start(&P150);
+    CHECK(Pin(B, memory, PINNED, 0, &at) == STATUS_SUCCESS);
+    Card.Hung = TRUE;
+    NoticeHang();
+    Quiet();
+    CHECK(Ctx->CardFailed && Iommu.Locked == 1);
+    CHECK(Pin(A, memory, PINNED, 0, &at) == STATUS_DEVICE_REMOVED);
+    Close(B);
+    CHECK(Iommu.Locked == 0 && CardUses(at, memory, TRUE) == -1);
+    Open(B);
+    Card.Hung = FALSE;
+    Stop();
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 static const struct { const char *Name; void (*Run)(void); } Tests[] = {
+    { "memory of a program for the card",               TestPins },
+    { "no address for the buffer",                      TestNoAddress },
+    { "hangs in use, with memory of a program",         TestHangWithPin },
     { "p300: left chip, start and stop",                TestStart300L },
     { "p300: right chip, start and stop",               TestStart300R },
     { "p300: no reset",                                 TestReset300 },
@@ -3176,16 +3683,21 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
 
 int main(int argc, char **argv)
 {
-    UINT32 i;
+    UINT32 i, round;
 
     setvbuf(stdout, NULL, _IONBF, 0); /* a crash must not take the results along */
     SimVerbose = argc > 1 && strcmp(argv[1], "-v") == 0;
-    for (i = 0; i < ARRAYSIZE(Tests); i++) {
-        int before = Failures;
+    for (round = 0; round < 2; round++) {
+        Iommu.On = round == 1;
+        printf("%s IOMMU\n", Iommu.On ? "With the" : "Without the");
+        for (i = 0; i < ARRAYSIZE(Tests); i++) {
+            int before = Failures;
 
-        Tests[i].Run();
-        printf("%-4s %s\n", Failures == before ? "ok" : "FAIL", Tests[i].Name);
+            Tests[i].Run();
+            printf("%-4s %s\n", Failures == before ? "ok" : "FAIL",
+                   Tests[i].Name);
+        }
     }
-    printf("%u tests, %d failure(s)\n", i, Failures);
+    printf("2 x %u tests, %d failure(s)\n", i, Failures);
     return Failures != 0;
 }

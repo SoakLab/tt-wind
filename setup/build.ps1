@@ -84,7 +84,7 @@ $userLib = "/LIBPATH:$vc\lib\x64", "/LIBPATH:$sdkx\ucrt\x64", "/LIBPATH:$sdkx\um
 # ---- test: the driver's own code against a simulated card ----
 $sim = "$repo\tests\board-sim"
 Invoke-Tool $cl (@('/nologo', '/W4', '/WX', '/wd4201', '/wd4324', "/Fo$obj\sim/", "/Fe$obj\sim\board_sim.exe", "/I$sim\stubs") + $userInc +
-    "$sim\board_sim.c" + ('driver', 'device', 'pci', 'queue', 'mapping', 'tlb', 'arc', 'reset', 'sysmem' | ForEach-Object { "$repo\driver\$_.c" }) + '/link' + $userLib)
+    "$sim\board_sim.c" + ('driver', 'device', 'pci', 'queue', 'mapping', 'tlb', 'dma', 'arc', 'reset', 'sysmem' | ForEach-Object { "$repo\driver\$_.c" }) + '/link' + $userLib)
 Invoke-Tool "$obj\sim\board_sim.exe"
 
 # ---- driver ----

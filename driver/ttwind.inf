@@ -7,6 +7,7 @@
 ; Changed in the p150 fork, 2026-12-25: names each board, and names the
 ; driver's provider as a community project instead of Tenstorrent.
 ; 2026-12-26: Device Manager lists the card under "Neural processors".
+; 2026-12-29: asks Windows to put the card behind the IOMMU.
 ;
 
 [Version]
@@ -51,10 +52,15 @@ ttwind.sys
 ; without administrator rights, so it gets the access rights that it had in
 ; the System class.
 [TTWind_Device.NT.HW]
-AddReg = TTWind_Security
+AddReg = TTWind_Security, TTWind_Remapping
 
 [TTWind_Security]
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;WD)(A;;GRGX;;;RC)"
+
+; The driver asks Windows for the card's addresses (dma.c), so Windows may
+; put the card behind the IOMMU. Windows 11 24H2 and later look at this.
+[TTWind_Remapping]
+HKR,"DMA Management","RemappingSupported",0x00010001,1
 
 [TTWind_Device.NT.Services]
 AddService = ttwind, %SPSVCINST_ASSOCSERVICE%, TTWind_Service_Inst

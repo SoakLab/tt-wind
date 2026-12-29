@@ -22,8 +22,8 @@
 /*
  * DriverEntry - framework driver object creation.
  *
- * No unload routine is supplied; WDF handles unload for a driver that
- * has nothing to tear down beyond its framework objects.
+ * WDF tears down its own objects at unload; the unload routine is only for
+ * the notification of dma.c.
  */
 NTSTATUS
 DriverEntry(
@@ -37,6 +37,7 @@ DriverEntry(
     KdPrint(("ttwind: DriverEntry\n"));
 
     WDF_DRIVER_CONFIG_INIT(&config, TtWindEvtDeviceAdd);
+    config.EvtDriverUnload = TtWindEvtDriverUnload;
 
     status = WdfDriverCreate(DriverObject,
                              RegistryPath,
@@ -45,9 +46,11 @@ DriverEntry(
                              WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
         KdPrint(("ttwind: WdfDriverCreate failed 0x%08X\n", status));
+        return status;
     }
 
-    return status;
+    TtWindDmaDriverInit();
+    return STATUS_SUCCESS;
 }
 
 /*

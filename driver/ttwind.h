@@ -156,7 +156,8 @@
  * 58, blackhole.c:934).
  */
 #define TTWIND_BH_NOC_PCIE_OFFSET    (4ull << 58)
-#define TTWIND_BH_DMA_ADDRESS_LIMIT  ((1ull << 58) - 1)
+#define TTWIND_BH_DMA_ADDRESS_BITS   58u
+#define TTWIND_BH_DMA_ADDRESS_LIMIT  ((1ull << TTWIND_BH_DMA_ADDRESS_BITS) - 1)
 
 /* PowerFlags when nobody knows what the firmware has done. */
 #define TTWIND_POWER_UNKNOWN 0xFFFFFFFFu
@@ -180,13 +181,19 @@ typedef struct _TTWIND_ARC_MSG {
  *    driver's contiguous sysmem buffer (sysmem.c); Mdl is NULL and
  *    SectionBase is the view base handed to ZwUnmapViewOfSection
  *    (UserVa may sit above it by the sub-64K alignment delta).
+ *  - BUFFER: the sysmem buffer when it is not contiguous; Mdl describes
+ *    the part of it that is mapped.
+ *  - PIN: no view at all, but memory of the program that the card may
+ *    reach (dma.c). Mdl describes its locked pages.
  */
 #define TTWIND_MAPPING_KIND_MDL     0u
 #define TTWIND_MAPPING_KIND_SECTION 1u
+#define TTWIND_MAPPING_KIND_BUFFER  2u
+#define TTWIND_MAPPING_KIND_PIN     3u
 
 /*
  * One live user-mode mapping of device memory (a BAR range or a TLB
- * window) or of the sysmem buffer. Linked into the device context's
+ * window) or of the sysmem buffer, or one pin. Linked into the device context's
  * MappingList; owned by the file object (handle) that created it and
  * torn down at the latest on that handle's cleanup, or at
  * ReleaseHardware.
@@ -196,11 +203,13 @@ typedef struct _TTWIND_USER_MAPPING {
     WDFFILEOBJECT FileObject; /* owning handle (comparison only)         */
     PEPROCESS     Process;    /* referenced; mapping lives in this VA    */
     UINT32        Kind;       /* TTWIND_MAPPING_KIND_*                   */
-    PMDL          Mdl;        /* MDL kind only                           */
+    PMDL          Mdl;        /* all but SECTION                         */
     PVOID         SectionBase;/* SECTION kind only: view base            */
     PVOID         UserVa;
     SIZE_T        Length;
     INT32         TlbId;      /* window backing this mapping, -1 if none */
+    PDMA_ADAPTER  DmaAdapter; /* PIN kind only: the device's             */
+    PHYSICAL_ADDRESS CardAddress; /* PIN kind only                       */
 } TTWIND_USER_MAPPING, *PTTWIND_USER_MAPPING;
 
 /*
@@ -323,7 +332,7 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * reaches it through outbound iATU region 0 at NOC address
      * TTWIND_BH_NOC_PCIE_OFFSET + offset on the PCIe tile.
      *
-     * SysmemVa/SysmemPhys/SysmemSize are stable while the device is
+     * SysmemVa/SysmemCardAddress/SysmemSize are stable while the device is
      * started (set before the queue can dispatch, cleared after it is
      * purged). SysmemVerified is TRUE only after the iATU has been
      * programmed AND the loopback self-verification passed; it is
@@ -331,16 +340,30 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * re-established by TtWindSysmemArm. Guarded by ArcLock (writers);
      * ioctl readers run on the sequential queue and take ArcLock too.
      *
+     * SysmemCardAddress is where the card finds the buffer. Without the
+     * IOMMU that is its physical address. Behind the IOMMU its pages lie
+     * anywhere, and SysmemMdl describes them.
+     *
      * PcieTileX is the active PCIe instance's NOC0 x-coordinate
      * (TTWIND_BH_PCIE0_X or TTWIND_BH_PCIE1_X), read from NOC_ID when
      * the firmware is first looked for and again on every arm; 0 until
      * detected.
      */
     PVOID            SysmemVa;
-    PHYSICAL_ADDRESS SysmemPhys;
+    PHYSICAL_ADDRESS SysmemCardAddress;
+    PMDL             SysmemMdl;
     UINT64           SysmemSize;
     BOOLEAN          SysmemVerified;
     UINT32           PcieTileX;
+
+    /*
+     * Gives the card its addresses when the IOMMU stands between it and
+     * the memory of the PC (dma.c); NULL when the card sees physical
+     * addresses. Set at PrepareHardware, cleared at ReleaseHardware.
+     * DmaEntry is its place in the list of dma.c.
+     */
+    PDMA_ADAPTER DmaAdapter;
+    LIST_ENTRY   DmaEntry;
 
     /*
      * Sysmem diagnostic bookkeeping (IOCTL_TTWIND_SYSMEM_STATUS):
@@ -589,6 +612,10 @@ VOID TtWindRevokeCard(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 VOID TtWindExpireHandles(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 NTSTATUS TtWindRecordMapping(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
                              _In_ PTTWIND_USER_MAPPING Mapping);
+VOID TtWindDestroyMapping(_In_ PTTWIND_USER_MAPPING Mapping);
+NTSTATUS TtWindMapMdlToUser(_In_ PMDL Mdl, _In_ MEMORY_CACHING_TYPE CacheType,
+                            _In_ PEPROCESS Process, _Out_ PVOID *OutVa);
+VOID TtWindRevokePins(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ HANDLE ProcessId);
 NTSTATUS TtWindIoctlMapBar(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                            _Out_ size_t *BytesWritten);
 NTSTATUS TtWindIoctlUnmapBar(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request);
@@ -597,6 +624,22 @@ NTSTATUS TtWindCreateUserMapping(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                                  _In_ UINT32 CacheMode, _In_ INT32 TlbId,
                                  _Out_ PVOID *OutUserVa);
 BOOLEAN TtWindTlbHasMappings(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ INT32 TlbId);
+
+/* dma.c */
+VOID TtWindDmaDriverInit(VOID);
+EVT_WDF_DRIVER_UNLOAD TtWindEvtDriverUnload;
+VOID TtWindDmaStart(_In_ WDFDEVICE Device);
+VOID TtWindDmaStop(_In_ WDFDEVICE Device);
+NTSTATUS TtWindDmaMap(_In_ PDMA_ADAPTER Adapter, _In_ PMDL Mdl,
+                      _In_ BOOLEAN ReadOnly,
+                      _Out_ PHYSICAL_ADDRESS *CardAddress);
+VOID TtWindDmaUnmap(_In_ PDMA_ADAPTER Adapter, _In_ PMDL Mdl,
+                    _In_ PHYSICAL_ADDRESS CardAddress);
+VOID TtWindDestroyPin(_In_ PTTWIND_USER_MAPPING Pin);
+NTSTATUS TtWindIoctlPinMemory(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
+                              _Out_ size_t *BytesWritten);
+NTSTATUS TtWindIoctlUnpinMemory(_In_ WDFDEVICE Device,
+                                _In_ WDFREQUEST Request);
 
 /* tlb.c */
 NTSTATUS TtWindIoctlAllocateTlb(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,

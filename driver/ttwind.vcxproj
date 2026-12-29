@@ -73,7 +73,7 @@
            that earlier builds stamped with the default time-derived
            version (hh.mm.ss.ms, at most 23.x) on a same-date compare;
            minor tracks the milestone. -->
-      <TimeStamp>100.4.9.0</TimeStamp>
+      <TimeStamp>100.4.10.1</TimeStamp>
       <!-- Pin the DriverVer date to UTC: this machine's local date runs
            ahead of UTC in the evening, and inf2cat (which compares in
            UTC) rejects a locally-stamped "tomorrow" as postdated. -->
@@ -87,6 +87,7 @@
     <ClCompile Include="queue.c" />
     <ClCompile Include="mapping.c" />
     <ClCompile Include="tlb.c" />
+    <ClCompile Include="dma.c" />
     <ClCompile Include="arc.c" />
     <ClCompile Include="reset.c" />
     <ClCompile Include="sysmem.c" />

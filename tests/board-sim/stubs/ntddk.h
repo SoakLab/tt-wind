@@ -69,6 +69,7 @@ NTSTATUS IoGetDeviceNumaNode(PVOID Pdo, PUSHORT Node);
 #define POOL_FLAG_NON_PAGED 0x40ull
 PVOID ExAllocatePool2(ULONG64 Flags, SIZE_T Bytes, ULONG Tag);
 VOID ExFreePoolWithTag(PVOID Block, ULONG Tag);
+VOID ExFreePool(PVOID Block); /* only for the MDL of allocated pages */
 
 /* --- Lists and bitmaps --------------------------------------------------- */
 
@@ -150,8 +151,10 @@ static __inline ULONG RtlFindClearBitsAndSet(PRTL_BITMAP Bitmap, ULONG Count,
 #define PAGE_SIZE  0x1000
 #define PAGE_SHIFT 12
 #define MDL_PAGES_LOCKED    0x0002
+#define MDL_SOURCE_IS_NONPAGED_POOL 0x0004
 #define NormalPagePriority  16
 #define MdlMappingNoExecute 0x40000000
+#define MdlMappingNoWrite   0x80000000
 
 typedef struct EPROCESS__ *PEPROCESS;
 typedef struct KPROCESS__ *PRKPROCESS;
@@ -161,6 +164,7 @@ typedef ULONG_PTR PFN_NUMBER, *PPFN_NUMBER;
 typedef struct _MDL {
     SHORT      MdlFlags;
     ULONG      ByteCount;
+    PVOID      StartVa;
     PFN_NUMBER Pfns[1];
 } MDL, *PMDL;
 
@@ -172,6 +176,56 @@ PVOID MmMapLockedPagesSpecifyCache(PMDL Mdl, KPROCESSOR_MODE Mode,
                                    MEMORY_CACHING_TYPE CacheType, PVOID Va,
                                    ULONG BugCheck, ULONG Priority);
 VOID MmUnmapLockedPages(PVOID Va, PMDL Mdl);
+
+/* --- Memory for the card, and the IOMMU ------------------------------------ */
+
+typedef enum { IoReadAccess, IoWriteAccess, IoModifyAccess } LOCK_OPERATION;
+VOID MmBuildMdlForNonPagedPool(PMDL Mdl);
+VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE Mode, LOCK_OPERATION Operation);
+VOID MmUnlockPages(PMDL Mdl);
+PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority);
+#define MM_ALLOCATE_FULLY_REQUIRED 0x4
+PMDL MmAllocateNodePagesForMdlEx(PHYSICAL_ADDRESS Lowest, PHYSICAL_ADDRESS Highest,
+                                 PHYSICAL_ADDRESS Skip, SIZE_T Bytes,
+                                 MEMORY_CACHING_TYPE CacheType, ULONG Node,
+                                 ULONG Flags);
+VOID MmFreePagesFromMdl(PMDL Mdl);
+#define MmGetMdlByteCount(m) ((m)->ByteCount)
+
+typedef VOID CREATE_PROCESS_NOTIFY(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create);
+NTSTATUS PsSetCreateProcessNotifyRoutine(CREATE_PROCESS_NOTIFY *Routine, BOOLEAN Remove);
+
+#define DEVICE_DESCRIPTION_VERSION3 3
+enum { PCIBus = 5 };
+typedef struct {
+    ULONG   Version;
+    BOOLEAN Master, ScatterGather, Dma64BitAddresses;
+    ULONG   InterfaceType, MaximumLength, DmaAddressWidth;
+} DEVICE_DESCRIPTION;
+enum { CommonBufferConfigTypeHardwareAccessPermissions = 2 };
+enum { CommonBufferHardwareAccessReadOnly, CommonBufferHardwareAccessWriteOnly,
+       CommonBufferHardwareAccessReadWrite };
+typedef struct {
+    int ConfigType, HardwareAccessType;
+    ULONGLONG Reserved[4];
+} DMA_COMMON_BUFFER_EXTENDED_CONFIGURATION;
+typedef struct _DMA_ADAPTER *PDMA_ADAPTER;
+typedef struct _DMA_OPERATIONS {
+    ULONG Size;
+    VOID (*PutDmaAdapter)(PDMA_ADAPTER Adapter);
+    VOID (*FreeCommonBuffer)(PDMA_ADAPTER Adapter, ULONG Length,
+                             PHYSICAL_ADDRESS Logical, PVOID Va, BOOLEAN Cache);
+    NTSTATUS (*CreateCommonBufferFromMdl)(
+        PDMA_ADAPTER Adapter, PMDL Mdl,
+        DMA_COMMON_BUFFER_EXTENDED_CONFIGURATION *Configs, ULONG Count,
+        PHYSICAL_ADDRESS *Logical);
+} DMA_OPERATIONS;
+typedef struct _DMA_ADAPTER {
+    USHORT Version, Size;
+    DMA_OPERATIONS *DmaOperations;
+} DMA_ADAPTER;
+PDMA_ADAPTER IoGetDmaAdapter(PVOID Pdo, DEVICE_DESCRIPTION *Description,
+                             PULONG Registers);
 
 #define ViewUnmap 2
 #ifndef OBJ_KERNEL_HANDLE
@@ -196,6 +250,7 @@ NTSTATUS ZwClose(HANDLE Handle);
 #define PsGetCurrentProcess()     SIM_PROCESS
 #define IoGetRequestorProcess(i)  ((void)(i), SIM_PROCESS)
 #define PsGetProcessExitStatus(p) ((void)(p), STATUS_PENDING)
+#define PsGetProcessId(p)         ((void)(p), (HANDLE)(ULONG_PTR)1001)
 #define ObReferenceObject(o)      ((void)(o))
 #define ObDereferenceObject(o)    ((void)(o))
 static __inline VOID KeStackAttachProcess(PRKPROCESS Process, KAPC_STATE *State)
@@ -302,6 +357,7 @@ typedef enum {
 
 typedef NTSTATUS DRIVER_INITIALIZE(PDRIVER_OBJECT, PUNICODE_STRING);
 typedef NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(WDFDRIVER, PWDFDEVICE_INIT);
+typedef VOID EVT_WDF_DRIVER_UNLOAD(WDFDRIVER);
 typedef VOID EVT_WDF_DEVICE_FILE_CREATE(WDFDEVICE, WDFREQUEST, WDFFILEOBJECT);
 typedef VOID EVT_WDF_FILE_CLOSE(WDFFILEOBJECT);
 typedef VOID EVT_WDF_FILE_CLEANUP(WDFFILEOBJECT);
@@ -348,8 +404,12 @@ typedef struct {
 #define WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(a, type) \
     (memset((a), 0, sizeof(*(a))), (a)->ContextSize = sizeof(type))
 
-typedef struct { EVT_WDF_DRIVER_DEVICE_ADD *EvtDriverDeviceAdd; } WDF_DRIVER_CONFIG;
-#define WDF_DRIVER_CONFIG_INIT(c, add) ((c)->EvtDriverDeviceAdd = (add))
+typedef struct {
+    EVT_WDF_DRIVER_DEVICE_ADD *EvtDriverDeviceAdd;
+    EVT_WDF_DRIVER_UNLOAD     *EvtDriverUnload;
+} WDF_DRIVER_CONFIG;
+#define WDF_DRIVER_CONFIG_INIT(c, add) \
+    ((c)->EvtDriverDeviceAdd = (add), (c)->EvtDriverUnload = NULL)
 
 typedef struct {
     EVT_WDF_DEVICE_PREPARE_HARDWARE        *EvtDevicePrepareHardware;

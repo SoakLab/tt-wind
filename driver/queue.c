@@ -135,6 +135,7 @@ TtWindGetDeviceInfo(
     out->Function = ctx->Function;
     out->PciDomain = ctx->PciDomain;
     out->BarCount = ctx->BarCount;
+    out->Flags = ctx->DmaAdapter != NULL ? TTWIND_DEVICE_CAN_PIN : 0;
 
     for (i = 0; i < TTWIND_MAX_BARS; i++) {
         out->Bars[i].Phys = (unsigned __int64)ctx->Bars[i].Phys.QuadPart;
@@ -150,8 +151,9 @@ TtWindGetDeviceInfo(
  * is in the middle of a reset, hung, or its firmware is still starting.
  * None of them needs the tiles: some only look at what the driver
  * knows or at config space, the status reports leave out the registers,
- * UNMAP_BAR takes away a view of the card (RESET_DEVICE is refused while
- * there is one), and the two reset ioctls are the way out.
+ * UNMAP_BAR takes away a view of the card and UNPIN_MEMORY a pin
+ * (RESET_DEVICE is refused while there is one), and the two reset ioctls
+ * are the way out.
  */
 static BOOLEAN
 TtWindIoctlNeedsNoHardware(
@@ -162,6 +164,7 @@ TtWindIoctlNeedsNoHardware(
     case IOCTL_TTWIND_GET_DEVICE_INFO:
     case IOCTL_TTWIND_LINK_STATUS:
     case IOCTL_TTWIND_UNMAP_BAR:
+    case IOCTL_TTWIND_UNPIN_MEMORY:
     case IOCTL_TTWIND_QUERY_SYSMEM:
     case IOCTL_TTWIND_ARC_STATUS:
     case IOCTL_TTWIND_SYSMEM_STATUS:
@@ -457,6 +460,14 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_REPORT_HANG:
         status = TtWindIoctlReportHang(ctx, Request);
+        break;
+
+    case IOCTL_TTWIND_PIN_MEMORY:
+        status = TtWindIoctlPinMemory(device, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_UNPIN_MEMORY:
+        status = TtWindIoctlUnpinMemory(device, Request);
         break;
 
     default:

@@ -39,7 +39,9 @@
  *   sysmemtest             MAP_SYSMEM the first 1 MiB, write a pattern
  *                          at offset 0x100 through the cached view, read
  *                          it back over the NOC via a TLB window at the
- *                          PCIe tile (4<<58 + 0x100), PASS/FAIL.
+ *                          PCIe tile (4<<58 + 0x100), PASS/FAIL. Then
+ *                          the same with this program's own memory
+ *                          (PIN_MEMORY), if the driver can do that.
  *   bench                  Measure the way into the card's memory: aim
  *                          a TLB window, read 4 bytes, copy in both
  *                          directions. Uses 2 MiB of GDDR and puts
@@ -192,6 +194,9 @@ static int query_device(const wchar_t *path, unsigned index)
     printf("  PCI location  : %04x:%02x:%02x.%x\n",
            info.PciDomain, info.Bus, info.Device, info.Function);
     printf("  BAR count     : %u\n", info.BarCount);
+    printf("  Own memory    : %s\n", (info.Flags & TTWIND_DEVICE_CAN_PIN) != 0
+           ? "the card can reach the memory of programs directly"
+           : "no, everything goes through the sysmem buffer");
     for (i = 0; i < TTWIND_MAX_BARS; i++) {
         if (info.Bars[i].Phys == 0 && info.Bars[i].Size == 0)
             continue;
@@ -982,12 +987,95 @@ out_close:
 }
 
 /*
+ * The second half of sysmemtest: the card reads and writes memory of this
+ * program that lies in 16 separate pages. Config and window are the TLB
+ * window of sysmemtest. Returns 0 if all of it was right, 1 if not, and 2
+ * if a request failed.
+ */
+static int test_own_memory(HANDLE h, TTWIND_CONFIGURE_TLB_IN *config,
+                           unsigned __int64 window)
+{
+    static const unsigned __int64 win_mask = TTWIND_TLB_WINDOW_SIZE_2M - 1;
+    enum { PAGES = 16, PAGE = 4096, AT = 0x100 / 4 };
+    TTWIND_DEVICE_INFO_OUT info;
+    TTWIND_PIN_MEMORY_IN in;
+    TTWIND_PIN_MEMORY_OUT out;
+    TTWIND_UNPIN_MEMORY_IN unpin;
+    volatile unsigned int *memory;
+    DWORD returned = 0;
+    int page, right = 0, rc = 2;
+
+    if (!DeviceIoControl(h, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0,
+                         &info, sizeof(info), &returned, NULL)) {
+        print_win32_error("GET_DEVICE_INFO failed", GetLastError());
+        return 2;
+    }
+    if ((info.Flags & TTWIND_DEVICE_CAN_PIN) == 0) {
+        printf("Own memory: not possible here (Windows has not put the card "
+               "behind the IOMMU)\n");
+        return 0;
+    }
+
+    memory = VirtualAlloc(NULL, PAGES * PAGE, MEM_RESERVE | MEM_COMMIT,
+                          PAGE_READWRITE);
+    if (memory == NULL)
+        return 2;
+    memset(&in, 0, sizeof(in));
+    in.UserVa = (unsigned __int64)(ULONG_PTR)memory;
+    in.Length = PAGES * PAGE;
+    if (!DeviceIoControl(h, IOCTL_TTWIND_PIN_MEMORY, &in, sizeof(in),
+                         &out, sizeof(out), &returned, NULL)) {
+        print_win32_error("PIN_MEMORY failed", GetLastError());
+        goto out_free;
+    }
+
+    for (page = 0; page < PAGES; page++) {
+        unsigned __int64 at = out.CardAddress + (unsigned)page * PAGE;
+        volatile unsigned int *mine = memory + page * PAGE / 4 + AT;
+        volatile unsigned int *card = (volatile unsigned int *)(ULONG_PTR)
+                                      (window + (at & win_mask)) + AT;
+        unsigned int value = 0x70696E00u + (unsigned)page;
+
+        config->Config.Addr = at & ~win_mask;
+        if (!DeviceIoControl(h, IOCTL_TTWIND_CONFIGURE_TLB, config,
+                             sizeof(*config), NULL, 0, &returned, NULL)) {
+            print_win32_error("CONFIGURE_TLB failed", GetLastError());
+            goto out_unpin;
+        }
+        mine[0] = value;
+        mine[1] = 0;
+        MemoryBarrier();
+        if (card[0] == value) {
+            card[1] = ~value;
+            /* This read cannot overtake the write before it. */
+            if (card[1] == ~value && mine[1] == ~value)
+                right++;
+        }
+    }
+    printf("Own memory: %d of %d pages right, both ways, at NOC 0x%016llx\n",
+           right, PAGES, out.CardAddress);
+    rc = right == PAGES ? 0 : 1;
+
+out_unpin:
+    unpin.UserVa = in.UserVa;
+    unpin.Length = in.Length;
+    if (!DeviceIoControl(h, IOCTL_TTWIND_UNPIN_MEMORY, &unpin, sizeof(unpin),
+                         NULL, 0, &returned, NULL)) {
+        print_win32_error("UNPIN_MEMORY failed", GetLastError());
+        rc = 2;
+    }
+out_free:
+    VirtualFree((void *)memory, 0, MEM_RELEASE);
+    return rc;
+}
+
+/*
  * sysmemtest: the end-to-end sysmem acceptance test. QUERY_SYSMEM, MAP
  * the first 1 MiB, write a pattern at offset 0x100 through the cached
  * user view, then read it back OVER THE NOC - through a user TLB window
  * aimed at the PCIe tile at NOC address 4<<58 + 0x100 (the outbound
- * iATU loops it back into the same buffer) - compare, PASS/FAIL,
- * unmap/free everything.
+ * iATU loops it back into the same buffer) - compare, then the same for
+ * this program's own memory, PASS/FAIL, unmap/free everything.
  */
 static int cmd_sysmemtest(void)
 {
@@ -1111,13 +1199,10 @@ static int cmd_sysmemtest(void)
     for (i = 0; i < 4; i++)
         sysva[i] = 0;
 
-    if (mismatch) {
-        printf("sysmemtest: FAIL\n");
+    rc = test_own_memory(h, &cfg_in, tmap_out.UserVa);
+    if (mismatch && rc == 0)
         rc = 1;
-    } else {
-        printf("sysmemtest: PASS\n");
-        rc = 0;
-    }
+    printf("sysmemtest: %s\n", rc == 0 ? "PASS" : "FAIL");
 
     memset(&unmap_in, 0, sizeof(unmap_in));
     unmap_in.UserVa = tmap_out.UserVa;

@@ -10,7 +10,7 @@
  * - the backing store for tt-metal's command queue. Three pieces:
  *
  * 1. Allocation (TtWindSysmemAllocate, from PrepareHardware): one
- *    physically contiguous, CACHED buffer - 1 GiB, falling back to
+ *    CACHED buffer, contiguous for the card - 1 GiB, falling back to
  *    512 MiB then 256 MiB - below the chip's 58-bit DMA reach,
  *    preferring the device's NUMA node, zeroed, kept for the device's
  *    started lifetime (freed at ReleaseHardware, after D0Exit has taken
@@ -20,7 +20,8 @@
  * 2. iATU programming + loopback verification (TtWindSysmemArm):
  *    outbound iATU region 0 of the PCIe controller (reached through
  *    BAR2) is pointed at the buffer: device-PCIe address
- *    [0, size-1] -> host physical [SysmemPhys, +size-1]. A NOC request
+ *    [0, size-1] -> host [SysmemCardAddress, +size-1], which is the
+ *    physical address, or what the IOMMU makes of it (dma.c). A NOC request
  *    to address TTWIND_BH_NOC_PCIE_OFFSET + off (4<<58 + off) on the
  *    PCIe tile then lands at buffer offset off. The register sequence
  *    mirrors tt-kmd's blackhole_configure_outbound_atu
@@ -45,13 +46,10 @@
  *    buffer and its mappings are host-side and survive).
  *
  * 3. User mapping (MAP_SYSMEM): one contiguous user VA over
- *    [Offset, Offset+Length) via a section view of
- *    \Device\PhysicalMemory. The existing MDL path was NOT reused
- *    because an MDL's 16-bit size field caps one mapping at ~32 MiB on
- *    x64 (see TTWIND_MAX_MAP_BYTES) - useless for a 1 GiB buffer -
- *    while a section view has no such cap and yields exactly one
- *    contiguous VA. \Device\PhysicalMemory (ZwOpenSection from kernel
- *    mode + ZwMapViewOfSection into the requestor process) was chosen
+ *    [Offset, Offset+Length). Behind the IOMMU the pages lie anywhere, and
+ *    an MDL describes them (TtWindMapSysmemPagesToUser). Otherwise it is a
+ *    section view of \Device\PhysicalMemory, which (ZwOpenSection from
+ *    kernel mode + ZwMapViewOfSection into the requestor process) was chosen
  *    over inventing a driver-created section because it is the one
  *    documented-object route to mapping arbitrary physical pages, the
  *    driver alone computes the physical range (bounds-checked against
@@ -87,6 +85,49 @@ C_ASSERT(ARRAYSIZE(TtWindSysmemTiers) == TTWIND_SYSMEM_ALLOC_TIERS);
 #define TTWIND_VIEW_ALIGN 0x10000ull
 
 /*
+ * The buffer behind the IOMMU: whatever pages there are, because the card
+ * gets one address for all of them. So it has its full size even when the
+ * memory of the PC is too fragmented for a contiguous one. Leaves SysmemVa
+ * NULL on failure.
+ */
+static VOID
+TtWindSysmemAllocatePages(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ SIZE_T Size,
+    _In_ ULONG Node
+    )
+{
+    PHYSICAL_ADDRESS lowest;
+    PHYSICAL_ADDRESS highest;
+    PHYSICAL_ADDRESS skip;
+    PVOID va;
+    PMDL mdl;
+
+    lowest.QuadPart = 0;
+    highest.QuadPart = MAXLONGLONG;
+    skip.QuadPart = 0;
+    mdl = MmAllocateNodePagesForMdlEx(lowest, highest, skip, Size, MmCached,
+                                      Node, MM_ALLOCATE_FULLY_REQUIRED);
+    if (mdl == NULL) {
+        return;
+    }
+    va = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority |
+                                           MdlMappingNoExecute);
+    if (va != NULL &&
+        NT_SUCCESS(TtWindDmaMap(Ctx->DmaAdapter, mdl, FALSE,
+                                &Ctx->SysmemCardAddress))) {
+        Ctx->SysmemMdl = mdl;
+        Ctx->SysmemVa = va;
+        return;
+    }
+    if (va != NULL) {
+        MmUnmapLockedPages(va, mdl);
+    }
+    MmFreePagesFromMdl(mdl);
+    ExFreePool(mdl);
+}
+
+/*
  * TtWindSysmemAllocate - called from PrepareHardware. Best-effort: on
  * total failure sysmem is simply unavailable (logged; QUERY reports 0).
  */
@@ -116,9 +157,13 @@ TtWindSysmemAllocate(
     }
 
     for (i = 0; i < ARRAYSIZE(TtWindSysmemTiers); i++) {
-        ctx->SysmemVa = MmAllocateContiguousMemorySpecifyCacheNode(
-            TtWindSysmemTiers[i], lowest, highest, boundary, MmCached,
-            node);
+        if (ctx->DmaAdapter != NULL) {
+            TtWindSysmemAllocatePages(ctx, TtWindSysmemTiers[i], numaNode);
+        } else {
+            ctx->SysmemVa = MmAllocateContiguousMemorySpecifyCacheNode(
+                TtWindSysmemTiers[i], lowest, highest, boundary, MmCached,
+                node);
+        }
         if (ctx->SysmemVa != NULL) {
             ctx->SysmemSize = TtWindSysmemTiers[i];
             ctx->SysmemTierResult[i] = TTWIND_SYSMEM_TIER_OK;
@@ -136,11 +181,13 @@ TtWindSysmemAllocate(
         return;
     }
 
-    ctx->SysmemPhys = MmGetPhysicalAddress(ctx->SysmemVa);
-    RtlZeroMemory(ctx->SysmemVa, (SIZE_T)ctx->SysmemSize);
+    if (ctx->SysmemMdl == NULL) {
+        ctx->SysmemCardAddress = MmGetPhysicalAddress(ctx->SysmemVa);
+        RtlZeroMemory(ctx->SysmemVa, (SIZE_T)ctx->SysmemSize);
+    }
 
-    KdPrint(("ttwind: sysmem %I64u MiB at phys 0x%I64X (numa %u)\n",
-             ctx->SysmemSize >> 20, (UINT64)ctx->SysmemPhys.QuadPart,
+    KdPrint(("ttwind: sysmem %I64u MiB at 0x%I64X (numa %u)\n",
+             ctx->SysmemSize >> 20, (UINT64)ctx->SysmemCardAddress.QuadPart,
              (node == MM_ANY_NODE_OK) ? 0xFFFFFFFFu : (UINT32)numaNode));
 }
 
@@ -157,6 +204,15 @@ TtWindSysmemFree(
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
 
+    if (ctx->SysmemMdl != NULL) {
+        TtWindDmaUnmap(ctx->DmaAdapter, ctx->SysmemMdl,
+                       ctx->SysmemCardAddress);
+        MmUnmapLockedPages(ctx->SysmemVa, ctx->SysmemMdl);
+        MmFreePagesFromMdl(ctx->SysmemMdl);
+        ExFreePool(ctx->SysmemMdl);
+        ctx->SysmemMdl = NULL;
+        ctx->SysmemVa = NULL;
+    }
     if (ctx->SysmemVa != NULL) {
         MmFreeContiguousMemorySpecifyCache(ctx->SysmemVa,
                                            (SIZE_T)ctx->SysmemSize,
@@ -164,7 +220,7 @@ TtWindSysmemFree(
         ctx->SysmemVa = NULL;
     }
     ctx->SysmemSize = 0;
-    ctx->SysmemPhys.QuadPart = 0;
+    ctx->SysmemCardAddress.QuadPart = 0;
     ctx->SysmemVerified = FALSE;
     ctx->PcieTileX = 0;
 }
@@ -420,7 +476,7 @@ TtWindSysmemArm(
 
     ctx->SysmemStage = TTWIND_SYSMEM_STAGE_IATU;
     status = TtWindIatuProgramOutbound(ctx, 0, 0, ctx->SysmemSize - 1,
-                                       (UINT64)ctx->SysmemPhys.QuadPart);
+                                       (UINT64)ctx->SysmemCardAddress.QuadPart);
     if (!NT_SUCCESS(status)) {
         goto record;
     }
@@ -575,7 +631,7 @@ TtWindIoctlSysmemStatus(
     out->Stage = ctx->SysmemStage;
     out->LastStatus = ctx->SysmemLastStatus;
     out->TotalSize = ctx->SysmemSize;
-    out->SysmemPhys = (unsigned __int64)ctx->SysmemPhys.QuadPart;
+    out->SysmemPhys = (unsigned __int64)ctx->SysmemCardAddress.QuadPart;
     for (i = 0; i < TTWIND_SYSMEM_ALLOC_TIERS; i++) {
         out->TierBytes[i] = TtWindSysmemTiers[i];
         out->TierResult[i] = ctx->SysmemTierResult[i];
@@ -693,9 +749,49 @@ TtWindMapSysmemToUser(
     return STATUS_SUCCESS;
 }
 
+/* The same for a buffer of separate pages, which no section describes. */
+static NTSTATUS
+TtWindMapSysmemPagesToUser(
+    _In_ PMDL Buffer,
+    _In_ ULONG Offset,
+    _In_ ULONG Length,
+    _In_ PEPROCESS Process,
+    _Out_ PMDL *OutMdl,
+    _Out_ PVOID *OutVa
+    )
+{
+    NTSTATUS status;
+    PMDL mdl;
+
+    *OutMdl = NULL;
+    *OutVa = NULL;
+    mdl = IoAllocateMdl(NULL, Length, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /*
+     * Filled by hand, as for the BARs (mapping.c). IoBuildPartialMdl goes by
+     * the 16-bit size field of the MDL, which is too small for this buffer.
+     */
+    RtlCopyMemory(MmGetMdlPfnArray(mdl),
+                  MmGetMdlPfnArray(Buffer) + (Offset >> PAGE_SHIFT),
+                  (SIZE_T)(Length >> PAGE_SHIFT) * sizeof(PFN_NUMBER));
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+
+    status = TtWindMapMdlToUser(mdl, MmCached, Process, OutVa);
+    if (!NT_SUCCESS(status)) {
+        mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+        IoFreeMdl(mdl);
+        return status;
+    }
+    *OutMdl = mdl;
+    return STATUS_SUCCESS;
+}
+
 /*
  * Handler for IOCTL_TTWIND_MAP_SYSMEM. Structure mirrors
- * TtWindCreateUserMapping (mapping.c) with a SECTION-kind record.
+ * TtWindCreateUserMapping (mapping.c) with a SECTION or BUFFER record.
  */
 NTSTATUS
 TtWindIoctlMapSysmem(
@@ -770,10 +866,19 @@ TtWindIoctlMapSysmem(
 
     ObReferenceObject(process);
 
-    status = TtWindMapSysmemToUser(
-        (UINT64)ctx->SysmemPhys.QuadPart + in->Offset,
-        (SIZE_T)in->Length, process,
-        &mapping->SectionBase, &mapping->UserVa);
+    mapping->Mdl = NULL;
+    if (ctx->SysmemMdl != NULL) {
+        mapping->Kind = TTWIND_MAPPING_KIND_BUFFER;
+        status = TtWindMapSysmemPagesToUser(
+            ctx->SysmemMdl, (ULONG)in->Offset, (ULONG)in->Length, process,
+            &mapping->Mdl, &mapping->UserVa);
+    } else {
+        mapping->Kind = TTWIND_MAPPING_KIND_SECTION;
+        status = TtWindMapSysmemToUser(
+            (UINT64)ctx->SysmemCardAddress.QuadPart + in->Offset,
+            (SIZE_T)in->Length, process,
+            &mapping->SectionBase, &mapping->UserVa);
+    }
     if (!NT_SUCCESS(status)) {
         ObDereferenceObject(process);
         ExFreePoolWithTag(mapping, TTWIND_POOL_TAG);
@@ -782,8 +887,6 @@ TtWindIoctlMapSysmem(
 
     mapping->FileObject = fileObject;
     mapping->Process = process;
-    mapping->Kind = TTWIND_MAPPING_KIND_SECTION;
-    mapping->Mdl = NULL;
     mapping->Length = (SIZE_T)in->Length;
     mapping->TlbId = -1;
 
