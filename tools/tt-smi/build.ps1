@@ -20,7 +20,13 @@ Push-Location $PSScriptRoot # cargo reads .cargo\config.toml from here
 try {
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     Invoke-Cargo 'test', '--locked', '--jobs', $Jobs, '--target', $target
-    Invoke-Cargo 'build', '--release', '--locked', '--jobs', $Jobs, '--target', $target
+    # Without this the program names the folders of the PC that built it, and with them the account.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+    $flags = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$(& rustc --print sysroot)=rust", "--remap-path-prefix=$PSScriptRoot=tt-smi", '-Clink-arg=/PDBALTPATH:%_PDB%'
+    $flags = ($flags | ForEach-Object { "'$_'" }) -join ', '   # single quotes: TOML takes the backslashes as they are
+    Invoke-Cargo '--config', "target.$target.rustflags=[$flags]", 'build', '--release', '--locked', '--jobs', $Jobs, '--target', $target
+    $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Get-ChildItem "$out\cargo\$target\release\tt-smi.exe").FullName))
+    if ($exe.Contains($env:USERPROFILE)) { throw 'tt-smi.exe still names the folder of the account' }
 
     # ---- licences of the libraries ----
     $used = Invoke-Cargo 'tree', '--locked', '--edges', 'normal', '--target', $target, '--prefix', 'none', '--format', '{p}' |
