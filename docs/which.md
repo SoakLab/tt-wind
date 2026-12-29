@@ -7,7 +7,7 @@ All of this is for **Windows 11**. Everybody needs the driver. After that, most 
 
 | You want to | Install, after the driver | Files to get |
 |---|---|---|
-| See the card's load, temperature and power, or restart it | nothing more | they come with the [driver](https://github.com/SoakLab/tt-wind) (23 MB) |
+| See the card's load, temperature and power, or restart it | nothing more | they come with the [driver](https://github.com/SoakLab/tt-wind) (1 MB) |
 | Speed up NumPy, SciPy, R, C, C++, C# or Fortran programs that calculate with large matrices | [tt-winblas](https://github.com/SoakLab/tt-winblas) | one zip (173 MB). Nothing else, not even Python |
 | Run a model written in PyTorch, JAX or ONNX | [tt-forge](https://github.com/SoakLab/tt-forge/tree/windows/windows) | `ttnn`, `ttnn-sfpi`, `tt-forge-windows` (223 MB) |
 | Write matrix and neural network programs for the card in Python | [TT-NN](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows) | `ttnn`, `ttnn-sfpi` (162 MB) |
@@ -45,18 +45,32 @@ Two parts are hardly ever installed for themselves:
 
 | Part | Version | Needs exactly | Python |
 |---|---|---|---|
-| tt-wind | 100.4.8.0 | Windows 11 | none |
+| tt-wind | 100.4.10.1 | Windows 11 | none |
 | tt-winblas | 0.6.0 | | none; 3.10 or later for its Python package |
-| ttnn | 0.81.0.dev20261017+windows2 | ttnn-sfpi 7.88.0+windows1, the compiler for the card | 3.13 |
+| ttnn | 0.86.0.dev20261228+windows1 | ttnn-sfpi 8.7.0+windows1, the compiler for the card | 3.13 |
+| ttml (TT-Train) | 0.86.0.dev20261228+windows1 | the same ttnn | 3.13 |
+| tt-umd | 0.9.20+windows1 | | 3.13 |
+| tt-exalens | 0.4.6+windows1 | tt-umd 0.9.20 | 3.13 |
+
+**TT-Forge and tt-lang need the ttnn before it.** They were tested with this set only, and `pip` checks it:
+
+| Part | Version | Needs exactly | Python |
+|---|---|---|---|
+| ttnn | [0.81.0.dev20261017+windows2](https://github.com/SoakLab/tt-metal/releases/tag/v0.81.0.dev20261017-windows2) | ttnn-sfpi 7.88.0+windows1 | 3.13 |
 | ttml (TT-Train) | 0.81.0.dev20261017+windows2 | the same ttnn | 3.13 |
 | tt-forge-windows | 0.1.0+windows1 | the same ttnn | 3.13 |
 | tt-lang | 1.1.9.dev111+windows1 | the same ttnn | 3.13 |
-| tt-umd | 0.9.17+windows1 | | 3.13 |
-| tt-exalens | 0.4.4+windows1 | tt-umd 0.9.17 | 3.13 |
 
-- ttml, tt-forge-windows and tt-lang ask for the same ttnn, so one Python environment can hold all of them.
+- Make a Python environment for each of the two sets. If you go from one ttnn to the other, run `ttwind-info reset` once
+  before the first program.
 - Take these packages from the releases here. The `ttnn`, `tt-lang`, `tt-umd` and `tt-exalens` of PyPI are for Linux only.
 - `tt-smi` comes with the driver. Leave the one of PyPI out: it asks for another tt-umd.
+
+## How often they are renewed
+
+tt-wind, tt-umd, TT-NN with TT-Train, and tt-winblas follow Tenstorrent's new versions from time to time; corrections of wrong
+results or hangs come sooner. tt-exalens follows tt-umd. TT-Forge, tt-lang and tt-mlir stay as they are, with the ttnn that
+they were tested with, until somebody needs more: please open an issue.
 
 ## If you build from source
 
