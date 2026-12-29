@@ -12,6 +12,13 @@ without Python and tt-umd. Not made by Tenstorrent.
 | `tt-smi -s`, `tt-smi -f file` | everything about all cards as JSON |
 | `tt-smi -r`, `tt-smi -r 0,2` | restarts all cards or some, one after the other |
 
+## Why it was rebuilt in Rust
+
+Tenstorrent's tt-smi is a Python program, and it was slow: each start loads Python and its packages before it looks at the
+card. So it was built anew in Rust, as one program without Python.
+
+It also leaves a card at rest alone, and needs no tt-umd that fits it.
+
 ## Several cards
 
 - Cards have the numbers of tt-umd and tt-metal, from 0. `ttwind-info card=1` is card 0 here.
