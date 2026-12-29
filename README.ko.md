@@ -6,6 +6,8 @@ Tenstorrent Blackhole 카드용 윈도우 드라이버입니다. 설치 프로�
 
 > **실제 p150a에서 작동합니다.** 다만 아직 PC 한 대(윈도우 11, 2026-12-26)에서만 확인했습니다. 이 버전을 p100, p150b,
 > p300에서 돌려 본 적은 없고, p100a와 p300은 흉내 낸 카드로만 시험했습니다. [어디까지 확인했나](#어디까지-확인했나)
+>
+> Wormhole 카드와 Galaxy 서버에서는 `tt-smi`만 쓸 수 있고, 아직 아무도 실제로 써 보지 않았습니다([설명](#wormhole-카드와-galaxy-서버)).
 
 **[설치 프로그램 받기](../../releases)** · [설치](#설치) · [English](README.md)
 
@@ -60,6 +62,7 @@ x4 슬롯에 꽂혀 있습니다. * 표가 있는 줄은 100.4.8.0에서 마지�
 | 상태 창, 작업 관리자(NPU), `tt-smi` | 진짜 카드 | 됨 |
 | 답을 멈춘 카드 | 진짜 카드. 멀쩡한 카드를 멈췄다고 알리기만 함 | 프로그램이 끝나고 PC는 계속 돌며, 초기화하면 다시 됨 |
 | p100a, p300, 카드 여러 장 | 흉내 낸 카드 | 진짜 카드에서는 모름 |
+| Wormhole 카드와 Galaxy 서버에서 `tt-smi` | 흉내 낸 카드 | 진짜 카드에서는 모름 |
 | p150b, 윈도우 10, 최대 절전 모드, 몇 시간 절전, Gen5 x16 슬롯, 글을 쓰는 언어 모델 | 없음 | 해 보지 않음 |
 
 **안 되는 것:** 리눅스에만 있는 tt-metal 도구와 예제 몇 개, 그리고 [아래](#리눅스-드라이버와-비교)에 적은
@@ -156,6 +159,18 @@ C:\ProgramData\Tenstorrent\Logs\    설치 기록
 - 카드가 여러 장이면 상태 창에 카드마다 번호 칸이 생기고, `tt-smi`에는 모두 함께 나오고, `ttwind-info card=2 status`처럼 골라서
   볼 수 있습니다. 설치 프로그램은 모든 카드를 확인합니다.
 - `ttwind-info arcmsg`는 카드 재시작을 뺀 모든 메시지를 펌웨어에 그대로 전합니다. 뜻을 아는 것만 보내세요.
+
+## Wormhole 카드와 Galaxy 서버
+
+이 드라이버로 Wormhole 카드에서 계산하는 프로그램은 돌릴 수 없습니다. `tt-smi`로 온도, 클럭, 전력, 메모리, 펌웨어를 보고 카드를 다시
+시작하는 것만 됩니다. 카드의 펌웨어는 18.4 이상이어야 합니다. 칩이 두 개인 n300은 PCIe 슬롯에 바로 이어진 칩만 보입니다.
+
+Galaxy 서버(카드 32장이 든 Tenstorrent의 서버)에서는 어느 카드가 어느 칸에 있는지 보여 주고(`-glx_list_tray_to_device`), 서버의
+관리 칩에 부탁해서 카드 32장을 한꺼번에 다시 시작합니다(`-glx_reset`, `-glx_reset_auto`).
+
+모두 Tenstorrent의 문서를 보고 만들었고, 실물이 없어서 흉내 낸 카드로만 시험했습니다. 그래서 이런 카드를 다시 시작하는 명령은
+`--untried`("시험 안 됨")를 붙여야만 실행됩니다. 이런 카드를 가지고 계시면 무엇이 되고 안 되는지
+[이슈](https://github.com/SoakLab/tt-wind/issues)에 알려 주세요. 자세한 설명은 [tools/tt-smi](tools/tt-smi/README.md)(영어)에 있습니다.
 
 ## 카드에 프로그램의 메모리 빌려주기
 
@@ -264,4 +279,4 @@ Apache-2.0입니다([LICENSE](LICENSE)). 원본 드라이버는 [InputNamePlz](h
 고친 파일에는 맨 위에 적어 두었습니다. `tools/tt-smi`는 새로 만들었지만 명령, JSON 모양, 값을 읽는 규칙은 Tenstorrent의
 [tt-smi](https://github.com/tenstorrent/tt-smi)(Apache-2.0)를 따랐습니다. 100.4.8.0까지의 설치 파일에는 그 tt-smi가 들어
 있습니다. 함께 든 부품들의 사용 조건은 `tt-smi\THIRD-PARTY.txt`에 있습니다. Tenstorrent와
-Blackhole은 Tenstorrent의 이름이며, 어떤 카드용인지 알리려고만 썼습니다.
+Blackhole, Wormhole, Galaxy는 Tenstorrent의 이름이며, 어떤 카드용인지 알리려고만 썼습니다.

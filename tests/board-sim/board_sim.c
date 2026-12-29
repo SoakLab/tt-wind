@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * board_sim.c - runs the whole driver against a simulated Blackhole card,
- * wired like a p100 or like a p150.
+ * wired like a p100 or like a p150, and the small part of it that is for
+ * Wormhole against a simulated Wormhole card.
  *
  * The card model follows Tenstorrent's public sources and not the driver's
  * own constants, so a wrong offset, a wrong register layout or an access to
@@ -18,6 +19,10 @@
  *   tt-kmd
  *       what the firmware's message queue does, how a reset is triggered,
  *       how long the firmware may take
+ *
+ *   tt-isa-documentation, WormholeB0/ARCTile/README.md, ResetUnit.md and
+ *   Telemetry.md, and tt-umd, wormhole_device_firmware.cpp
+ *       the Wormhole card: where BAR0 leads, the telemetry, the messages
  *
  * It also checks rules that hold at every moment, whatever is being tested:
  * no BAR access while the card is off the bus or on its way there, nothing
@@ -90,6 +95,7 @@ typedef struct {
     UINT32  LostMask;    /* which ones, for the telemetry; 0 = 3 and 9    */
     BOOLEAN NoTranslate; /* the NOC does not translate coordinates        */
     UINT32  Telemetry;   /* version of the table; 0 = 1.0.0               */
+    BOOLEAN Wormhole;
 } BOARD;
 
 /*                          x       subsys n  queue  ready  answer                        */
@@ -103,6 +109,7 @@ static const BOARD P100 = { P100_X, 0x43,  4, 0,     0,     50, .LostColumns = 2
    tile that a p100 uses (tt-system-firmware, P300C_L and P300C_R/fw_table.txt). */
 static const BOARD P300_L = { P100_X, 0x46, 4, 0,    0,     50, .LostColumns = 2 };
 static const BOARD P300_R = { P150_X, 0x46, 4, 0,    0,     50, .LostColumns = 2 };
+static const BOARD N150 = { 0, 0x18, 0, 0, 0, 200, .Wormhole = TRUE };
 
 /* --- Card ------------------------------------------------------------------ */
 
@@ -146,6 +153,12 @@ static struct {
     UINT32  Reads;            /* BAR accesses                              */
     UINT32  Accesses;
     UINT32  ReservedHits;     /* p150: BAR0 0x1FE00000..0x1FFFFFFF         */
+
+    /* A Wormhole card only: the reset unit, and what the firmware does. */
+    UINT32  Unit[0x1000 / 4];
+    UINT32  UnitWrites;
+    BOOLEAN NoTelemetry;      /* firmware from before 18.4                 */
+    BOOLEAN Crashed;          /* the firmware takes no message             */
 } Card;
 
 static int Failures;
@@ -207,6 +220,10 @@ static void ConfigDefaults(void)
                defaults[i].Bytes);
     }
     *(UINT32 *)&Card.Config[0x2C] = 0x1E52u | (Card.Board.SubsystemId << 16);
+    if (Card.Board.Wormhole) {
+        *(UINT32 *)&Card.Config[0x00] = 0x401E1E52;
+        Card.Config[0x08] = 1; /* revision B0 */
+    }
 }
 
 /* What the PCI driver sets before a device gets power, and after a sleep. */
@@ -224,12 +241,18 @@ static void ConfigByWindows(void)
     *(UINT16 *)&Card.Config[DEVICE_CONTROL] = 0x215F; /* reads of 512  */
 }
 
+static void WormholeReset(void);
+
 /* Everything on the chip is lost: power-on, or a reset. */
 static void ChipReset(void)
 {
     UINT32 x, y;
 
     ConfigDefaults();
+    if (Card.Board.Wormhole) {
+        WormholeReset();
+        return;
+    }
     memset(Card.Tlb, 0x5A, sizeof(Card.Tlb)); /* unknown contents */
     memset(Card.Iatu, 0, sizeof(Card.Iatu));
     memset(Card.Csm, 0, sizeof(Card.Csm));
@@ -701,6 +724,111 @@ static void Bar0Access(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
     }
 }
 
+/* --- Card: Wormhole ---------------------------------------------------------------- */
+
+#define WH_CSM  0x1FE80000u /* BAR0: the ARC's memory, 0x10000000 to the ARC */
+#define WH_UNIT 0x1FF30000u /* BAR0: its reset unit                          */
+#define WH_TAGS 0x10012340u /* where this firmware put the table             */
+#define WH_DATA 0x10015000u
+#define UNIT(offset) Card.Unit[(offset) / 4]
+
+static const struct { UINT16 Tag, Index; UINT32 Value; } WhTable[] = {
+    { 1, 0, 0x00000180 }, { 2, 1, 0x00001234 }, { 14, 4, 1000 },
+    { 11, 2, 0x00358000 }, { 31, 3, 0xFFFFFFFF }, /* a card without a fan */
+    { 28, 6, 0x12070000 }, { 63, 5, 1000 }, { 72, 7, 0x40000000 },
+};
+
+static void WormholeReset(void)
+{
+    memset(Card.Csm, 0, sizeof(Card.Csm));
+    memset(Card.Unit, 0, sizeof(Card.Unit));
+    UNIT(0x100) = 0x00000005; /* bits that the driver must leave alone */
+    Card.Working = FALSE;
+}
+
+/* What the firmware has done by now. */
+static void WormholeFirmware(void)
+{
+    UINT32 i;
+
+    if (Card.Now < Card.PowerOnAt + Card.Board.ReadyAtMs * MS || Card.Crashed) {
+        UNIT(0x060) = 0xC0DE0011; /* still starting */
+        return;
+    }
+    if (UNIT(0x060) != 0xC0DE003F) {
+        UNIT(0x060) = 0xC0DE003F;
+        if (!Card.NoTelemetry) {
+            UINT32 *table = &Card.Csm[(WH_TAGS - CSM) / 4];
+
+            table[0] = 0x10000;
+            table[1] = ARRAYSIZE(WhTable);
+            for (i = 0; i < ARRAYSIZE(WhTable); i++) {
+                table[2 + i] = WhTable[i].Tag | ((UINT32)WhTable[i].Index << 16);
+                Card.Csm[(WH_DATA - CSM) / 4 + WhTable[i].Index] =
+                    WhTable[i].Value;
+            }
+            UNIT(0x1D0) = WH_TAGS;
+            UNIT(0x1D4) = WH_DATA;
+        }
+    }
+    if (Card.Working && Card.Now >= Card.DoneAt) {
+        Card.Working = FALSE;
+        i = Card.Request[0] & 0xFF;
+        UNIT(0x074) = i == 0xA3 || i == 0x90 ? i : 0xFFFFFFFF;
+    } else if (UNIT(0x100) & 0x10000) {
+        UNIT(0x100) &= ~0x10000u; /* it has seen the call */
+        CHECK((UNIT(0x074) & 0xFFFFFF00) == 0xAA00);
+        CHECK(UNIT(0x06C) == 0xFFFFFFFF); /* no arguments */
+        Card.Request[0] = UNIT(0x074);
+        if (Card.MessageCount < ARRAYSIZE(Card.Messages)) {
+            Card.Messages[Card.MessageCount++] = Card.Request[0];
+        }
+        if (Card.Request[0] == 0xAA56) {
+            TriggerReset();
+            return;
+        }
+        UNIT(0x074) = 0xAA000000 | (Card.Request[0] & 0xFF) << 16;
+        Card.Working = TRUE;
+        Card.DoneAt = Card.Now + Card.Board.AnswerUs * 10ull;
+    }
+}
+
+static void WormholeAccess(UINT32 Offset, BOOLEAN Write, UINT32 *Value)
+{
+    static const UINT16 readable[] = { 0x060, 0x06C, 0x070, 0x074, 0x0E0,
+                                       0x0E4, 0x100, 0x1D0, 0x1D4 };
+    UINT32 i;
+
+    WormholeFirmware();
+    if (!Write && Offset >= WH_CSM + (WH_TAGS - CSM) &&
+        Offset < WH_CSM + (WH_DATA - CSM) + 0x100) {
+        *Value = Card.Csm[(Offset - WH_CSM) / 4];
+        return;
+    }
+    if (Offset >= WH_UNIT && Offset < WH_UNIT + 0x1000) {
+        Offset -= WH_UNIT;
+        UNIT(0x0E0) = (UINT32)((Card.Now - Card.PowerOnAt) * 27 / 10);
+        for (i = 0; !Write && i < ARRAYSIZE(readable); i++) {
+            if (Offset == readable[i]) {
+                *Value = UNIT(Offset);
+                return;
+            }
+        }
+        if (Write && (Offset == 0x06C || Offset == 0x074 || Offset == 0x100)) {
+            Card.UnitWrites++;
+            CHECK(Offset != 0x100 || (*Value & ~0x10000u) == 0x00000005);
+            CHECK(!(UNIT(0x100) & 0x10000) && !Card.Working);
+            UNIT(Offset) = *Value;
+            if (Offset == 0x100) {
+                WormholeFirmware();
+            }
+            return;
+        }
+        Offset += WH_UNIT;
+    }
+    Undocumented("Wormhole BAR0 offset", Offset, Write);
+}
+
 static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
 {
     PUCHAR va = (PUCHAR)Register;
@@ -710,7 +838,9 @@ static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
     Card.Now += Write ? 1 : 10; /* a write is posted, a read takes 1 us */
     Card.Accesses++;
     Card.Reads += !Write;
-    RunFirmware(FALSE);
+    if (!Card.Board.Wormhole) {
+        RunFirmware(FALSE);
+    }
 
     /* On a real PC each of these can stall a CPU for good. */
     if (OffBus() || Card.ResetAt != 0 || !(Config16(COMMAND) & 2) ||
@@ -732,6 +862,9 @@ static void BarAccess(volatile ULONG *Register, BOOLEAN Write, UINT32 *Value)
             *Value = 0xFFFFFFFFu;
             Card.Now += 200 * MS; /* the completion timeout */
         }
+    } else if (phys >= BAR0_PHYS && phys < BAR0_PHYS + BAR0_SIZE &&
+               Card.Board.Wormhole) {
+        WormholeAccess((UINT32)(phys - BAR0_PHYS), Write, Value);
     } else if (phys >= BAR0_PHYS && phys < BAR0_PHYS + BAR0_SIZE) {
         Bar0Access((UINT32)(phys - BAR0_PHYS), Write, Value);
     } else if (phys >= BAR2_PHYS + 0x1000 && phys < BAR2_PHYS + 0x3000) {
@@ -1277,7 +1410,21 @@ NTSTATUS WdfDeviceCreate(PWDFDEVICE_INIT *Init, WDF_OBJECT_ATTRIBUTES *Attribute
 NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE d, const GUID *Class,
                                         PUNICODE_STRING Reference)
 {
-    CHECK(d == Device && Class->Data1 == 0x1f26945f && Reference == NULL);
+    CHECK(d == Device && Reference == NULL);
+    CHECK(Class->Data1 == (Card.Board.Wormhole ? 0x2467a0f6u : 0x1f26945fu));
+    return STATUS_SUCCESS;
+}
+
+/* The first of the names that Windows gives the card. */
+NTSTATUS WdfFdoInitQueryProperty(PWDFDEVICE_INIT Init, int Property, ULONG Length,
+                                 PVOID Buffer, PULONG ResultLength)
+{
+    UNREFERENCED_PARAMETER(Init);
+    CHECK(Property == DevicePropertyHardwareID);
+    *ResultLength = 2 * swprintf_s(Buffer, Length / 2,
+                                   L"PCI\\VEN_1E52&DEV_%04X&SUBSYS_%04X1E52&REV_01",
+                                   Card.Board.Wormhole ? 0x401E : 0xB140,
+                                   Card.Board.SubsystemId);
     return STATUS_SUCCESS;
 }
 
@@ -1503,7 +1650,7 @@ static void Advance(UINT64 Milliseconds)
         Quiet();
     }
     Card.Now = max(Card.Now, end);
-    if (!OffBus()) {
+    if (!OffBus() && !Card.Board.Wormhole) {
         RunFirmware(FALSE);
     }
 }
@@ -1536,6 +1683,7 @@ static void Install(const BOARD *Board)
     memset(&Raw, 0, sizeof(Raw));
     memset(&Translated, 0, sizeof(Translated));
     LocksCreated = 0;
+    InCallerContext = NULL;
     Card.Board = *Board;
     Card.Now = Card.PowerOnAt = 1000 * MS;
     ChipReset();
@@ -1701,7 +1849,11 @@ static NTSTATUS Ioctl(WDFFILEOBJECT File, ULONG Code, const void *In,
     CHECK(InLength <= sizeof(request.Buffer) && OutLength <= sizeof(request.Buffer));
     memset(request.Buffer, 0xCC, sizeof(request.Buffer));
     memcpy(request.Buffer, In, InLength);
-    InCallerContext(Device, &request);
+    if (InCallerContext != NULL) {
+        InCallerContext(Device, &request);
+    } else {
+        WdfDeviceEnqueueRequest(Device, &request);
+    }
     Quiet();
     CHECK(request.Completed == 1);
     CHECK(NT_SUCCESS(request.Status) ? request.Information == OutLength
@@ -1828,6 +1980,21 @@ static NTSTATUS ResetDevice(WDFFILEOBJECT File)
 static NTSTATUS PostReset(WDFFILEOBJECT File)
 {
     TTWIND_POST_RESET_IN in = { 0 };
+
+    return Ioctl(File, IOCTL_TTWIND_POST_RESET, &in, sizeof(in), NULL, 0);
+}
+
+/* Another one triggers the reset, or has not done it after all. */
+static NTSTATUS ResetByOthers(WDFFILEOBJECT File)
+{
+    TTWIND_RESET_DEVICE_IN in = { TTWIND_RESET_BY_OTHERS };
+
+    return Ioctl(File, IOCTL_TTWIND_RESET_DEVICE, &in, sizeof(in), NULL, 0);
+}
+
+static NTSTATUS CancelReset(WDFFILEOBJECT File)
+{
+    TTWIND_POST_RESET_IN in = { TTWIND_POST_RESET_CANCEL };
 
     return Ioctl(File, IOCTL_TTWIND_POST_RESET, &in, sizeof(in), NULL, 0);
 }
@@ -3622,7 +3789,359 @@ static void TestHangWithPin(void)
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+/* --- Resets from outside ----------------------------------------------------- */
+
+/* The controller of a Galaxy server restarts the card. */
+static void TestResetFromOutside(void)
+{
+    UINT32 count;
+
+    Start(&P150);
+    count = Card.MessageCount;
+    CHECK(ResetByOthers(A) == STATUS_SUCCESS);
+    CHECK(Card.MessageCount == count && Card.ResetAt == 0);
+    CHECK(PostReset(A) == STATUS_DEVICE_BUSY);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    TriggerReset();
+    Advance(200);
+    CHECK(PostReset(A) == STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(CancelReset(A) == STATUS_DEVICE_DOES_NOT_EXIST);
+    Advance(400);
+    CHECK(PostReset(A) == STATUS_SUCCESS && Card.Resets == 1);
+    Open(B);
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* It has refused to, so the card goes on as it was. */
+static void TestResetFromOutsideRefused(void)
+{
+    Start(&P150);
+    CHECK(ResetByOthers(A) == STATUS_SUCCESS);
+    CHECK(PostReset(A) == STATUS_DEVICE_BUSY);
+    CHECK(CancelReset(A) == STATUS_SUCCESS && Card.Resets == 0);
+    CHECK((Config16(COMMAND) & 0x40) == 0);
+    Open(B);
+    CheckUpAgain();
+    CHECK(ResetDevice(A) == STATUS_SUCCESS); /* this one comes for certain */
+    CHECK(CancelReset(A) == STATUS_INVALID_DEVICE_STATE);
+    CHECK((Config16(COMMAND) & 0x40) != 0);
+    Advance(600);
+    CHECK(PostReset(A) == STATUS_SUCCESS && Card.Resets == 1);
+    Open(B);
+    CheckUpAgain();
+    Stop();
+}
+
+/* A card that does not answer can be restarted this way too. */
+static void TestResetFromOutsideHung(void)
+{
+    Card.Hung = FALSE;
+    Start(&P150);
+    Card.Hung = TRUE;
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS);
+    CHECK(ResetByOthers(A) == STATUS_SUCCESS);
+    TriggerReset();
+    Advance(600);
+    CHECK(PostReset(A) == STATUS_SUCCESS && !Card.Hung);
+    Open(B);
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* --- Wormhole ------------------------------------------------------------------ */
+
+static NTSTATUS TelemetryList(WDFFILEOBJECT File, TTWIND_TELEMETRY_LIST_OUT *Out)
+{
+    return Ioctl(File, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, Out, sizeof(*Out));
+}
+
+static void WhPowerUp(void)
+{
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(Device, &Raw, &Translated)));
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceD0Entry(Device, WdfPowerDeviceD3Final)));
+    Quiet();
+    QueueRunning = TRUE;
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoInit(Device)));
+}
+
+static void WhStart(void)
+{
+    Install(&N150);
+    CHECK(InCallerContext == NULL && FileConfig.EvtFileCleanup == NULL);
+    WhPowerUp();
+    CHECK(Card.Accesses == 0 && (Config16(COMMAND) & 6) == 2);
+    memset(Files, 0, sizeof(Files));
+    Open(A);
+    Open(B);
+}
+
+static void WhPowerDown(void)
+{
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoSuspend(Device)));
+    Quiet();
+    QueueRunning = FALSE;
+    CHECK(Pnp.EvtDeviceD0Exit == NULL);
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(Device, &Translated)));
+    Quiet();
+}
+
+static void WhStop(void)
+{
+    UINT32 i;
+
+    WhPowerDown();
+    FileConfig.EvtFileClose(A);
+    FileConfig.EvtFileClose(B);
+    for (i = 0; i < ARRAYSIZE(Maps); i++) {
+        CHECK(Maps[i].Va == NULL);
+    }
+    CHECK(TimersCreated == 0 && HostVa == NULL);
+    CHECK(PoolBlocks == 0 && Mdls == 0 && CardViews == 0);
+    CHECK(Iommu.Adapters == 0 && Iommu.Locked == 0 && IommuMaps() == 0);
+    Unload(NULL);
+    free(Ctx);
+}
+
+/* All that the card says, and the card is as before. */
+static void WhCheckUp(WDFFILEOBJECT File)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    TTWIND_TELEMETRY_OUT out;
+    TTWIND_DEVICE_INFO_OUT info;
+    TTWIND_LINK_STATUS_OUT link;
+    UINT32 writes = Card.UnitWrites, i;
+
+    CHECK(TelemetryList(File, &list) == STATUS_SUCCESS);
+    CHECK(list.Count == ARRAYSIZE(WhTable) && list.Flags == 0);
+    for (i = 0; i < ARRAYSIZE(WhTable); i++) {
+        CHECK(list.Entries[i].Tag == WhTable[i].Tag);
+        CHECK(list.Entries[i].Value == WhTable[i].Value);
+    }
+    CHECK(Telemetry(File, &out) == STATUS_SUCCESS && out.Flags == 0);
+    CHECK(out.Valid == (1ull << 1 | 1ull << 2 | 1ull << 14 | 1ull << 11 |
+                        1ull << 31 | 1ull << 28 | 1ull << 63));
+    CHECK(out.Values[14] == 1000 && out.Values[31] == 0xFFFFFFFF);
+    CHECK(Ioctl(File, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                sizeof(info)) == STATUS_SUCCESS);
+    CHECK(info.DeviceId == 0x401E && info.SubsystemId == 0x18 && info.Flags == 0);
+    CHECK(info.BarCount == 3 && info.Bars[0].Size == BAR0_SIZE);
+    CHECK(Ioctl(File, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link, sizeof(link)) ==
+          STATUS_SUCCESS);
+    CHECK(Card.UnitWrites == writes && (Config16(COMMAND) & 6) == 2);
+}
+
+static void TestWormhole(void)
+{
+    TTWIND_TELEMETRY_OUT out;
+    UINT32 function, accesses;
+
+    WhStart();
+    WhCheckUp(A);
+    CHECK(Telemetry(A, &out) == STATUS_SUCCESS);
+    CHECK(out.ProcessCount == 2 && out.ProcessIds[0] == 1001);
+
+    /* Nothing for programs that calculate. */
+    accesses = Card.Accesses;
+    for (function = 0x800; function < 0x840; function++) {
+        ULONG code = CTL_CODE(TTWIND_DEVICE_TYPE, function, METHOD_BUFFERED,
+                              FILE_ANY_ACCESS);
+
+        if (code != IOCTL_TTWIND_GET_DEVICE_INFO &&
+            code != IOCTL_TTWIND_LINK_STATUS && code != IOCTL_TTWIND_TELEMETRY &&
+            code != IOCTL_TTWIND_TELEMETRY_LIST &&
+            code != IOCTL_TTWIND_RESET_DEVICE && code != IOCTL_TTWIND_POST_RESET) {
+            CHECK(Ioctl(A, code, NULL, 0, NULL, 0) == STATUS_NOT_SUPPORTED);
+        }
+    }
+    CHECK(Card.Accesses == accesses);
+
+    /* One that only watches may not restart it. */
+    memset(M, 0, sizeof(TTWIND_FILE_CONTEXT));
+    OpenAs(M, TTWIND_MONITOR_SUFFIX);
+    WhCheckUp(M);
+    CHECK(ResetDevice(M) == STATUS_ACCESS_DENIED);
+    CHECK(ResetByOthers(M) == STATUS_ACCESS_DENIED);
+    FileConfig.EvtFileClose(M);
+
+    WhPowerDown(); /* sleep, or a restart by Windows */
+    ConfigByWindows();
+    WhPowerUp();
+    WhCheckUp(B);
+    WhStop();
+}
+
+static void TestWormholeOldFirmware(void)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+
+    WhStart();
+    Card.NoTelemetry = TRUE;
+    Card.Board.ReadyAtMs = 3000;
+    CHECK(TelemetryList(A, &list) == STATUS_DEVICE_NOT_READY);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    Advance(3000);
+    CHECK(TelemetryList(A, &list) == STATUS_NOT_SUPPORTED);
+    CHECK(Card.UnitWrites == 0);
+    WhStop();
+}
+
+/* A table that cannot be right leads the driver nowhere. */
+static void TestWormholeBadTable(void)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    static const struct { UINT32 Tags, Data, Count, Entry; } bad[] = {
+        { 0x0FFFFFFC, WH_DATA, 0, 0 },      { 0x10080000, WH_DATA, 0, 0 },
+        { 0x1007FFFC, WH_DATA, 0, 0 },      { WH_TAGS + 2, WH_DATA, 0, 0 },
+        { WH_TAGS, 0x20000000, 0, 0 },      { WH_TAGS, WH_DATA + 1, 0, 0 },
+        { WH_TAGS, WH_DATA, 257, 0 },       { WH_TAGS, WH_DATA, 0x40000001, 0 },
+        { WH_TAGS, 0x10070000, 0, 0xFFFE0001 },
+    };
+    UINT32 i, *table = &Card.Csm[(WH_TAGS - CSM) / 4];
+
+    WhStart();
+    WhCheckUp(A);
+    for (i = 0; i < ARRAYSIZE(bad); i++) {
+        UNIT(0x1D0) = bad[i].Tags;
+        UNIT(0x1D4) = bad[i].Data;
+        table[1] = bad[i].Count ? bad[i].Count : ARRAYSIZE(WhTable);
+        table[2] = bad[i].Entry ? bad[i].Entry : 1;
+        CHECK(TelemetryList(A, &list) == STATUS_DEVICE_DATA_ERROR);
+        CHECK(!Ctx->CardFailed);
+    }
+    WhStop();
+}
+
+static void TestWormholeHung(void)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    TTWIND_DEVICE_INFO_OUT info;
+    UINT32 accesses;
+
+    WhStart();
+    Card.Hung = TRUE;
+    CHECK(TelemetryList(A, &list) == STATUS_REINITIALIZATION_NEEDED);
+    CHECK(Card.Accesses == 1);
+    accesses = Card.Accesses;
+    CHECK(TelemetryList(B, &list) == STATUS_REINITIALIZATION_NEEDED);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK(PostReset(A) == STATUS_IO_DEVICE_ERROR);
+    CHECK(Ioctl(A, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info, sizeof(info)) ==
+          STATUS_SUCCESS);
+    CHECK(Card.Accesses == accesses && (Config16(COMMAND) & 0x40) == 0);
+
+    CHECK(ResetByOthers(A) == STATUS_SUCCESS); /* a Galaxy can do it */
+    CHECK(Card.Accesses == accesses);
+    TriggerReset();
+    Advance(600);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    WhCheckUp(A);
+
+    Card.Gone = TRUE;
+    accesses = Card.Accesses;
+    CHECK(TelemetryList(A, &list) == STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(Card.Accesses == accesses);
+    WhStop();
+}
+
+static void TestWormholeReset(void)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    UINT32 accesses;
+    UINT8 before[256];
+
+    WhStart();
+    memcpy(before, Card.Config, sizeof(before));
+    CHECK(ResetDevice(A) == STATUS_SUCCESS && LastTook < 100 * MS);
+    CHECK(Card.MessageCount == 2);
+    CHECK(Card.Messages[0] == 0xAAA3 && Card.Messages[1] == 0xAA56);
+    Card.Board.ReadyAtMs = 5000;
+    accesses = Card.Accesses;
+    CHECK(PostReset(A) == STATUS_DEVICE_BUSY);
+    CHECK(TelemetryList(A, &list) == STATUS_REINITIALIZATION_NEEDED);
+    CHECK(TelemetryList(B, &list) == STATUS_DEVICE_REMOVED); /* from before */
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK(CancelReset(A) == STATUS_INVALID_DEVICE_STATE);
+    Advance(200);
+    CHECK(OffBus() && PostReset(A) == STATUS_DEVICE_DOES_NOT_EXIST);
+    Advance(400);
+    CHECK(Card.Resets == 1 && Card.Accesses == accesses);
+    CHECK(PostReset(A) == STATUS_SUCCESS);
+    CHECK(LastTook > 4000 * MS && LastTook < 6000 * MS); /* the firmware */
+    CHECK(memcmp(before, Card.Config, sizeof(before)) == 0);
+    CHECK(PostReset(A) == STATUS_SUCCESS && LastTook < MS);
+    WhCheckUp(A);
+    FileConfig.EvtFileClose(B);
+    memset(B, 0, sizeof(TTWIND_FILE_CONTEXT));
+    Open(B);
+    WhCheckUp(B);
+
+    /* It was not to come after all, and then it is asked for once more. */
+    CHECK(ResetByOthers(A) == STATUS_SUCCESS && Card.MessageCount == 2);
+    CHECK(PostReset(A) == STATUS_DEVICE_BUSY);
+    CHECK(CancelReset(A) == STATUS_SUCCESS && Card.Resets == 1);
+    CHECK(memcmp(before, Card.Config, sizeof(before)) == 0);
+    WhCheckUp(A);
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    Advance(600);
+    CancelNextAfter = 1000;
+    CHECK(PostReset(A) == STATUS_CANCELLED);
+    CHECK(TelemetryList(A, &list) == STATUS_DEVICE_NOT_READY);
+    Advance(5000);
+    WhCheckUp(A);
+    WhStop();
+}
+
+/* A firmware that takes no message, or never answers. */
+static void TestWormholeSilent(void)
+{
+    WhStart();
+    WhCheckUp(A);
+    Card.Board.AnswerUs = 5000000;
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK(LastTook > 1000 * MS && LastTook < 1100 * MS);
+    CHECK(Card.MessageCount == 1 && !Ctx->NeedsHwInit);
+    CHECK((Config16(COMMAND) & 0x40) == 0);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR && Card.MessageCount == 1);
+    CHECK(LastTook < 10 * MS); /* a message is still at work */
+    WhStop();
+}
+
+static void WhSuspend(void)
+{
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceSelfManagedIoSuspend(Device)));
+}
+
+/* The PC goes to sleep while a program waits for the firmware. */
+static void TestWormholeResetThenSleep(void)
+{
+    WhStart();
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    Card.Board.ReadyAtMs = 50000;
+    Advance(600);
+    Meanwhile = WhSuspend;
+    MeanwhileAfter = 5;
+    CHECK(PostReset(A) == STATUS_DEVICE_NOT_READY && LastTook < 2000 * MS);
+    WhPowerDown();
+    ConfigByWindows();
+    Card.Board.ReadyAtMs = 0;
+    WhPowerUp();
+    WhCheckUp(A);
+    WhStop();
+}
+
 static const struct { const char *Name; void (*Run)(void); } Tests[] = {
+    { "reset by somebody else",                         TestResetFromOutside },
+    { "reset by somebody else, who refuses",            TestResetFromOutsideRefused },
+    { "reset by somebody else, of a hung card",         TestResetFromOutsideHung },
+    { "Wormhole: telemetry, and nothing else",          TestWormhole },
+    { "Wormhole: firmware from before 18.4",            TestWormholeOldFirmware },
+    { "Wormhole: impossible telemetry table",           TestWormholeBadTable },
+    { "Wormhole: hung, or pulled out",                  TestWormholeHung },
+    { "Wormhole: reset",                                TestWormholeReset },
+    { "Wormhole: reset, but the firmware is silent",    TestWormholeSilent },
+    { "Wormhole: reset, and the PC goes to sleep",      TestWormholeResetThenSleep },
     { "memory of a program for the card",               TestPins },
     { "no address for the buffer",                      TestNoAddress },
     { "hangs in use, with memory of a program",         TestHangWithPin },

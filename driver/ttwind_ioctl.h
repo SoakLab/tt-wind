@@ -20,7 +20,8 @@
  * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
  * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0,
  * TELEMETRY_LIST and TRAFFIC in 100.4.8.0, REPORT_HANG, PIN_MEMORY,
- * UNPIN_MEMORY and DEVICE_INFO's Flags in 100.4.10.1.
+ * UNPIN_MEMORY and DEVICE_INFO's Flags in 100.4.10.1, the interface of
+ * Wormhole cards and the flags of the two reset ioctls in 100.4.11.0.
  */
 
 #pragma once
@@ -40,6 +41,19 @@
  */
 DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
     0x1f26945f, 0x8d80, 0x4dbe, 0xb4, 0xaf, 0x7c, 0x60, 0xeb, 0x3c, 0x63, 0x0f);
+
+/*
+ * The interface of Wormhole cards, a class of its own so that no program
+ * takes such a card for a Blackhole one. It has only these ioctls, with the
+ * same numbers and structures: GET_DEVICE_INFO, LINK_STATUS, TELEMETRY and
+ * TELEMETRY_LIST (firmware 18.4 or newer; STATUS_NOT_SUPPORTED before that),
+ * RESET_DEVICE and POST_RESET. All others give STATUS_NOT_SUPPORTED.
+ * Written from Tenstorrent's documents and never tried on a real card.
+ *
+ * {2467a0f6-bf42-4601-8fbe-8f91adf7c5fc}
+ */
+DEFINE_GUID(GUID_DEVINTERFACE_TTWIND_WORMHOLE,
+    0x2467a0f6, 0xbf42, 0x4601, 0x8f, 0xbe, 0x8f, 0x91, 0xad, 0xf7, 0xc5, 0xfc);
 
 /*
  * IOCTL codes.
@@ -634,10 +648,17 @@ typedef struct _TTWIND_SET_POWER_STATE_IN {
  * accepted and everything else fails with STATUS_DEVICE_NOT_READY; try
  * again.
  *
- * Flags and Reserved must be 0.
+ * With TTWIND_RESET_BY_OTHERS the driver does everything but tell the chip:
+ * the caller does that by other means, for example through the controller of
+ * a Galaxy server, which restarts all of its cards at once. No firmware is
+ * asked, so it also works on a card that does not answer.
+ *
+ * Reserved must be 0.
  */
+#define TTWIND_RESET_BY_OTHERS 0x1u
+
 typedef struct _TTWIND_RESET_DEVICE_IN {
-    unsigned int Flags;          /* must be 0 */
+    unsigned int Flags;          /* TTWIND_RESET_BY_OTHERS or 0 */
     unsigned int Reserved;       /* must be 0 */
 } TTWIND_RESET_DEVICE_IN;
 
@@ -686,10 +707,18 @@ typedef struct _TTWIND_RESET_DEVICE_IN {
  * retried, RESET_DEVICE can always re-arm, and only PnP removal makes
  * the device dead.
  *
- * Flags and Reserved must be 0.
+ * TTWIND_POST_RESET_CANCEL ends a RESET_BY_OTHERS that is certain not to
+ * come, because whoever was to trigger it has refused: the card is then used
+ * again without waiting. If it does come after all, the driver reads a card
+ * that leaves the bus, which can stop the PC. Any other reset cannot be
+ * called off: STATUS_INVALID_DEVICE_STATE.
+ *
+ * Reserved must be 0.
  */
+#define TTWIND_POST_RESET_CANCEL 0x1u
+
 typedef struct _TTWIND_POST_RESET_IN {
-    unsigned int Flags;          /* must be 0 */
+    unsigned int Flags;          /* TTWIND_POST_RESET_CANCEL or 0 */
     unsigned int Reserved;       /* must be 0 */
 } TTWIND_POST_RESET_IN;
 

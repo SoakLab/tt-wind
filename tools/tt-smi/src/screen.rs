@@ -20,7 +20,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Row, Table, Tabs, Wrap};
 
-use crate::driver::{self, Card, Reading, TRAFFIC_WORD_BYTES, Traffic};
+use crate::driver::{self, Card, Chip, Reading, TRAFFIC_WORD_BYTES, Traffic};
 use crate::host::{self, Host, Process};
 use crate::status::{self, Channel, Check, Finding, Level, Status};
 
@@ -54,7 +54,11 @@ The tt-metal for tt-wind does so. With other programs both stay 0.
 The health page has the rules of ttwind-info check, which looks at more
 but wakes the card. Problems also show at the bottom of every page.
 
-Values turn yellow at their limit. Looking does not wake a card at rest.";
+Values turn yellow at their limit. Looking does not wake a card at rest.
+Wormhole cards have no load, no memory in use and no traffic here.";
+
+/// Sorted as `driver::cards` does it.
+type Views = BTreeMap<(Chip, String), Arc<Mutex<View>>>;
 
 /// GB in a second: to the card, from the card, out of its memory, into its memory.
 type Rates = [f64; 4];
@@ -89,7 +93,7 @@ struct App {
 pub fn run(sidebar: bool) -> io::Result<()> {
     let mut app =
         App { host: host::host(), driver: "not found".into(), cards: Vec::new(), tab: 0, scroll: 0, sidebar, help: false };
-    let mut views: BTreeMap<String, Arc<Mutex<View>>> = BTreeMap::new();
+    let mut views = Views::new();
     let mut looked: Option<Instant> = None;
     let mut terminal = ratatui::try_init()?;
     // the keys do everything too, so a console without a mouse is no problem
@@ -134,18 +138,19 @@ fn lock(view: &Mutex<View>) -> MutexGuard<'_, View> {
     view.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts a thread for each new card and forgets those that are gone. The map sorts like `driver::cards`.
-fn follow(views: &mut BTreeMap<String, Arc<Mutex<View>>>, cards: &[Card]) {
-    views.retain(|name, _| cards.iter().any(|card| card.name() == *name));
+/// Starts a thread for each new card and forgets those that are gone.
+fn follow(views: &mut Views, cards: &[Card]) {
+    let key = |card: &Card| (card.chip, card.name());
+    views.retain(|name, _| cards.iter().any(|card| key(card) == *name));
     for card in cards {
-        views.entry(card.name()).or_insert_with(|| {
+        views.entry(key(card)).or_insert_with(|| {
             let view = Arc::new(Mutex::new(View::default()));
             let (card, weak) = (card.clone(), Arc::downgrade(&view));
             std::thread::spawn(move || {
                 let mut asker = Asker { card, watcher: None, traffic: None, rates: None, programs: Vec::new(), beat: None };
                 loop {
                     let answer = asker.ask();
-                    let bus_id = asker.watcher.as_ref().and_then(|watcher| watcher.bus_id().ok());
+                    let bus_id = asker.watcher.as_ref().and_then(|watcher| watcher.place().ok()).map(|place| place.bus_id);
                     if answer.is_err() {
                         asker.watcher = None; // after a reset the old handle never works again
                     }
@@ -183,12 +188,12 @@ impl Asker {
             (self.traffic, self.rates, self.beat) = (None, None, None);
         }
         let reading = self.watcher.as_ref().expect("opened above").read()?;
-        match self.traffic {
-            Some((time, before)) if time.elapsed() >= TRAFFIC_EVERY => {
-                self.rates = Some(rates(before, reading.traffic, time.elapsed()));
-                self.traffic = Some((Instant::now(), reading.traffic));
+        match (self.traffic, reading.traffic) {
+            (Some((time, before)), Some(now)) if time.elapsed() >= TRAFFIC_EVERY => {
+                self.rates = Some(rates(before, now, time.elapsed()));
+                self.traffic = Some((Instant::now(), now));
             }
-            None => self.traffic = Some((Instant::now(), reading.traffic)),
+            (None, Some(now)) => self.traffic = Some((Instant::now(), now)),
             _ => {}
         }
         if !self.programs.iter().map(|program| program.id).eq(reading.processes.iter().copied()) {
@@ -404,7 +409,7 @@ fn rows(cards: &[View], columns: usize, row: impl Fn(&Sample) -> Vec<Cell>) -> V
 }
 
 fn cards_page(frame: &mut Frame, area: Rect, cards: &[View], scroll: &mut usize) {
-    let columns = [("#", 2), ("Bus ID", 12), ("Board", 6), ("Board ID", 16), ("Memory", 10), ("Slot", 18), ("Cores", 0)];
+    let columns = [("#", 2), ("Bus ID", 12), ("Board", 9), ("Board ID", 16), ("Memory", 10), ("Slot", 18), ("Cores", 0)];
     let rows = rows(cards, columns.len(), |sample| {
         let (status, link) = (&sample.status, sample.reading.link);
         let speed = status.memory_speed.clone().unwrap_or_default();
@@ -413,7 +418,7 @@ fn cards_page(frame: &mut Frame, area: Rect, cards: &[View], scroll: &mut usize)
         let best = if slower { format!(" (Gen{} x{})", link.max_speed, link.max_width) } else { String::new() };
         vec![
             good(&*sample.reading.bus_id),
-            good(status.board_type),
+            good(status.board_type.trim_start_matches("tt-")), // tt-galaxy-bh is too long
             known(status.board_id.map(|id| format!("{id:016x}"))),
             if status.memory_works { good(format!("works, {speed}")) } else { Line::from("problem").bold().red() },
             Line::from(vec![slot.green(), best.dark_gray()]),
@@ -472,13 +477,11 @@ fn telemetry_page(frame: &mut Frame, area: Rect, cards: &[View], scroll: &mut us
     ];
     let work = rows(cards, columns.len(), |sample| {
         let (usage, gib) = (sample.reading.usage, |bytes: u64| bytes as f64 / (1u64 << 30) as f64);
+        let in_use = usage.map_or_else(|| "-".dark_gray(), |usage| format!("{:.1}", gib(usage.memory_used)).green());
         let mut cells = vec![
             if sample.reading.at_rest { Line::from("at rest").dark_gray() } else { good("awake") },
-            good(format!("{}%", (usage.busy_per_mille + 5) / 10)),
-            Line::from(vec![
-                format!("{:.1}", gib(usage.memory_used)).green(),
-                format!("/{:.1} GB", gib(sample.status.memory_bytes)).dark_gray(),
-            ]),
+            known(usage.map(|usage| format!("{}%", (usage.busy_per_mille + 5) / 10))),
+            Line::from(vec![in_use, format!("/{:.1} GB", gib(sample.status.memory_bytes)).dark_gray()]),
         ];
         cells.extend((0..4).map(|i| known(sample.rates.map(|rates| format!("{:.2}", rates[i])))));
         cells
@@ -625,7 +628,8 @@ mod tests {
         ];
         let bus_id = format!("0000:{slot:02x}:00.0");
         let link = Link { speed: 4, width: 4, max_speed: 5, max_width: 16 };
-        let reading = Reading { bus_id: bus_id.clone(), link, telemetry, ..Reading::default() };
+        let usage = Some(driver::Use::default());
+        let reading = Reading { bus_id: bus_id.clone(), link, telemetry, usage, ..Reading::default() };
         let programs = vec![Process { id: 100 + slot, user: "me".into(), command: format!("train.exe --card {slot}") }];
         let status = Status::of(&reading);
         let health = status::health(link, &status);
@@ -666,6 +670,32 @@ mod tests {
             app.press(KeyCode::Char((b'1' + tab as u8) as char), false);
             let text = picture(&mut app, 80, 48);
             for wanted in texts.iter().chain(&["Card 2 (0000:03:00.0): it hangs"]) {
+                assert!(text.contains(wanted), "page {}: {wanted}\n{text}", tab + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wormhole_card_next_to_a_blackhole_one() {
+        let telemetry = vec![
+            (BOARD_ID_HIGH, 0x0100_0180),
+            (BOARD_ID_LOW, 1),
+            (ASIC_TEMPERATURE, 0x0035_8000),
+            (DDR_STATUS, 0x595),
+            (DDR_SPEED, 12000),
+            (ETH_FW_VERSION, 0x0006_F000),
+        ];
+        let reading = Reading { chip: Chip::Wormhole, bus_id: "0000:05:00.0".into(), telemetry, ..Reading::default() };
+        let status = Status::of(&reading);
+        let health = status::health(reading.link, &status);
+        let sample = Sample { reading, status, rates: None, programs: Vec::new(), health };
+        let mut app = app(vec![view(0x40, 1, 157), View { sample: Some(sample), ..View::default() }]);
+        let pages: [&[&str]; 6] =
+            [&["n150", "problem"], &["53.5", "-/12.0 GB"], &["fail"], &["6.15.0"], &[], &["chips did not start well"]];
+        for (tab, texts) in pages.iter().enumerate() {
+            app.tab = tab;
+            let text = picture(&mut app, 80, 40);
+            for wanted in *texts {
                 assert!(text.contains(wanted), "page {}: {wanted}\n{text}", tab + 1);
             }
         }

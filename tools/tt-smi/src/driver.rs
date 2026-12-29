@@ -10,15 +10,26 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_DriverVersion, DEVPKEY_Device_InstanceId};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DEVPROPKEY, ERROR_DEVICE_HARDWARE_ERROR, ERROR_DEVICE_REINITIALIZATION_NEEDED, ERROR_NOT_READY, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, DEVPROPKEY, ERROR_DEVICE_HARDWARE_ERROR, ERROR_DEVICE_REINITIALIZATION_NEEDED, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_READY, ERROR_NOT_SUPPORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
-/// GUID_DEVINTERFACE_TTWIND
-const INTERFACE: GUID = GUID::from_u128(0x1f26945f_8d80_4dbe_b4af_7c60eb3c630f);
+/// GUID_DEVINTERFACE_TTWIND, and GUID_DEVINTERFACE_TTWIND_WORMHOLE since driver 100.4.11.0
+const INTERFACES: [(Chip, GUID); 2] = [
+    (Chip::Blackhole, GUID::from_u128(0x1f26945f_8d80_4dbe_b4af_7c60eb3c630f)),
+    (Chip::Wormhole, GUID::from_u128(0x2467a0f6_bf42_4601_8fbe_8f91adf7c5fc)),
+];
+
+/// Two kinds of chip with different numbers. The driver has only telemetry and resets for Wormhole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Chip {
+    #[default]
+    Blackhole,
+    Wormhole,
+}
 
 /// CTL_CODE(TTWIND_DEVICE_TYPE, function, METHOD_BUFFERED, FILE_ANY_ACCESS)
 const fn code(function: u32) -> u32 {
@@ -32,6 +43,10 @@ const TELEMETRY: u32 = code(0x810);
 const GET_USE: u32 = code(0x812);
 const TELEMETRY_LIST: u32 = code(0x813);
 const TRAFFIC: u32 = code(0x814);
+
+/// TTWIND_RESET_BY_OTHERS and TTWIND_POST_RESET_CANCEL
+const BY_OTHERS: u32 = 1;
+const CANCEL: u32 = 1;
 
 /// What the driver answers with: plain numbers, for which every bit pattern is valid.
 trait Answer {}
@@ -126,6 +141,7 @@ pub struct Link {
 /// Everything the driver knows about a card at one moment.
 #[derive(Clone, Debug, Default)]
 pub struct Reading {
+    pub chip: Chip,
     pub bus_id: String,
     pub link: Link,
     /// The firmware's telemetry table: tag, value.
@@ -133,35 +149,56 @@ pub struct Reading {
     pub at_rest: bool,
     /// The programs that have the card open, without those that only watch.
     pub processes: Vec<u32>,
-    pub usage: Use,
-    pub traffic: Traffic,
+    /// This and the traffic are not known of a Wormhole card.
+    pub usage: Option<Use>,
+    pub traffic: Option<Traffic>,
+}
+
+/// What Windows knows of a card, which it also says of one that does not answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub bus_id: String,
+    /// The PCI bus alone.
+    pub bus: u8,
+    /// The board's part number.
+    pub board: u16,
 }
 
 /// A card that Windows lists, answering or not.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
+    pub chip: Chip,
     path: Vec<u16>, // ends with 0
 }
 
 /// The cards in the order in which tt-umd and tt-metal number them on Windows:
 /// sorted by path without regard to case (`sorted_interface_paths` in tt-kmd-lib).
+/// They know no Wormhole cards there, so those come last.
 pub fn cards() -> io::Result<Vec<Card>> {
+    let mut all = Vec::new();
+    for (chip, interface) in INTERFACES {
+        all.append(&mut cards_with(chip, &interface)?);
+    }
+    Ok(all)
+}
+
+fn cards_with(chip: Chip, interface: &GUID) -> io::Result<Vec<Card>> {
     loop {
         let mut size = 0;
         // SAFETY: the pointers are valid for the calls, and `size` is the length of `list`.
         let (result, list) = unsafe {
-            let result = CM_Get_Device_Interface_List_SizeW(&mut size, &INTERFACE, null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+            let result = CM_Get_Device_Interface_List_SizeW(&mut size, interface, null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
             if result != CR_SUCCESS {
                 return Err(io::Error::other(format!("Windows cannot list the cards (CONFIGRET {result})")));
             }
             let mut list = vec![0u16; size as usize];
             let present = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
-            (CM_Get_Device_Interface_ListW(&INTERFACE, null(), list.as_mut_ptr(), size, present), list)
+            (CM_Get_Device_Interface_ListW(interface, null(), list.as_mut_ptr(), size, present), list)
         };
         match result {
             CR_SUCCESS => {
                 let paths = list.split(|c| *c == 0).filter(|path| !path.is_empty());
-                let mut cards: Vec<Card> = paths.map(|path| Card { path: [path, &[0]].concat() }).collect();
+                let mut cards: Vec<Card> = paths.map(|path| Card { chip, path: [path, &[0]].concat() }).collect();
                 cards.sort_by_key(Card::name);
                 return Ok(cards);
             }
@@ -172,6 +209,11 @@ pub fn cards() -> io::Result<Vec<Card>> {
 }
 
 impl Card {
+    #[cfg(test)]
+    pub fn made_up(chip: Chip) -> Card {
+        Card { chip, path: vec![0] }
+    }
+
     /// Stays the same while the card is in its slot.
     pub fn name(&self) -> String {
         String::from_utf16_lossy(&self.path[..self.path.len() - 1]).to_lowercase()
@@ -196,7 +238,7 @@ impl Card {
     /// Opens the card only to watch: a card at rest stays at rest.
     pub fn watch(&self) -> io::Result<Watcher> {
         let monitor = [&self.path[..self.path.len() - 1], &"\\monitor\0".encode_utf16().collect::<Vec<_>>()].concat();
-        Handle::open(&monitor).map(Watcher)
+        Handle::open(&monitor).map(|handle| Watcher(handle, self.chip))
     }
 
     /// Opens the card like a program that uses it, which wakes it.
@@ -253,9 +295,9 @@ impl Handle {
         }
     }
 
-    /// Sends one of the two reset requests, whose input is two numbers that must be 0.
-    fn tell(&self, code: u32) -> io::Result<()> {
-        let input = [0u32; 2];
+    /// Sends one of the two reset requests, whose input is the flags and a 0.
+    fn tell(&self, code: u32, flags: u32) -> io::Result<()> {
+        let input = [flags, 0];
         let mut returned = 0;
         // SAFETY: the driver reads 8 bytes from `input` and writes nothing.
         let done = unsafe { DeviceIoControl(self.0, code, input.as_ptr().cast(), 8, null_mut(), 0, &mut returned, null_mut()) };
@@ -263,7 +305,7 @@ impl Handle {
     }
 }
 
-pub struct Watcher(Handle);
+pub struct Watcher(Handle, Chip);
 
 impl Watcher {
     pub fn read(&self) -> io::Result<Reading> {
@@ -274,21 +316,29 @@ impl Watcher {
         let speed_and_width = |register: u32| (register & 0xF, register >> 4 & 0x3F);
         let (speed, width) = speed_and_width(link.link_status.into());
         let (max_speed, max_width) = speed_and_width(link.link_capabilities);
+        let programs_tell = self.1 == Chip::Blackhole;
         Ok(Reading {
-            bus_id: format!("{:04x}:{:02x}:{:02x}.{:x}", info.domain, info.bus, info.device, info.function),
+            chip: self.1,
+            bus_id: info.bus_id(),
             link: Link { speed, width, max_speed, max_width },
             telemetry: list.entries.iter().take(list.count as usize).map(|e| (e[0], e[1])).collect(),
             at_rest: list.flags & AT_REST != 0,
             processes: table.process_ids.iter().take(table.process_count as usize).copied().collect(),
-            usage: self.0.ask(GET_USE)?,
-            traffic: self.0.ask(TRAFFIC)?,
+            usage: programs_tell.then(|| self.0.ask(GET_USE)).transpose()?,
+            traffic: programs_tell.then(|| self.0.ask(TRAFFIC)).transpose()?,
         })
     }
 
-    /// Where the card is, and nothing else. Works also while the card does not answer.
-    pub fn bus_id(&self) -> io::Result<String> {
+    /// Works also while the card does not answer.
+    pub fn place(&self) -> io::Result<Place> {
         let info: DeviceInfo = self.0.ask(GET_DEVICE_INFO)?;
-        Ok(format!("{:04x}:{:02x}:{:02x}.{:x}", info.domain, info.bus, info.device, info.function))
+        Ok(Place { bus_id: info.bus_id(), bus: info.bus, board: info.ids[3] })
+    }
+}
+
+impl DeviceInfo {
+    fn bus_id(&self) -> String {
+        format!("{:04x}:{:02x}:{:02x}.{:x}", self.domain, self.bus, self.device, self.function)
     }
 }
 
@@ -297,16 +347,28 @@ pub struct Resetter(Handle);
 impl Resetter {
     /// Asks for the reset and returns at once. `finish` has to follow.
     pub fn start(&self) -> io::Result<()> {
-        self.0.tell(RESET_DEVICE)
+        self.0.tell(RESET_DEVICE, 0)
+    }
+
+    /// Prepares the card for a reset that somebody else triggers. `finish` or `cancel` has to follow.
+    pub fn make_ready(&self) -> io::Result<()> {
+        self.0.tell(RESET_DEVICE, BY_OTHERS)
+    }
+
+    /// Takes `make_ready` back. Only when that reset certainly does not come: a card that is touched while it goes away
+    /// can stop the PC.
+    pub fn cancel(&self) -> io::Result<()> {
+        self.0.tell(POST_RESET, CANCEL)
     }
 
     /// Brings the card back. Fails while the card is not there yet, and can wait a minute for its firmware.
     pub fn finish(&self) -> io::Result<()> {
-        self.0.tell(POST_RESET)
+        self.0.tell(POST_RESET, 0)
     }
 }
 
 /// The error in words, and what to do about it, as `ttwind-info` says it.
+/// ERROR_NOT_SUPPORTED comes only from a Wormhole card here; `reset::why` knows about a p300.
 pub fn explain(error: &io::Error) -> String {
     let advice = match error.raw_os_error().unwrap_or(0) as u32 {
         ERROR_NOT_READY => " The card's firmware is still starting. After power-on this can take a minute.",
@@ -318,6 +380,8 @@ pub fn explain(error: &io::Error) -> String {
             " The card's firmware does not answer, so it cannot reset the card. Nothing was changed. \
              Shut the PC down and switch its power off and on."
         }
+        ERROR_NOT_SUPPORTED => " The firmware of a Wormhole card has to be 18.4 or newer.",
+        ERROR_INVALID_PARAMETER => " The driver is older than this program.",
         _ => "",
     };
     format!("{error}{advice}")

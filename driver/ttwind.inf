@@ -1,13 +1,13 @@
 ;
 ; ttwind.inf - Tenstorrent Windows kernel-mode driver (tt-wind)
 ;
-; Installs the tt-wind KMDF function driver on Tenstorrent Blackhole
-; PCIe devices. SPDX-License-Identifier: Apache-2.0
+; Installs the tt-wind KMDF function driver on Tenstorrent Blackhole and
+; Wormhole PCIe devices. SPDX-License-Identifier: Apache-2.0
 ;
 ; Changed in the p150 fork, 2026-12-25: names each board, and names the
 ; driver's provider as a community project instead of Tenstorrent.
 ; 2026-12-26: Device Manager lists the card under "Neural processors".
-; 2026-12-29: asks Windows to put the card behind the IOMMU.
+; 2026-12-29: asks Windows to put the card behind the IOMMU; Wormhole cards.
 ;
 
 [Version]
@@ -41,6 +41,8 @@ ttwind.sys = 1
 %TTWind.P300B.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00441E52
 %TTWind.P300C.DeviceDesc%     = TTWind_Device, PCI\VEN_1E52&DEV_B140&SUBSYS_00461E52
 %TTWind.Blackhole.DeviceDesc% = TTWind_Device, PCI\VEN_1E52&DEV_B140
+; For tt-smi only: telemetry and reset (wormhole.c).
+%TTWind.Wormhole.DeviceDesc%  = TTWind_Wormhole, PCI\VEN_1E52&DEV_401E
 
 [TTWind_Device.NT]
 CopyFiles = TTWind_CopyFiles
@@ -65,6 +67,17 @@ HKR,"DMA Management","RemappingSupported",0x00010001,1
 [TTWind_Device.NT.Services]
 AddService = ttwind, %SPSVCINST_ASSOCSERVICE%, TTWind_Service_Inst
 
+; A Wormhole card never reaches the memory of the PC, so nothing is said
+; about remapping.
+[TTWind_Wormhole.NT]
+CopyFiles = TTWind_CopyFiles
+
+[TTWind_Wormhole.NT.HW]
+AddReg = TTWind_Security
+
+[TTWind_Wormhole.NT.Services]
+AddService = ttwind, %SPSVCINST_ASSOCSERVICE%, TTWind_Service_Inst
+
 [TTWind_Service_Inst]
 DisplayName   = %TTWind.SvcDesc%
 ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
@@ -75,6 +88,9 @@ ServiceBinary = %13%\ttwind.sys
 ; --- KMDF framework binding -------------------------------------------
 
 [TTWind_Device.NT.Wdf]
+KmdfService = ttwind, TTWind_wdfsect
+
+[TTWind_Wormhole.NT.Wdf]
 KmdfService = ttwind, TTWind_wdfsect
 
 [TTWind_wdfsect]
@@ -94,4 +110,5 @@ TTWind.P300A.DeviceDesc      = "Tenstorrent Blackhole p300a"
 TTWind.P300B.DeviceDesc      = "Tenstorrent Blackhole p300b"
 TTWind.P300C.DeviceDesc      = "Tenstorrent Blackhole p300c"
 TTWind.Blackhole.DeviceDesc  = "Tenstorrent Blackhole"
+TTWind.Wormhole.DeviceDesc   = "Tenstorrent Wormhole"
 TTWind.SvcDesc               = "Tenstorrent tt-wind driver"

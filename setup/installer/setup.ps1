@@ -50,6 +50,10 @@ function Say([string]$English, [string]$Korean) {
 function Get-Card {
     Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'PCI\VEN_1E52&DEV_B140*' }
 }
+# Only tt-smi knows these.
+function Get-Wormhole {
+    Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'PCI\VEN_1E52&DEV_401E*' }
+}
 function Test-SigningOn {
     (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -match 'TESTSIGNING'
 }
@@ -259,8 +263,8 @@ try {
         Register-Program
 
         Show-Progress 1
-        if (-not (Get-Card)) {
-            throw (Say 'No Blackhole card found (VEN_1E52, DEV_B140).' 'Blackhole 카드(VEN_1E52, DEV_B140)가 보이지 않습니다.')
+        if (-not (Get-Card) -and -not (Get-Wormhole)) {
+            throw (Say 'No Tenstorrent card found (VEN_1E52, DEV_B140 or DEV_401E).' 'Tenstorrent 카드(VEN_1E52, DEV_B140 또는 DEV_401E)가 보이지 않습니다.')
         }
         if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled -eq 1) {
             throw (Say 'Secure Boot is on, and Windows then refuses test-signed drivers. Turn it off in the BIOS first.' `
@@ -296,12 +300,20 @@ try {
         }
         Add-TaskManagerView
         Show-Progress 3
-        $cards = @(Get-Card)
+        $blackhole = @(Get-Card)
+        $cards = $blackhole + @(Get-Wormhole)
         $cards | Format-List FriendlyName, Status, Problem, InstanceId | Out-Host
         $working = @($cards | Where-Object Status -eq 'OK')
         if ($cards -and $working.Count -eq $cards.Count) {
-            $codes = @(Show-Info)
-            foreach ($n in 1..$cards.Count) { $codes += (Show-Info "card=$n", 'arcstatus'), (Show-Info "card=$n", 'sysmem') }
+            $codes = @()
+            if ($blackhole) {
+                $codes += Show-Info
+                foreach ($n in 1..$blackhole.Count) { $codes += (Show-Info "card=$n", 'arcstatus'), (Show-Info "card=$n", 'sysmem') }
+            }
+            if ($cards.Count -gt $blackhole.Count) {
+                Write-Warning (Say 'For a Wormhole card there is only tt-smi. It was written from the documents and never tried on a real card.' `
+                                   'Wormhole 카드에는 tt-smi만 쓸 수 있습니다. 문서를 보고 만들었고 실제 카드에서 시험하지 못했습니다.')
+            }
             if ($codes | Where-Object { $_ -ne 0 }) {
                 if ($script:exitCode -eq 0) { $script:exitCode = 2 }
                 Write-Warning (Say 'The driver loaded, but the card did not answer as expected. See the exit codes above.' `

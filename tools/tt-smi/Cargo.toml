@@ -1,8 +1,8 @@
 [package]
 name = "tt-smi"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-description = "Status of Tenstorrent Blackhole cards on Windows, for the tt-wind driver"
+description = "Status of Tenstorrent cards on Windows, for the tt-wind driver"
 license = "Apache-2.0"
 repository = "https://github.com/SoakLab/tt-wind"
 publish = false

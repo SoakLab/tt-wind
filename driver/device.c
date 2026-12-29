@@ -58,7 +58,7 @@ TtWindMemoryDescriptorLength(
  * the parent bus driver's BUS_INTERFACE_STANDARD, and the B/D/F location
  * from the PnP device properties.
  */
-static NTSTATUS
+NTSTATUS
 TtWindReadPciIdentity(
     _In_ WDFDEVICE Device,
     _Inout_ PTTWIND_DEVICE_CONTEXT Ctx
@@ -151,6 +151,60 @@ TtWindReadPciIdentity(
 }
 
 /*
+ * TtWindRecordBars - walk the resources and record every memory descriptor
+ * under its PCI BAR number. The raw list holds the bus addresses, which are
+ * what the BAR registers contain; the translated list, entry for entry the
+ * same, holds the addresses the CPU uses. Interrupt and other resource types
+ * are skipped.
+ */
+VOID
+TtWindRecordBars(
+    _Inout_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated
+    )
+{
+    ULONG count;
+    ULONG i;
+
+    Ctx->BarCount = 0;
+    RtlZeroMemory(Ctx->Bars, sizeof(Ctx->Bars));
+
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+    for (i = 0; i < count; i++) {
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *desc =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw =
+            WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+        UINT32 bar;
+
+        if (desc == NULL || raw == NULL ||
+            (desc->Type != CmResourceTypeMemory &&
+             desc->Type != CmResourceTypeMemoryLarge)) {
+            continue;
+        }
+
+        bar = TtWindPciBarNumber(Ctx, (UINT64)raw->u.Memory.Start.QuadPart);
+        if (bar >= TTWIND_MAX_BARS || Ctx->Bars[bar].Size != 0) {
+            KdPrint(("ttwind: memory resource at 0x%I64X belongs to no "
+                     "BAR; ignored\n",
+                     (UINT64)raw->u.Memory.Start.QuadPart));
+            continue;
+        }
+
+        Ctx->Bars[bar].Phys = desc->u.Memory.Start;
+        Ctx->Bars[bar].Size = TtWindMemoryDescriptorLength(desc);
+
+        KdPrint(("ttwind: BAR%u phys 0x%I64X size 0x%I64X\n",
+                 bar,
+                 (UINT64)Ctx->Bars[bar].Phys.QuadPart,
+                 Ctx->Bars[bar].Size));
+
+        Ctx->BarCount++;
+    }
+}
+
+/*
  * TtWindEvtDevicePrepareHardware - record the translated memory
  * resources (the PCIe BARs), read the PCI identity, map the driver's own
  * register blocks and allocate the sysmem buffer.
@@ -163,8 +217,6 @@ TtWindEvtDevicePrepareHardware(
     )
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-    ULONG count;
-    ULONG i;
     NTSTATUS status;
 
     PAGED_CODE();
@@ -174,12 +226,17 @@ TtWindEvtDevicePrepareHardware(
      * or a hung chip left behind before the device was stopped.
      */
     ctx->NeedsHwInit = FALSE;
+    ctx->ResetByOthers = FALSE;
     ctx->FirmwarePending = FALSE;
     ctx->PcieTileX = 0;
 
     status = TtWindReadPciIdentity(Device, ctx);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+    if (ctx->DeviceId != TTWIND_BLACKHOLE_DEVICE_ID) {
+        /* Another card has other things at the addresses used below. */
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     /*
@@ -197,48 +254,7 @@ TtWindEvtDevicePrepareHardware(
              ctx->SubsystemVendorId, ctx->SubsystemId,
              ctx->PciDomain, ctx->Bus, ctx->Device, ctx->Function));
 
-    /*
-     * Walk the resources and record every memory descriptor under its
-     * PCI BAR number. The raw list holds the bus addresses, which are
-     * what the BAR registers contain; the translated list, entry for
-     * entry the same, holds the addresses the CPU uses. Interrupt and
-     * other resource types are skipped.
-     */
-    ctx->BarCount = 0;
-    RtlZeroMemory(ctx->Bars, sizeof(ctx->Bars));
-
-    count = WdfCmResourceListGetCount(ResourcesTranslated);
-    for (i = 0; i < count; i++) {
-        const CM_PARTIAL_RESOURCE_DESCRIPTOR *desc =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        const CM_PARTIAL_RESOURCE_DESCRIPTOR *raw =
-            WdfCmResourceListGetDescriptor(ResourcesRaw, i);
-        UINT32 bar;
-
-        if (desc == NULL || raw == NULL ||
-            (desc->Type != CmResourceTypeMemory &&
-             desc->Type != CmResourceTypeMemoryLarge)) {
-            continue;
-        }
-
-        bar = TtWindPciBarNumber(ctx, (UINT64)raw->u.Memory.Start.QuadPart);
-        if (bar >= TTWIND_MAX_BARS || ctx->Bars[bar].Size != 0) {
-            KdPrint(("ttwind: memory resource at 0x%I64X belongs to no "
-                     "BAR; ignored\n",
-                     (UINT64)raw->u.Memory.Start.QuadPart));
-            continue;
-        }
-
-        ctx->Bars[bar].Phys = desc->u.Memory.Start;
-        ctx->Bars[bar].Size = TtWindMemoryDescriptorLength(desc);
-
-        KdPrint(("ttwind: BAR%u phys 0x%I64X size 0x%I64X\n",
-                 bar,
-                 (UINT64)ctx->Bars[bar].Phys.QuadPart,
-                 ctx->Bars[bar].Size));
-
-        ctx->BarCount++;
-    }
+    TtWindRecordBars(ctx, ResourcesRaw, ResourcesTranslated);
 
     /*
      * Map the Blackhole TLB configuration registers (a 4 KiB block high

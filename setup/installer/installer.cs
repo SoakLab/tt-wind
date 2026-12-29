@@ -133,11 +133,17 @@ sealed class Setup
         var buffer = new char[length];
         if (CM_Get_Device_ID_ListW("PCI", buffer, length, 0x101) != 0) return null;
         var boards = new string(buffer).Split('\0')
-            .Where(x => x.StartsWith(@"PCI\VEN_1E52&DEV_B140", StringComparison.OrdinalIgnoreCase))
-            .Select(x => Regex.Match(x, "SUBSYS_(....)", RegexOptions.IgnoreCase).Groups[1].Value)
-            .GroupBy(x => x == "0040" ? " p150a" : x == "0041" ? " p150b" : x == "0043" ? " p100a" : "")
-            .Select(x => "Blackhole" + x.Key + (x.Count() > 1 ? " \u00d7 " + x.Count() : ""));
+            .Select(x => Regex.Match(x, @"^PCI\\VEN_1E52&DEV_(B140|401E)&SUBSYS_(....)", RegexOptions.IgnoreCase))
+            .Where(x => x.Success)
+            .GroupBy(x => Board(x.Groups[1].Value.ToUpperInvariant() == "B140", x.Groups[2].Value))
+            .Select(x => x.Key + (x.Count() > 1 ? " \u00d7 " + x.Count() : ""));
         return boards.Any() ? string.Join(", ", boards) : null;
+    }
+
+    static string Board(bool blackhole, string subsystem)
+    {
+        if (!blackhole) return "Wormhole";
+        return "Blackhole" + (subsystem == "0040" ? " p150a" : subsystem == "0041" ? " p150b" : subsystem == "0043" ? " p100a" : "");
     }
 
     static bool TestSigning()

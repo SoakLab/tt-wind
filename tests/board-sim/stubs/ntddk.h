@@ -477,7 +477,9 @@ NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *Config,
 
 /* --- KMDF: use --------------------------------------------------------------- */
 
-enum { DevicePropertyBusNumber, DevicePropertyAddress };
+enum { DevicePropertyBusNumber, DevicePropertyAddress, DevicePropertyHardwareID };
+NTSTATUS WdfFdoInitQueryProperty(PWDFDEVICE_INIT Init, int Property, ULONG Length,
+                                 PVOID Buffer, PULONG ResultLength);
 
 VOID WdfWaitLockAcquire(WDFWAITLOCK Lock, PLONGLONG Timeout);
 VOID WdfWaitLockRelease(WDFWAITLOCK Lock);

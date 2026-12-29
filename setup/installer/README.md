@@ -1,7 +1,8 @@
 # Tenstorrent driver for Windows (tt-wind)
 
 An unofficial community driver for the Blackhole cards p100a, p150 and p300.
-Not made or supported by Tenstorrent.
+Not made or supported by Tenstorrent. Wormhole cards and Galaxy servers get tt-smi
+only, which nobody has tried on one yet.
 
 ## Programs
 

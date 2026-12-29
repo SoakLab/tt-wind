@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::driver::Reading;
+use crate::driver::{Chip, Reading};
 use crate::host::{Host, Process};
 use crate::status::{self, Channel, Check, Level, Status};
 use crate::tags;
@@ -80,7 +80,7 @@ pub fn card(answer: &Answer) -> Value {
             "fw_bundle_version": or_na(firmware.bundle.clone()),
             "tt_flash_version": or_na(firmware.flash_tool.clone()),
             "cm_fw": or_na(firmware.manager.clone()),
-            "cm_fw_date": "N/A", // Blackhole firmware has none
+            "cm_fw_date": or_na(firmware.manager_date.clone()), // Blackhole firmware has none
             "eth_fw": or_na(firmware.ethernet.clone()),
             "dm_bl_fw": or_na(firmware.board_boot.clone()),
             "dm_app_fw": or_na(firmware.board.clone()),
@@ -99,9 +99,13 @@ pub fn card(answer: &Answer) -> Value {
             "board_power_limit": or_zero(limits.board_watts > 0, format!("{:3}", limits.board_watts)),
         },
         "tt_wind": {
+            "chip": match reading.chip {
+                Chip::Blackhole => "Blackhole",
+                Chip::Wormhole => "Wormhole",
+            },
             "at_rest": reading.at_rest,
-            "load_percent": f64::from(reading.usage.busy_per_mille) / 10.0,
-            "memory_used_bytes": reading.usage.memory_used,
+            "load_percent": reading.usage.map(|usage| f64::from(usage.busy_per_mille) / 10.0),
+            "memory_used_bytes": reading.usage.map(|usage| usage.memory_used),
             "memory_bytes": status.memory_bytes,
             "max_pcie_speed": reading.link.max_speed,
             "max_pcie_width": reading.link.max_width,

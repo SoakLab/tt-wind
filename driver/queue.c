@@ -102,7 +102,7 @@ TtWindEvtIoInCallerContext(
  * rejected rather than truncated so the wire format can only evolve by
  * versioned extension.
  */
-static NTSTATUS
+NTSTATUS
 TtWindGetDeviceInfo(
     _In_ WDFDEVICE Device,
     _In_ WDFREQUEST Request,
@@ -180,7 +180,7 @@ TtWindIoctlNeedsNoHardware(
 }
 
 /* What a handle that only watches may ask for (TTWIND_MONITOR_SUFFIX). */
-static BOOLEAN
+BOOLEAN
 TtWindIoctlOnlyWatches(
     _In_ ULONG IoControlCode
     )

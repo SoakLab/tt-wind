@@ -6,6 +6,8 @@ and p150 boards. A community project, not made or supported by Tenstorrent.
 
 > **Status: works on a p150a, on one PC so far** (Windows 11, 2026-12-26). This version has not run on a p100, p150b
 > or p300; the p100a and the p300 were only simulated. See [what has been tested](#what-has-been-tested).
+>
+> Wormhole cards and Galaxy servers get `tt-smi` only, and nobody has tried it on one ([more](#wormhole-cards-and-galaxy-servers)).
 
 **[Download the setup program](../../releases)** · [Install](#install) · [한국어](README.ko.md)
 
@@ -59,6 +61,7 @@ PC with Windows 11. Rows with a * were last tested with 100.4.8.0. [docs/results
 | Card monitor, Task Manager (NPU), `tt-smi` | real card | work |
 | A card that has stopped answering | real card, only reported as hung | programs end, the PC goes on, a reset brings the card back |
 | p100a, p300, several cards | made-up cards only | not known on real ones |
+| `tt-smi` with Wormhole cards and Galaxy servers | made-up cards only | not known on real ones |
 | p150b, Windows 10, hibernation, hours of sleep, a Gen5 x16 slot, language models that write text | nothing | not tried |
 
 What does not work: some tools and a few examples of tt-metal that exist for Linux only, and what is listed
@@ -160,6 +163,20 @@ without the driver, and `Uninstall.exe` removes it. Or switch the PC off, take t
 - With several cards, the monitor has a numbered field for each, `tt-smi` shows them together, `ttwind-info card=2 status`
   asks the second one, and the setup program checks them all.
 - `ttwind-info arcmsg` passes any message on to the firmware, except a reset. Send only those whose meaning you know.
+
+## Wormhole cards and Galaxy servers
+
+No program that calculates runs on a Wormhole card with this driver. There is only `tt-smi`: temperatures, clock, power, memory,
+firmware, and restarts. The card's firmware has to be 18.4 or newer. Of an n300 only the chip on the PCIe slot is seen; the other one
+hangs on it by Ethernet.
+
+On a Galaxy server `tt-smi` also says which card is on which tray (`-glx_list_tray_to_device`) and restarts all 32 cards through the
+server's board controller (`-glx_reset`, `-glx_reset_auto`).
+
+All of this was written from Tenstorrent's documents and tried on made-up cards only, for want of real ones. So `tt-smi` restarts
+such a card only if `--untried` is added. If you have one, a word in the
+[issues](https://github.com/SoakLab/tt-wind/issues) about what works would help. [tools/tt-smi](tools/tt-smi/README.md) has the
+details.
 
 ## Memory of a program for the card
 
@@ -295,4 +312,4 @@ and nobody is liable for damage from using it (sections 7 and 8).
 - `tools/tt-smi` is written anew, but follows the commands, the JSON and the rules for reading the telemetry of Tenstorrent's
   [tt-smi](https://github.com/tenstorrent/tt-smi) (Apache-2.0), which releases up to 100.4.8.0 contain. The licences of the
   libraries in it are in `tt-smi\THIRD-PARTY.txt`.
-- Tenstorrent and Blackhole are names of Tenstorrent, used here only to say which cards this driver is for.
+- Tenstorrent, Blackhole, Wormhole and Galaxy are names of Tenstorrent, used here only to say which cards this driver is for.

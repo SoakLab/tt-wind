@@ -5,6 +5,7 @@
  * Changed in the p150 fork, 2026-12-26: Bars[] is indexed by PCI BAR
  * number, the driver waits for the firmware after power-on, and
  * CONFIGURE_TLB has a direct path around the queue.
+ * 2026-12-29: Wormhole cards (wormhole.c).
  */
 
 #pragma once
@@ -16,6 +17,10 @@
 #include "ttwind_ioctl.h"
 
 #define TTWIND_POOL_TAG 'dnWT' /* "TWnd" in the pool viewer */
+
+/* PCI device IDs (tt-umd, pci_ids.h). */
+#define TTWIND_BLACKHOLE_DEVICE_ID 0xB140u
+#define TTWIND_WORMHOLE_DEVICE_ID  0x401Eu
 
 /*
  * How much PCI config space RESET_DEVICE saves and POST_RESET restores
@@ -419,8 +424,12 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
      * Synchronization: written and read under ArcLock. Whoever changes
      * NeedsHwInit, FirmwarePending or Stopping calls
      * TtWindUpdateTlbGate before letting go of the lock.
+     *
+     * ResetByOthers belongs to it: the armed reset does not come from this
+     * driver (TTWIND_RESET_BY_OTHERS), so it can be called off.
      */
     BOOLEAN NeedsHwInit;
+    BOOLEAN ResetByOthers;
 
     /*
      * CardFailed - TRUE from the moment the card has stopped answering
@@ -506,6 +515,16 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     BOOLEAN BusIfValid;
 
     /*
+     * A Wormhole card (wormhole.c): the ARC's memory and its reset unit,
+     * mapped at PrepareHardware, unmapped at ReleaseHardware and used under
+     * ArcLock. Such a card uses the locks, the identity, the BARs, the saved
+     * config space and the state of a reset above, and nothing else of this
+     * structure. Both are NULL for a Blackhole card.
+     */
+    PUCHAR WormholeCsm;
+    PUCHAR WormholeReset;
+
+    /*
      * Shared mapping/TLB state, guarded by StateLock (all users run at
      * PASSIVE_LEVEL: sequential-queue ioctl handlers, the direct path of
      * CONFIGURE_TLB, file cleanup, D0Exit, and ReleaseHardware).
@@ -577,8 +596,19 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD TtWindEvtDeviceAdd;
 EVT_WDF_DEVICE_FILE_CREATE TtWindEvtDeviceFileCreate;
 EVT_WDF_FILE_CLOSE TtWindEvtFileClose;
+VOID TtWindDescribeHandle(_In_ WDFFILEOBJECT FileObject,
+                          _In_ WDFREQUEST Request);
+
+/* wormhole.c */
+BOOLEAN TtWindIsWormhole(_In_ PWDFDEVICE_INIT DeviceInit);
+NTSTATUS TtWindWormholeDeviceAdd(_In_ PWDFDEVICE_INIT DeviceInit);
 
 /* device.c */
+NTSTATUS TtWindReadPciIdentity(_In_ WDFDEVICE Device,
+                               _Inout_ PTTWIND_DEVICE_CONTEXT Ctx);
+VOID TtWindRecordBars(_Inout_ PTTWIND_DEVICE_CONTEXT Ctx,
+                      _In_ WDFCMRESLIST ResourcesRaw,
+                      _In_ WDFCMRESLIST ResourcesTranslated);
 EVT_WDF_DEVICE_PREPARE_HARDWARE TtWindEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE TtWindEvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY TtWindEvtDeviceD0Entry;
@@ -601,6 +631,9 @@ NTSTATUS TtWindIoctlLinkStatus(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
 
 /* queue.c */
 NTSTATUS TtWindQueueInitialize(_In_ WDFDEVICE Device);
+NTSTATUS TtWindGetDeviceInfo(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
+                             _Out_ size_t *BytesWritten);
+BOOLEAN TtWindIoctlOnlyWatches(_In_ ULONG IoControlCode);
 EVT_WDF_IO_IN_CALLER_CONTEXT TtWindEvtIoInCallerContext;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL TtWindEvtIoDeviceControl;
 
@@ -672,6 +705,8 @@ NTSTATUS TtWindIoctlTelemetryList(_In_ WDFDEVICE Device,
                                   _Out_ size_t *BytesWritten);
 NTSTATUS TtWindIoctlTraffic(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                             _Out_ size_t *BytesWritten);
+VOID TtWindListProcesses(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
+                         _Inout_ TTWIND_TELEMETRY_OUT *Out);
 VOID TtWindArcExpectFirmware(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 VOID TtWindCardFailed(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 VOID TtWindCheckCard(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ ULONG Looks);
@@ -690,6 +725,10 @@ NTSTATUS TtWindIoctlArcStatus(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
 /* reset.c */
 NTSTATUS TtWindIoctlResetDevice(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request);
 NTSTATUS TtWindIoctlPostReset(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request);
+NTSTATUS TtWindResetFence(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
+                          _In_opt_ WDFFILEOBJECT FileObject);
+NTSTATUS TtWindResetReturn(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
+                           _In_ BOOLEAN Cancel);
 
 /* sysmem.c */
 VOID TtWindSysmemAllocate(_In_ WDFDEVICE Device);

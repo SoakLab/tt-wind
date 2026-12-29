@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `tt-smi -r`: chooses the cards and restarts them one after the other, as `ttwind-info reset` does it.
+//! `galaxy.rs` restarts all cards of a Galaxy at once.
 
 use std::io;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_BUSY, ERROR_NOT_SUPPORTED};
 
-use crate::driver::{self, Card};
-use crate::host;
+use crate::driver::{self, Card, Chip, Place};
+use crate::{galaxy, host};
 
 /// Restarts the chosen cards. False when one of them did not come back or was refused.
-pub fn reset(cards: &[Card], targets: &[String]) -> Result<bool, String> {
+pub fn reset(cards: &[Card], targets: &[String], untried: bool) -> Result<bool, String> {
+    let places: Vec<Option<Place>> = cards.iter().map(|card| card.watch().and_then(|card| card.place()).ok()).collect();
     let bus_ids: Vec<String> =
-        cards.iter().map(|card| card.watch().and_then(|card| card.bus_id()).unwrap_or_else(|_| "unknown".into())).collect();
+        places.iter().map(|place| place.as_ref().map_or("unknown".into(), |place| place.bus_id.clone())).collect();
+    let chosen = choose(targets, &bus_ids)?;
+    let new = chosen.iter().find_map(|number| never_tried(cards[*number].chip, places[*number].as_ref()?.board));
+    if let Some(what) = new.filter(|_| !untried) {
+        return Err(self::untried(what));
+    }
     let mut all_done = true;
-    for number in choose(targets, &bus_ids)? {
+    for number in chosen {
         println!("Card {number} ({}): restarting, this can take a minute ...", bus_ids[number]);
         let result = cards[number].open().and_then(|card| restart(|| card.start(), || card.finish(), std::thread::sleep));
         match result {
@@ -26,6 +33,22 @@ pub fn reset(cards: &[Card], targets: &[String]) -> Result<bool, String> {
         }
     }
     Ok(all_done)
+}
+
+/// The kinds of card whose restart was only written, for want of such a card.
+pub fn never_tried(chip: Chip, board: u16) -> Option<&'static str> {
+    match chip {
+        _ if galaxy::is_galaxy(board) => Some("a single card of a Galaxy"),
+        Chip::Wormhole => Some("a Wormhole card"),
+        Chip::Blackhole => None,
+    }
+}
+
+pub fn untried(what: &str) -> String {
+    format!(
+        "Nothing was restarted. The restart of {what} was written from Tenstorrent's documents and never tried on a real \
+         one. To do it anyway, save your work, because a mistake can stop the PC, and add --untried."
+    )
 }
 
 /// The numbers of the cards that are meant. A target is a number, a bus ID or "all"; no target means all.
@@ -66,7 +89,7 @@ fn restart(start: impl Fn() -> io::Result<()>, finish: impl Fn() -> io::Result<(
     })
 }
 
-fn why(error: &io::Error, card: &Card) -> String {
+pub fn why(error: &io::Error, card: &Card) -> String {
     match error.raw_os_error().unwrap_or(0) as u32 {
         ERROR_BUSY => {
             let users = card.watch().and_then(|card| card.read()).map(|reading| reading.processes).unwrap_or_default();
@@ -81,7 +104,9 @@ fn why(error: &io::Error, card: &Card) -> String {
                 .collect();
             format!("not restarted, because a program is using it. Close it and try again.{}", users.concat())
         }
-        ERROR_NOT_SUPPORTED => "not restarted. The two chips of a p300 can only be restarted with the PC.".to_string(),
+        ERROR_NOT_SUPPORTED if card.chip == Chip::Blackhole => {
+            "not restarted. The two chips of a p300 can only be restarted with the PC.".to_string()
+        }
         _ => driver::explain(error),
     }
 }
@@ -107,6 +132,14 @@ mod tests {
         for wrong in ["3", "-1", "0000:03:00.0", "p150a"] {
             assert!(chosen(&["0", wrong]).unwrap_err().contains("1 (0000:0a:00.0)"));
         }
+    }
+
+    #[test]
+    fn says_what_was_never_tried() {
+        assert_eq!(never_tried(Chip::Blackhole, 0x40), None);
+        assert!(never_tried(Chip::Wormhole, 0x18).is_some());
+        assert!(never_tried(Chip::Blackhole, 0x47).unwrap().contains("Galaxy"));
+        assert!(untried("a Wormhole card").contains("--untried"));
     }
 
     #[test]

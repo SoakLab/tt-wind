@@ -73,11 +73,11 @@
            that earlier builds stamped with the default time-derived
            version (hh.mm.ss.ms, at most 23.x) on a same-date compare;
            minor tracks the milestone. -->
-      <TimeStamp>100.4.10.1</TimeStamp>
+      <TimeStamp>100.4.11.0</TimeStamp>
       <!-- Pin the DriverVer date to UTC: this machine's local date runs
            ahead of UTC in the evening, and inf2cat (which compares in
            UTC) rejects a locally-stamped "tomorrow" as postdated. -->
-      <DateStamp>12/26/2026</DateStamp>
+      <DateStamp>12/29/2026</DateStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -91,6 +91,7 @@
     <ClCompile Include="arc.c" />
     <ClCompile Include="reset.c" />
     <ClCompile Include="sysmem.c" />
+    <ClCompile Include="wormhole.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ttwind.h" />

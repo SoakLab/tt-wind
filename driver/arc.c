@@ -1187,6 +1187,32 @@ TtWindTelemetryTable(
            *Count <= TTWIND_TELEMETRY_MAX_ENTRIES;
 }
 
+/* The programs that have the card open, each once. Caller holds ArcLock. */
+VOID
+TtWindListProcesses(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _Inout_ TTWIND_TELEMETRY_OUT *Out
+    )
+{
+    PLIST_ENTRY link;
+    UINT32 i;
+
+    for (link = Ctx->OpenHandles.Flink; link != &Ctx->OpenHandles;
+         link = link->Flink) {
+        const TTWIND_FILE_CONTEXT *file =
+            CONTAINING_RECORD(link, TTWIND_FILE_CONTEXT, OpenEntry);
+
+        for (i = 0; i < Out->ProcessCount; i++) {
+            if (Out->ProcessIds[i] == file->ProcessId) {
+                break;
+            }
+        }
+        if (i == Out->ProcessCount && i < TTWIND_TELEMETRY_PROCESSES) {
+            Out->ProcessIds[Out->ProcessCount++] = file->ProcessId;
+        }
+    }
+}
+
 /*
  * Handler for IOCTL_TTWIND_TELEMETRY. Reads only, and only the memory of
  * the ARC processor, which has power and its clock while the card is at
@@ -1201,7 +1227,6 @@ TtWindIoctlTelemetry(
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
     TTWIND_TELEMETRY_OUT *out;
-    PLIST_ENTRY link;
     UINT32 tags, data, count, entry, tag, i;
     NTSTATUS status;
 
@@ -1243,21 +1268,7 @@ TtWindIoctlTelemetry(
         out->Flags |= TTWIND_TELEMETRY_AT_REST;
     }
 
-    for (link = ctx->OpenHandles.Flink; link != &ctx->OpenHandles;
-         link = link->Flink) {
-        const TTWIND_FILE_CONTEXT *file =
-            CONTAINING_RECORD(link, TTWIND_FILE_CONTEXT, OpenEntry);
-
-        for (i = 0; i < out->ProcessCount; i++) {
-            if (out->ProcessIds[i] == file->ProcessId) {
-                break;
-            }
-        }
-        if (i == out->ProcessCount && i < TTWIND_TELEMETRY_PROCESSES) {
-            out->ProcessIds[out->ProcessCount++] = file->ProcessId;
-        }
-    }
-
+    TtWindListProcesses(ctx, out);
     WdfWaitLockRelease(ctx->ArcLock);
 
     if (NT_SUCCESS(status)) {

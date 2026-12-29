@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! tt-smi for Windows: the status of Tenstorrent Blackhole cards with the tt-wind driver.
+//! tt-smi for Windows: the status of Tenstorrent cards with the tt-wind driver.
 //! Works like Tenstorrent's tt-smi, but is written anew and talks to the driver directly.
 
 mod driver;
+mod galaxy;
 mod host;
 mod reset;
 mod screen;
@@ -14,11 +15,11 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use driver::Card;
+use driver::{Card, Chip};
 use status::Status;
 
 const HELP: &str = "\
-Shows Tenstorrent Blackhole cards that run with the tt-wind driver.
+Shows Tenstorrent Blackhole and Wormhole cards that run with the tt-wind driver.
 
 usage: tt-smi                     live view of all cards; h shows its keys
        tt-smi -c                  the same without the column about this PC
@@ -26,11 +27,17 @@ usage: tt-smi                     live view of all cards; h shows its keys
        tt-smi -s                  print everything about all cards as JSON
        tt-smi -f [file]           save that to a file, without a name in tt_smi_logs
        tt-smi -r [cards]          restart the cards, unless a program uses them
+       tt-smi -glx_reset          restart all cards of a Galaxy server at once
+       tt-smi -glx_reset_auto     the same, up to three times if a card does not come back
+       tt-smi -glx_list_tray_to_device   which card of a Galaxy is on which tray
        tt-smi -v                  version
 
 Cards have the numbers that tt-metal uses, from 0. To choose some for -r, give numbers or
 bus IDs: tt-smi -r 0,2 or tt-smi -r 0000:02:00.0. ttwind-info counts the cards from 1.
-Only -r changes something. Everything else leaves a card at rest as it is.";
+Only the restarts change something. Everything else leaves a card at rest as it is.
+
+Wormhole cards and Galaxy servers were never tried, only the p150a was. To restart
+one of them, add --untried.";
 
 #[derive(Debug, PartialEq)]
 enum Action {
@@ -40,11 +47,14 @@ enum Action {
     Save(Option<PathBuf>),
     PrintAndSave(Option<PathBuf>),
     Reset(Vec<String>),
+    ResetGalaxy { tries: u32 },
+    Trays,
     Help,
     Version,
 }
 
-fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
+/// The action, and whether `--untried` was there.
+fn parse(args: impl IntoIterator<Item = String>) -> Result<(Action, bool), String> {
     // --name=value is the same as --name value
     let split = |arg: String| match arg.split_once('=') {
         Some((name, value)) if name.starts_with("--") => vec![name.to_string(), value.to_string()],
@@ -53,10 +63,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
     let mut args = args.into_iter().flat_map(split).peekable();
     let mut action = None;
     let mut sidebar = true;
+    let mut untried = false;
     while let Some(arg) = args.next() {
         let next = match arg.as_str() {
-            "-h" | "--help" => return Ok(Action::Help),
-            "-v" | "--version" => return Ok(Action::Version),
+            "-h" | "--help" => return Ok((Action::Help, false)),
+            "-v" | "--version" => return Ok((Action::Version, false)),
             "-ls" | "--list" => Action::List,
             "-s" | "--snapshot" => Action::Print,
             "-f" | "--filename" => match args.next_if(|next| next == "-" || !next.starts_with('-')) {
@@ -64,6 +75,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
                 name => Action::Save(name.map(PathBuf::from)),
             },
             "-r" | "--reset" => Action::Reset(std::iter::from_fn(|| args.next_if(|next| !next.starts_with('-'))).collect()),
+            "-glx_reset" | "--galaxy_6u_trays_reset" => Action::ResetGalaxy { tries: 1 },
+            "-glx_reset_auto" | "--galaxy_6u_trays_reset_auto" => Action::ResetGalaxy { tries: 3 },
+            "-glx_list_tray_to_device" | "--galaxy_6u_list_tray_to_device" => Action::Trays,
+            "--untried" => {
+                untried = true;
+                continue;
+            }
             "-c" | "--compact" => {
                 sidebar = false;
                 continue;
@@ -72,9 +90,6 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
             // this program never uses the network, the driver itself waits for a card after a reset, there are no
             // cards behind other cards, and neither luwen nor tt-umd is needed to read one.
             "--offline" | "--snapshot_no_tty" | "--no_reinit" | "--eth_train_skip" | "-l" | "--local" | "--use_luwen" => continue,
-            _ if arg.starts_with("-glx") || arg.starts_with("--galaxy") => {
-                return Err(format!("{arg}: Galaxy systems do not work with Windows."));
-            }
             _ => return Err(format!("Unknown option {arg}. tt-smi -h lists all.")),
         };
         action = Some(match (action, next) {
@@ -82,10 +97,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
             (Some(earlier), next) if earlier == next => next,
             // Tenstorrent's tt-smi accepts both and then writes no file. Whoever names one wants it.
             (Some(Action::Print), Action::Save(file)) | (Some(Action::Save(file)), Action::Print) => Action::PrintAndSave(file),
-            _ => return Err("Only one of -ls, -s, -f and -r at a time.".to_string()),
+            _ => return Err("Only one of -ls, -s, -f, -r and -glx_... at a time.".to_string()),
         });
     }
-    Ok(action.unwrap_or(Action::Screen { sidebar }))
+    let action = action.unwrap_or(Action::Screen { sidebar });
+    if untried && !matches!(action, Action::Reset(_) | Action::ResetGalaxy { .. }) {
+        return Err("--untried belongs to -r and -glx_reset.".to_string());
+    }
+    Ok((action, untried))
 }
 
 fn main() -> ExitCode {
@@ -96,7 +115,7 @@ fn main() -> ExitCode {
     })
 }
 
-fn run(action: Action) -> Result<ExitCode, String> {
+fn run((action, untried): (Action, bool)) -> Result<ExitCode, String> {
     match action {
         Action::Help => print(HELP)?,
         Action::Version => print(env!("CARGO_PKG_VERSION"))?,
@@ -105,15 +124,20 @@ fn run(action: Action) -> Result<ExitCode, String> {
             if cards.is_empty() {
                 return Err("No card with the tt-wind driver found. Device Manager shows it under \"Neural processors\".".into());
             }
-            return run_with(action, cards);
+            return run_with(action, untried, cards);
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_with(action: Action, cards: Vec<Card>) -> Result<ExitCode, String> {
+fn run_with(action: Action, untried: bool, cards: Vec<Card>) -> Result<ExitCode, String> {
     let all_well = match &action {
-        Action::Reset(targets) => reset::reset(&cards, targets)?,
+        Action::Reset(targets) => reset::reset(&cards, targets, untried)?,
+        Action::ResetGalaxy { tries } => galaxy::reset(&cards, *tries, untried)?,
+        Action::Trays => {
+            print(&galaxy::trays(&cards)?)?;
+            true
+        }
         Action::List => {
             let answers = read(&cards);
             print(&list(&answers))?;
@@ -165,7 +189,8 @@ fn print(text: &str) -> Result<(), String> {
 fn read(cards: &[Card]) -> Vec<snapshot::Answer> {
     let one = |card: &Card| {
         let watcher = card.watch().map_err(|error| ("N/A".to_string(), driver::explain(&error)))?;
-        watcher.read().map_err(|error| (watcher.bus_id().unwrap_or_else(|_| "N/A".into()), driver::explain(&error)))
+        let bus_id = || watcher.place().map_or("N/A".into(), |place| place.bus_id);
+        watcher.read().map_err(|error| (bus_id(), driver::explain(&error)))
     };
     cards.iter().map(one).collect()
 }
@@ -189,7 +214,11 @@ fn list(answers: &[snapshot::Answer]) -> String {
                 let status = Status::of(reading);
                 let id = status.board_id.map_or("N/A".into(), |id| format!("{id:016x}"));
                 let slot = format!("Gen{} x{}", reading.link.speed, reading.link.width);
-                let restart = if status.board_type.starts_with("p300") { "no" } else { "yes" };
+                let restart = match status.board_type {
+                    board if board.starts_with("p300") => "no",
+                    board if board.contains("galaxy") || reading.chip == Chip::Wormhole => "--untried",
+                    _ => "yes",
+                };
                 format!("{number:<4} {:<13} {:<14} {id:<17} {slot:<9} {restart}", reading.bus_id, status.board_type)
             }
             Err((bus_id, _)) => format!("{number:<4} {bus_id:<13} does not answer"),
@@ -217,7 +246,7 @@ mod tests {
     use super::*;
 
     fn parsed(line: &str) -> Result<Action, String> {
-        parse(line.split_whitespace().map(String::from))
+        parse(line.split_whitespace().map(String::from)).map(|(action, _)| action)
     }
 
     #[test]
@@ -235,7 +264,13 @@ mod tests {
         assert_eq!(parsed("-r"), Ok(Action::Reset(vec![])));
         assert_eq!(parsed("-r 0,1 2 --no_reinit"), Ok(Action::Reset(texts(&["0,1", "2"]))));
         assert_eq!(parsed("--reset=1"), Ok(Action::Reset(texts(&["1"]))));
-        for wrong in ["-x", "-s -r", "-f a -r", "-glx_reset", "--galaxy_6u_trays_reset", "0", "-r -1", "--json"] {
+        assert_eq!(parsed("-glx_reset"), Ok(Action::ResetGalaxy { tries: 1 }));
+        assert_eq!(parsed("--galaxy_6u_trays_reset_auto --no_reinit"), Ok(Action::ResetGalaxy { tries: 3 }));
+        assert_eq!(parsed("-glx_list_tray_to_device"), Ok(Action::Trays));
+        for (line, untried) in [("-r 0", false), ("-r 0 --untried", true), ("--untried -glx_reset", true)] {
+            assert_eq!(parse(line.split(' ').map(String::from)).unwrap().1, untried, "{line}");
+        }
+        for wrong in ["-x", "-s -r", "-f a -r", "-r -glx_reset", "-glx", "--untried", "-ls --untried", "0", "-r -1", "--json"] {
             assert!(parsed(wrong).is_err(), "{wrong}");
         }
     }
@@ -246,9 +281,15 @@ mod tests {
             let telemetry = vec![(tags::BOARD_ID_HIGH, 0x450), (tags::BOARD_ID_LOW, 1)];
             Ok(driver::Reading { bus_id: format!("0000:0{chip}:00.0"), telemetry, ..Default::default() })
         };
-        let text = list(&[p300(1), Err(("0000:02:00.0".into(), "hung".into())), p300(3)]);
+        let n150 = driver::Reading {
+            chip: Chip::Wormhole,
+            telemetry: vec![(tags::BOARD_ID_HIGH, 0x180), (tags::BOARD_ID_LOW, 1)],
+            ..Default::default()
+        };
+        let text = list(&[p300(1), Err(("0000:02:00.0".into(), "hung".into())), p300(3), Ok(n150)]);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[4].contains("n150") && lines[4].ends_with("--untried"));
         assert!(lines[2].starts_with("1    0000:02:00.0  does not answer"));
         assert!(lines[3].starts_with("2    0000:03:00.0  p300a") && lines[3].ends_with("no"));
     }

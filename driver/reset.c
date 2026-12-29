@@ -6,6 +6,8 @@
  * Changed in the p150 fork, 2026-12-26: p150 boards are reset by their
  * firmware instead of the interface timer, and POST_RESET waits until
  * the firmware is back. The config-space helpers moved to pci.c.
+ * 2026-12-29: a reset that somebody else triggers (TTWIND_RESET_BY_OTHERS),
+ * and the steps that Wormhole cards share (wormhole.c) in functions.
  *
  * Reset mechanism: the device resets itself, not the parent bridge
  * ------------------------------------------------------------------
@@ -215,6 +217,164 @@ TtWindResetRestoreConfig(
 }
 
 /*
+ * TtWindResetFence - the steps "fence" and "RESTRICT" of a reset, see
+ * TtWindIoctlResetDevice. FileObject is the handle that asks for it. After a
+ * failure the device is as it was, but for the marker, which only POST_RESET
+ * looks at. Caller holds ArcLock and has seen that the card is on the bus.
+ */
+NTSTATUS
+TtWindResetFence(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_opt_ WDFFILEOBJECT FileObject
+    )
+{
+    UINT16 command;
+
+    /*
+     * Save config space - only when not already restricted: on a
+     * re-arm the live config is post-reset junk and the ORIGINAL save
+     * is the one worth restoring (back-to-back resets idempotent).
+     */
+    if (!Ctx->NeedsHwInit) {
+        if (!TtWindCfgRead(Ctx, 0, Ctx->SavedConfig,
+                           sizeof(Ctx->SavedConfig))) {
+            return STATUS_DEVICE_DATA_ERROR;
+        }
+        Ctx->SavedConfigValid = TRUE;
+    }
+    if (!Ctx->SavedConfigValid) {
+        /* POST_RESET would have nothing to restore. */
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /*
+     * Reset marker (tt-kmd set_reset_marker, pcie.c:140-149): set the
+     * COMMAND parity-error-response bit on the LIVE value; a real reset
+     * clears it, and POST_RESET reads it to tell "chip reset" from
+     * "chip ignored the trigger". Nothing may touch the COMMAND
+     * register between here and that check.
+     */
+    if (!TtWindCfgRead(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                       sizeof(command))) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+    command |= TTWIND_PCI_CMD_PARITY;
+    if (!TtWindCfgWrite(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                        sizeof(command))) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    /*
+     * Generation fence: every OTHER open handle becomes stale (their
+     * ioctls fail with STATUS_DEVICE_REMOVED at dispatch, queue.c);
+     * this handle carries forward. Reclaim every TLB window allocation
+     * now - stale handles must not hold hardware resources across the
+     * reset, and we verified above that none of them is user-mapped.
+     * Their later EvtFileCleanup finding nothing is harmless.
+     */
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    NT_ASSERT(IsListEmpty(&Ctx->MappingList));
+    TtWindExpireHandles(Ctx);
+    WdfWaitLockRelease(Ctx->StateLock);
+
+    if (FileObject != NULL) {
+        TtWindGetFileContext(FileObject)->ResetGeneration =
+            Ctx->ResetGeneration;
+    }
+
+    /*
+     * RESTRICT before ARM: from the instant the trigger can take
+     * effect, no driver path may issue an MMIO access (file header).
+     * Sysmem goes dark with it (the chip's reset clears the iATU;
+     * POST_RESET re-arms after its MMIO gate) - flag only, no MMIO.
+     * The buffer and any surviving user views are host-side and are
+     * untouched; there are no user views here anyway (mapping check
+     * above).
+     */
+    Ctx->NeedsHwInit = TRUE;
+    Ctx->FirmwarePending = FALSE;
+    Ctx->SysmemVerified = FALSE;
+    TtWindUpdateTlbGate(Ctx);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * TtWindResetReturn - the steps "PROBE", "MARKER" and "RESTORE" of
+ * TtWindIoctlPostReset. STATUS_SUCCESS: the card is on the bus with its old
+ * config space, and may be touched again. Cancel: the reset that somebody
+ * else was to trigger is not coming, so there is no marker to wait for.
+ * Caller holds ArcLock.
+ */
+NTSTATUS
+TtWindResetReturn(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ BOOLEAN Cancel
+    )
+{
+    UINT16 command;
+
+    /* PROBE: is the device back on the bus? Config space only. */
+    if (!TtWindDevicePresent(Ctx)) {
+        return STATUS_DEVICE_DOES_NOT_EXIST; /* keep polling */
+    }
+
+    /*
+     * MARKER: untouched since the arm (nothing writes COMMAND between
+     * RESET_DEVICE's marker write and this read). Still set means the
+     * reset has not happened YET - or the chip is ignoring the
+     * trigger; the two are indistinguishable from one sample, so stay
+     * restricted and report "reset pending" (retryable). The terminal
+     * "ignored the trigger" diagnosis belongs to the CALLER, after its
+     * whole polling budget expires with the marker never clearing.
+     *
+     * v100.3.4 got this wrong: it treated the first marker-still-set
+     * poll (~100 ms after arm) as terminal, un-restricted the device,
+     * and the timer then fired moments later - leaving a freshly reset
+     * chip unrestored and unguarded. tt-kmd's userspace sleeps ~2 s
+     * before even starting to poll (warm_reset.cpp); our grace period
+     * lives in the caller too, but the driver must stay safe against
+     * any polling cadence.
+     */
+    if (!TtWindCfgRead(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                       sizeof(command))) {
+        return STATUS_DEVICE_DOES_NOT_EXIST; /* flaky; keep polling */
+    }
+    if (Cancel) {
+        if (!Ctx->ResetByOthers) {
+            return STATUS_INVALID_DEVICE_STATE; /* this one is coming */
+        }
+        command = (UINT16)(command & ~TTWIND_PCI_CMD_PARITY);
+        if (!TtWindCfgWrite(Ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                            sizeof(command))) {
+            return STATUS_DEVICE_DATA_ERROR;
+        }
+    }
+    if (command & TTWIND_PCI_CMD_PARITY) {
+        return STATUS_DEVICE_BUSY; /* reset pending; keep polling */
+    }
+
+    /* RESTORE (BARs, MSI, PCIe DevCtl incl. MPS/MRRS; COMMAND last). */
+    if (!TtWindResetRestoreConfig(Ctx, Ctx->SavedConfig)) {
+        KdPrint(("ttwind: config space restore incomplete; still "
+                 "restricted - retry POST_RESET\n"));
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    /*
+     * Re-save the restored state so a future reset restores from the
+     * freshest known-good image (tt-kmd re-saves after restore too).
+     * Best-effort: on a short read keep the existing (equal) save.
+     */
+    if (!TtWindCfgRead(Ctx, 0, Ctx->SavedConfig,
+                       sizeof(Ctx->SavedConfig))) {
+        KdPrint(("ttwind: post-restore config re-save failed; keeping "
+                 "previous save\n"));
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
  * Handler for IOCTL_TTWIND_RESET_DEVICE - ARM ONLY.
  *
  * Sequence:
@@ -255,6 +415,7 @@ TtWindIoctlResetDevice(
     UINT32 dword;
     BOOLEAN busy;
     BOOLEAN byTimer;
+    BOOLEAN byOthers;
     BOOLEAN sysmemWasVerified;
     NTSTATUS status;
 
@@ -263,9 +424,10 @@ TtWindIoctlResetDevice(
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (in->Flags != 0 || in->Reserved != 0) {
+    if ((in->Flags & ~TTWIND_RESET_BY_OTHERS) != 0 || in->Reserved != 0) {
         return STATUS_INVALID_PARAMETER;
     }
+    byOthers = (in->Flags & TTWIND_RESET_BY_OTHERS) != 0;
 
     if (!ctx->BusIfValid || ctx->BarCount == 0) {
         return STATUS_DEVICE_NOT_READY;
@@ -317,9 +479,10 @@ TtWindIoctlResetDevice(
      * file header): a wedged-MMIO chip with live config space is exactly
      * what the timer reset exists to recover. On a p150 the firmware
      * has to do the reset, so ask it first, before anything is changed.
+     * Who triggers the reset from outside needs neither.
      */
     byTimer = TtWindResetByTimer(ctx);
-    if (!byTimer) {
+    if (!byTimer && !byOthers) {
         if (ctx->FirmwarePending) {
             status = STATUS_DEVICE_NOT_READY; /* still starting */
             goto out;
@@ -331,83 +494,21 @@ TtWindIoctlResetDevice(
         }
     }
 
-    /*
-     * Save config space - only when not already restricted: on a
-     * re-arm the live config is post-reset junk and the ORIGINAL save
-     * is the one worth restoring (back-to-back resets idempotent).
-     */
-    if (!ctx->NeedsHwInit) {
-        if (!TtWindCfgRead(ctx, 0, ctx->SavedConfig,
-                           sizeof(ctx->SavedConfig))) {
-            status = STATUS_DEVICE_DATA_ERROR;
-            goto out;
-        }
-        ctx->SavedConfigValid = TRUE;
-    }
-    if (!ctx->SavedConfigValid) {
-        /* POST_RESET would have nothing to restore. */
-        status = STATUS_DEVICE_NOT_READY;
-        goto out;
-    }
-
-    /*
-     * Reset marker (tt-kmd set_reset_marker, pcie.c:140-149): set the
-     * COMMAND parity-error-response bit on the LIVE value; a real reset
-     * clears it, and POST_RESET reads it to tell "chip reset" from
-     * "chip ignored the trigger". Nothing may touch the COMMAND
-     * register between here and that check.
-     */
-    if (!TtWindCfgRead(ctx, TTWIND_PCI_CFG_COMMAND, &command,
-                       sizeof(command))) {
-        status = STATUS_DEVICE_DATA_ERROR;
-        goto out;
-    }
-    command |= TTWIND_PCI_CMD_PARITY;
-    if (!TtWindCfgWrite(ctx, TTWIND_PCI_CFG_COMMAND, &command,
-                        sizeof(command))) {
-        status = STATUS_DEVICE_DATA_ERROR;
-        goto out;
-    }
-
-    /*
-     * Generation fence: every OTHER open handle becomes stale (their
-     * ioctls fail with STATUS_DEVICE_REMOVED at dispatch, queue.c);
-     * this handle carries forward. Reclaim every TLB window allocation
-     * now - stale handles must not hold hardware resources across the
-     * reset, and we verified above that none of them is user-mapped.
-     * Their later EvtFileCleanup finding nothing is harmless.
-     */
-    WdfWaitLockAcquire(ctx->StateLock, NULL);
-    NT_ASSERT(IsListEmpty(&ctx->MappingList));
-    TtWindExpireHandles(ctx);
-    WdfWaitLockRelease(ctx->StateLock);
-
-    if (fileObject != NULL) {
-        TtWindGetFileContext(fileObject)->ResetGeneration =
-            ctx->ResetGeneration;
-    }
-
-    /*
-     * RESTRICT before ARM: from the instant the trigger below can take
-     * effect, no driver path may issue an MMIO access (file header).
-     * Sysmem goes dark with it (the chip's reset clears the iATU;
-     * POST_RESET re-arms after its MMIO gate) - flag only, no MMIO.
-     * The buffer and any surviving user views are host-side and are
-     * untouched; there are no user views here anyway (mapping check
-     * above).
-     */
     sysmemWasVerified = ctx->SysmemVerified;
-    ctx->NeedsHwInit = TRUE;
-    ctx->FirmwarePending = FALSE;
-    ctx->SysmemVerified = FALSE;
-    TtWindUpdateTlbGate(ctx);
+    status = TtWindResetFence(ctx, fileObject);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+    ctx->ResetByOthers = byOthers;
 
     /*
      * ARM. NOTHING that touches the card may follow a trigger that was
      * sent: no sleep, no poll, no MMIO - the chip will drop off the bus
      * any moment now.
      */
-    if (byTimer) {
+    if (byOthers) {
+        /* The caller goes on from here (a Galaxy: its board controller). */
+    } else if (byTimer) {
         /*
          * The interface-timer config writes (pcie.c:133-138). Written
          * blind like tt-kmd does - there is no meaningful failure check,
@@ -424,9 +525,12 @@ TtWindIoctlResetDevice(
          * The message did not get into the queue, so no reset is coming.
          * Take the marker and the restriction back.
          */
-        command = (UINT16)(command & ~TTWIND_PCI_CMD_PARITY);
-        (VOID)TtWindCfgWrite(ctx, TTWIND_PCI_CFG_COMMAND, &command,
-                             sizeof(command));
+        if (TtWindCfgRead(ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                          sizeof(command))) {
+            command = (UINT16)(command & ~TTWIND_PCI_CMD_PARITY);
+            (VOID)TtWindCfgWrite(ctx, TTWIND_PCI_CFG_COMMAND, &command,
+                                 sizeof(command));
+        }
         ctx->NeedsHwInit = FALSE;
         ctx->SysmemVerified = sysmemWasVerified;
         TtWindUpdateTlbGate(ctx);
@@ -498,7 +602,6 @@ TtWindIoctlPostReset(
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
     TTWIND_POST_RESET_IN *in;
-    UINT16 command;
     BOOLEAN restored = FALSE;
     NTSTATUS status;
 
@@ -507,7 +610,7 @@ TtWindIoctlPostReset(
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (in->Flags != 0 || in->Reserved != 0) {
+    if ((in->Flags & ~TTWIND_POST_RESET_CANCEL) != 0 || in->Reserved != 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -537,56 +640,10 @@ TtWindIoctlPostReset(
         goto out;
     }
 
-    /* PROBE: is the device back on the bus? Config space only. */
-    if (!TtWindDevicePresent(ctx)) {
-        status = STATUS_DEVICE_DOES_NOT_EXIST; /* keep polling */
+    /* PROBE, MARKER, RESTORE. */
+    status = TtWindResetReturn(ctx, (in->Flags & TTWIND_POST_RESET_CANCEL) != 0);
+    if (!NT_SUCCESS(status)) {
         goto out;
-    }
-
-    /*
-     * MARKER: untouched since the arm (nothing writes COMMAND between
-     * RESET_DEVICE's marker write and this read). Still set means the
-     * reset has not happened YET - or the chip is ignoring the
-     * trigger; the two are indistinguishable from one sample, so stay
-     * restricted and report "reset pending" (retryable). The terminal
-     * "ignored the trigger" diagnosis belongs to the CALLER, after its
-     * whole polling budget expires with the marker never clearing.
-     *
-     * v100.3.4 got this wrong: it treated the first marker-still-set
-     * poll (~100 ms after arm) as terminal, un-restricted the device,
-     * and the timer then fired moments later - leaving a freshly reset
-     * chip unrestored and unguarded. tt-kmd's userspace sleeps ~2 s
-     * before even starting to poll (warm_reset.cpp); our grace period
-     * lives in the caller too, but the driver must stay safe against
-     * any polling cadence.
-     */
-    if (!TtWindCfgRead(ctx, TTWIND_PCI_CFG_COMMAND, &command,
-                       sizeof(command))) {
-        status = STATUS_DEVICE_DOES_NOT_EXIST; /* flaky; keep polling */
-        goto out;
-    }
-    if (command & TTWIND_PCI_CMD_PARITY) {
-        status = STATUS_DEVICE_BUSY; /* reset pending; keep polling */
-        goto out;
-    }
-
-    /* RESTORE (BARs, MSI, PCIe DevCtl incl. MPS/MRRS; COMMAND last). */
-    if (!TtWindResetRestoreConfig(ctx, ctx->SavedConfig)) {
-        KdPrint(("ttwind: config space restore incomplete; still "
-                 "restricted - retry POST_RESET\n"));
-        status = STATUS_DEVICE_DATA_ERROR;
-        goto out;
-    }
-
-    /*
-     * Re-save the restored state so a future reset restores from the
-     * freshest known-good image (tt-kmd re-saves after restore too).
-     * Best-effort: on a short read keep the existing (equal) save.
-     */
-    if (!TtWindCfgRead(ctx, 0, ctx->SavedConfig,
-                       sizeof(ctx->SavedConfig))) {
-        KdPrint(("ttwind: post-restore config re-save failed; keeping "
-                 "previous save\n"));
     }
 
     /*

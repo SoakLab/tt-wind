@@ -74,6 +74,10 @@ TtWindEvtDeviceAdd(
     UNREFERENCED_PARAMETER(Driver);
     PAGED_CODE();
 
+    if (TtWindIsWormhole(DeviceInit)) {
+        return TtWindWormholeDeviceAdd(DeviceInit); /* all of it is there */
+    }
+
     /*
      * Hardware arrival/departure. Prepare/Release record the PCI BARs
      * and device identity; D0 entry/exit switch the card's access to
@@ -196,6 +200,22 @@ TtWindEvtDeviceAdd(
     return STATUS_SUCCESS;
 }
 
+/* What a new handle says about itself: who opens it, and what for. */
+VOID
+TtWindDescribeHandle(
+    _In_ WDFFILEOBJECT FileObject,
+    _In_ WDFREQUEST Request
+    )
+{
+    static const UNICODE_STRING monitor =
+        RTL_CONSTANT_STRING(TTWIND_MONITOR_SUFFIX);
+    PTTWIND_FILE_CONTEXT file = TtWindGetFileContext(FileObject);
+    PUNICODE_STRING name = WdfFileObjectGetFileName(FileObject);
+
+    file->Monitor = name != NULL && RtlEqualUnicodeString(name, &monitor, TRUE);
+    file->ProcessId = IoGetRequestorProcessId(WdfRequestWdmGetIrp(Request));
+}
+
 /*
  * TtWindEvtDeviceFileCreate - stamp the new handle with the device's
  * current reset generation. A handle is "current" until RESET_DEVICE
@@ -221,14 +241,9 @@ TtWindEvtDeviceFileCreate(
     )
 {
     PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-
-    static const UNICODE_STRING monitor =
-        RTL_CONSTANT_STRING(TTWIND_MONITOR_SUFFIX);
     PTTWIND_FILE_CONTEXT file = TtWindGetFileContext(FileObject);
-    PUNICODE_STRING name = WdfFileObjectGetFileName(FileObject);
 
-    file->Monitor = name != NULL && RtlEqualUnicodeString(name, &monitor, TRUE);
-    file->ProcessId = IoGetRequestorProcessId(WdfRequestWdmGetIrp(Request));
+    TtWindDescribeHandle(FileObject, Request);
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     if (!file->Monitor && IsListEmpty(&ctx->OpenHandles)) {
