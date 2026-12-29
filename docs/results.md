@@ -1,6 +1,6 @@
 # Results on a p150a
 
-What was measured and tried on the one real card, up to 2026-12-26. The [README](../README.md#what-has-been-tested) has
+What was measured and tried on the one real card, up to 2026-12-29. The [README](../README.md#what-has-been-tested) has
 the short table. The card was in a slot that gives it PCIe Gen4 x4, 7.9 GB/s. It can do Gen5 x16.
 
 ## Speed
@@ -40,6 +40,13 @@ With firmware 19.18 it worked all 14 times: ten with `ttwind-info` and Tenstorre
 repository. Some were right after a program was killed in the middle of a calculation. Calculations were right afterwards.
 While a program was calculating, the reset was refused and the program went on.
 
+## A card that has stopped answering
+
+Nobody has made a real card hang for this. A program told the driver that a healthy card hangs, and the driver believes it without
+looking (100.4.10.1). A program that was calculating lost the card and ended 0.1 to 2 seconds later with an access violation. Programs that
+opened the card then got an error at once. After `ttwind-info reset` the calculations were right again. This was
+done three times.
+
 ## Sleep of the PC (S3)
 
 Tried four times, for a few seconds to about 20, three of them in the middle of a calculation. That calculation is lost;
@@ -50,6 +57,20 @@ the ones after it were right.
 A program was killed three times in the middle of a calculation; each time the card rested (113 to 114 W) and then
 calculated again with the right result (100.4.4.0). 100.4.5.0 and 100.4.7.0 passed the same test, 100.4.5.0 with the card
 monitor open.
+
+100.4.10.1 passed it too, with the IOMMU on: killed three times at more than 200 W.
+
+### While the card uses the program's own memory
+
+100.4.10.1, Windows 11 26H2, an AMD IOMMU, PCIe Gen4 x4. Each core reads 4 KB from the program's memory and writes them back to another
+place there, over and over.
+
+| What | How often | Result |
+|---|---|---|
+| The program is killed, and the cores go on for 2 to 10 seconds, up to eight of them, 14 GB/s with both directions together | 3 | Windows goes on; the next calculation is right |
+| The memory is taken back while eight cores copy | 40 | taking it back takes 0.7 to 0.9 ms, and after that no value changed any more. During that time a core can already read `0xFFFFFFFF` and still write it |
+| A program ends with 256 MiB lent, after it gave its handle to another program | 105 | the other program can use the handle |
+| A program is killed while six threads lend and take back memory | 105 | nothing left behind |
 
 ### 100.4.3.0
 

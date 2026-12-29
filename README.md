@@ -18,10 +18,8 @@ and p150 boards. A community project, not made or supported by Tenstorrent.
 | `tt-wind-setup.exe` | Installs, updates and removes everything: one file, one restart the first time |
 | `ttwind-monitor` | Load, memory, power, clock, temperatures and current as graphs, and which programs use the card |
 | Task Manager | Shows each card as an NPU, on Windows 11 24H2 and later |
-| `tt-smi` | All cards in a terminal or as JSON, looks for problems, restarts cards ([more](tools/tt-smi/README.md)) |
+| `tt-smi` | All cards in a terminal or as JSON, looks for problems, restarts cards. Rebuilt in Rust, because the one in Python was slow ([more](tools/tt-smi/README.md)) |
 | `ttwind-info` | Checks the driver and the card, measures its speed, restarts it |
-
-The setup program of release 100.4.8.0 still has Tenstorrent's own tt-smi. The one described here is newer.
 
 The driver alone does not run models. These Windows ports use it. All of them can be installed with pip or unpacked, nothing has to be built:
 
@@ -40,23 +38,26 @@ They stand on [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows) 
 
 ## What has been tested
 
-State of 100.4.8.0, 2026-12-26. "Real card" is one p150a with firmware 19.18 (120 cores) in a PCIe Gen4 x4 slot of one
-PC with Windows 11. [docs/results.md](docs/results.md) has the details.
+State of 100.4.10.1, 2026-12-29. "Real card" is one p150a with firmware 19.18 (120 cores) in a PCIe Gen4 x4 slot of one
+PC with Windows 11. Rows with a * were last tested with 100.4.8.0. [docs/results.md](docs/results.md) has the details.
 
 | | Tested on | Result |
 |---|---|---|
-| Install with one restart, update, Memory Integrity left on | real card | works |
+| Install with one restart, Memory Integrity left on * | real card | works |
+| Update from 100.4.8.0 | real card | in place, without a restart: both drivers and all programs are the new ones, the old driver is gone, the memory test and a matrix multiplication are right |
 | Remove | virtual machine without a card | nothing left after a restart |
-| Card memory: 32.2 GB filled, then read back | real card | no wrong value |
-| tt-umd: 262 tests, most of which use the card | real card | all passed; the reset and power limit tests were left out |
-| tt-metal: 14 example programs | real card | all correct |
-| ttnn: multiplying matrices of 8192 x 8192 | real card | correct against the PC, 120 to 128 TFLOPS in short runs (HiFi4) |
-| An AI model, multilingual-e5-base (turns sentences into numbers) | real card | correct, 3500 to 4100 sentences a second |
+| Card memory: 32.2 GB filled, then read back * | real card | no wrong value |
+| tt-umd 0.9.20: 909 tests, 346 of them use the card | real card | all passed; the reset and power limit tests were left out |
+| tt-metal: 14 example programs * | real card | all correct |
+| ttnn: multiplying matrices of 8192 x 8192 * | real card | correct against the PC, 120 to 128 TFLOPS in short runs (HiFi4) |
+| An AI model, multilingual-e5-base (turns sentences into numbers) * | real card | correct, 3500 to 4100 sentences a second |
 | Program killed in the middle of a calculation | real card | the next calculation is correct |
-| Reset without restarting the PC | real card | worked all 14 times |
-| Sleep of the PC (S3), up to about 20 seconds | real card | worked four times; a calculation that was running is lost |
-| Rest while nothing uses the card | real card | 93 to 100 W for the whole card |
+| Program killed while the card uses its memory | real card | Windows goes on, the next calculation is correct |
+| Reset without restarting the PC | real card | worked every time, more than 14 times |
+| Sleep of the PC (S3), up to about 20 seconds * | real card | worked four times; a calculation that was running is lost |
+| Rest while nothing uses the card | real card | 93 to 103 W for the whole card |
 | Card monitor, Task Manager (NPU), `tt-smi` | real card | work |
+| A card that has stopped answering | real card, only reported as hung | programs end, the PC goes on, a reset brings the card back |
 | p100a, p300, several cards | made-up cards only | not known on real ones |
 | p150b, Windows 10, hibernation, hours of sleep, a Gen5 x16 slot, language models that write text | nothing | not tried |
 
@@ -118,6 +119,9 @@ the setup program, and in `Uninstall.exe` in the folder above. It removes every 
 `C:\Program Files\Tenstorrent`, and its entries in the Path, the Start menu and Installed apps. Test signing and Memory
 Integrity go back to what they were. If a program from that folder is still open, it stops before it changes anything.
 
+**To go back to version 100.4.8.0 or older, remove this one first** and restart. An older setup program does not take back
+the setting for the IOMMU, and with it an older driver cannot give the card any memory of the PC.
+
 **If the PC no longer starts,** switch it off and on until Windows shows its recovery screen (two or three times). In
 Troubleshoot > Advanced options > Command Prompt, run `bcdedit /set {default} testsigning off`. Windows then starts
 without the driver, and `Uninstall.exe` removes it. Or switch the PC off, take the card out, start it and run
@@ -157,6 +161,26 @@ without the driver, and `Uninstall.exe` removes it. Or switch the PC off, take t
   asks the second one, and the setup program checks them all.
 - `ttwind-info arcmsg` passes any message on to the firmware, except a reset. Send only those whose meaning you know.
 
+## Memory of a program for the card
+
+From 100.4.10.1 on, the card can read and write the memory of a program directly. Without it, each transfer goes through a
+buffer of the driver, and the processor of the PC copies everything once more. On a fast PCIe link that copy can take longer than the
+transfer. It was tested on PCIe 4.0 x4 only, so how much a Gen5 x16 slot gains is not known.
+
+It needs Windows 11 24H2 or newer and an IOMMU, the part of the PC that decides which memory a device can reach. Switch it on in the
+BIOS: "IOMMU" or "AMD-Vi" with AMD, "VT-d" with Intel. The driver does the rest when it is installed. `ttwind-info` then says
+"Own memory: the card can reach the memory of programs directly". Without an IOMMU everything works as before. The driver never
+lends memory without one: a program can end in the middle of a transfer, Windows then gives its memory to others, and only
+the IOMMU keeps the card from writing there.
+
+To switch it off, for example if the card does not start with it, run this in PowerShell as administrator and restart the PC:
+
+```powershell
+Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'PCI\VEN_1E52*' | ForEach-Object {
+    Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\Device Parameters\DMA Management" RemappingSupported 0
+}
+```
+
 ## What this fork changes
 
 A Blackhole chip has two PCIe connections. p100 boards use PCIe 1 and p150 boards use PCIe 0, and only PCIe 1 leads
@@ -179,12 +203,17 @@ now reads which connection the card is on, and leaves that range alone on p150 b
   safe setting. [docs/contract.md](docs/contract.md#window-settings-that-the-driver-replaces) says which.
 - When the PC goes to sleep, programs lose the card first, and have to open it again afterwards. Reading a card without
   power can freeze the PC.
-- The card can reach the PC's memory only while its window leads to the driver's own buffer.
+- The card can reach the PC's memory only while its window leads to the driver's own buffer. With the IOMMU on (below), Windows
+  also limits it to the memory that was lent to it.
+- Each further read of a card that has stopped answering can stop the PC. When a program or the driver notices such a card, all
+  programs lose it at once: they get an error or end, and the PC goes on.
 - A power plug that is not pushed in all the way is reported.
 
 **Faster**
 
 - The card may ask for 4096 bytes of the PC's memory at a time instead of 512.
+- The card can read and write a program's own memory, so nothing has to be copied to a buffer first. See
+  [below](#memory-of-a-program-for-the-card).
 - Aiming a memory window, which programs do all the time, skips the driver's queue and takes fewer steps.
 - Waiting for the firmware takes microseconds instead of up to 15 ms.
 
@@ -217,7 +246,7 @@ now reads which connection the card is on, and leaves that range alone on p150 b
 ([tt-kmd](https://github.com/tenstorrent/tt-kmd) 2.14.1-pre) side by side. What this one does not have:
 
 - Windows of 4 GiB into the card's memory. There are 201 windows of 2 MiB, which reach all of it.
-- Access of the card to a program's own memory. One buffer of up to 1 GiB, shared by all programs, takes its place.
+- Access of the card to a program's own memory without an IOMMU. Then there is one buffer of up to 1 GiB, shared by all programs.
 - A watchdog that resets the card when its firmware hangs. On p150 boards it is the firmware that does the reset.
 - Power settings per program. The card's parts stay on while the driver runs, as they do on Linux for a program that asks
   for nothing else.
@@ -263,7 +292,7 @@ and nobody is liable for damage from using it (sections 7 and 8).
 
 - The original driver is the work of [InputNamePlz](https://github.com/InputNamePlz/tt-wind). Files changed in this fork
   say so at the top.
-- The setup program of release 100.4.8.0 also contains Tenstorrent's [tt-smi](https://github.com/tenstorrent/tt-smi)
-  (Apache-2.0). The one in `tools/tt-smi` is written anew, but follows its commands, its JSON and its rules for reading the
-  telemetry. The licences of the libraries in either are in `tt-smi\THIRD-PARTY.txt`.
+- `tools/tt-smi` is written anew, but follows the commands, the JSON and the rules for reading the telemetry of Tenstorrent's
+  [tt-smi](https://github.com/tenstorrent/tt-smi) (Apache-2.0), which releases up to 100.4.8.0 contain. The licences of the
+  libraries in it are in `tt-smi\THIRD-PARTY.txt`.
 - Tenstorrent and Blackhole are names of Tenstorrent, used here only to say which cards this driver is for.
