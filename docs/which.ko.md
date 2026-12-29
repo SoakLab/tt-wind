@@ -10,8 +10,8 @@
 | 카드의 사용률, 온도, 전력을 보거나 카드를 다시 시작하기 | 더 없음 | [드라이버](https://github.com/SoakLab/tt-wind/blob/p100-p150/README.ko.md)에 들어 있음 (1MB) |
 | 큰 행렬을 계산하는 NumPy, SciPy, R, C, C++, C#, 포트란 프로그램을 빠르게 하기 | [tt-winblas](https://github.com/SoakLab/tt-winblas/blob/main/README.ko.md) | zip 하나 (173MB). 파이썬도 필요 없음 |
 | PyTorch, JAX, ONNX로 된 AI 모델 돌리기 | [tt-forge](https://github.com/SoakLab/tt-forge/blob/windows/windows/README.ko.md) | `ttnn`, `ttnn-sfpi`, `tt-forge-windows` (223MB) |
-| 카드에서 도는 행렬·신경망 프로그램을 파이썬으로 짜기 | [TT-NN](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/README.ko.md) | `ttnn`, `ttnn-sfpi` (162MB) |
-| 카드에서 모델 학습하기 | [TT-Train](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/README.ko.md) | `ttnn`, `ttnn-sfpi`, `ttml` (163MB) |
+| 카드에서 도는 행렬·신경망 프로그램을 파이썬으로 짜기 | [TT-NN](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/README.ko.md) | `ttnn`, `ttnn-sfpi` (183MB) |
+| 카드에서 모델 학습하기 | [TT-Train](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/README.ko.md) | `ttnn`, `ttnn-sfpi`, `ttml` (184MB) |
 | 카드의 코어 하나하나가 할 일을 파이썬으로 짜기 | [tt-lang](https://github.com/SoakLab/tt-lang/blob/windows/windows/README.ko.md) | `ttnn`, `ttnn-sfpi`, `tt-lang` (203MB) |
 | 카드용 프로그램을 C++로 짜기 | [tt-metal](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/README.ko.md) | 소스를 받아 직접 빌드 |
 | 카드의 메모리와 레지스터를 들여다보거나, 카드용 프로그램이 멈춘 까닭 찾기 | [tt-exalens](https://github.com/SoakLab/tt-exalens/blob/windows/windows/README.ko.md) | `tt-umd`, `tt-exalens` (2MB) |

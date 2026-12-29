@@ -10,8 +10,8 @@ All of this is for **Windows 11**. Everybody needs the driver. After that, most 
 | See the card's load, temperature and power, or restart it | nothing more | they come with the [driver](https://github.com/SoakLab/tt-wind) (1 MB) |
 | Speed up NumPy, SciPy, R, C, C++, C# or Fortran programs that calculate with large matrices | [tt-winblas](https://github.com/SoakLab/tt-winblas) | one zip (173 MB). Nothing else, not even Python |
 | Run a model written in PyTorch, JAX or ONNX | [tt-forge](https://github.com/SoakLab/tt-forge/tree/windows/windows) | `ttnn`, `ttnn-sfpi`, `tt-forge-windows` (223 MB) |
-| Write matrix and neural network programs for the card in Python | [TT-NN](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows) | `ttnn`, `ttnn-sfpi` (162 MB) |
-| Train models on the card | [TT-Train](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows#tt-train) | `ttnn`, `ttnn-sfpi`, `ttml` (163 MB) |
+| Write matrix and neural network programs for the card in Python | [TT-NN](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows) | `ttnn`, `ttnn-sfpi` (183 MB) |
+| Train models on the card | [TT-Train](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows#tt-train) | `ttnn`, `ttnn-sfpi`, `ttml` (184 MB) |
 | Write what each core of the card does, in Python | [tt-lang](https://github.com/SoakLab/tt-lang/tree/windows/windows) | `ttnn`, `ttnn-sfpi`, `tt-lang` (203 MB) |
 | Write programs for the card in C++ | [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows/windows#build) | its source, to build it yourself |
 | Look into the memory and registers of the card, or find out why a kernel hangs | [tt-exalens](https://github.com/SoakLab/tt-exalens/tree/windows/windows) | `tt-umd`, `tt-exalens` (2 MB) |
