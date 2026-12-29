@@ -19,8 +19,8 @@
  * for writes (Direction, a reserved byte before). No structure changed
  * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
  * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0,
- * TELEMETRY_LIST and TRAFFIC in 100.4.8.0, REPORT_HANG in 100.4.9.0,
- * PIN_MEMORY, UNPIN_MEMORY and DEVICE_INFO's Flags in 100.4.10.0.
+ * TELEMETRY_LIST and TRAFFIC in 100.4.8.0, REPORT_HANG, PIN_MEMORY,
+ * UNPIN_MEMORY and DEVICE_INFO's Flags in 100.4.10.1.
  */
 
 #pragma once
@@ -154,7 +154,7 @@ typedef struct _TTWIND_DEVICE_INFO_OUT {
     unsigned short PciDomain;           /* PCI segment/domain            */
     unsigned short Reserved1;           /* explicit pad, zero            */
     unsigned int   BarCount;            /* number of BARs with Size != 0 */
-    unsigned int   Flags;               /* TTWIND_DEVICE_*; 0 before 100.4.10.0 */
+    unsigned int   Flags;               /* TTWIND_DEVICE_*; 0 before 100.4.10.1 */
     TTWIND_BAR_DESC Bars[TTWIND_MAX_BARS]; /* indexed by BAR number:
                                             * 0, 2 and 4 on Blackhole    */
 } TTWIND_DEVICE_INFO_OUT;
