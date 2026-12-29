@@ -40,13 +40,13 @@ They stand on [tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows) 
 
 ## What has been tested
 
-State of 100.4.10.1, 2026-12-29. "Real card" is one p150a with firmware 19.18 (120 cores) in a PCIe Gen4 x4 slot of one
+State of 100.4.11.0, 2026-12-29. "Real card" is one p150a with firmware 19.18 (120 cores) in a PCIe Gen4 x4 slot of one
 PC with Windows 11. Rows with a * were last tested with 100.4.8.0. [docs/results.md](docs/results.md) has the details.
 
 | | Tested on | Result |
 |---|---|---|
 | Install with one restart, Memory Integrity left on * | real card | works |
-| Update from 100.4.8.0 | real card | in place, without a restart: both drivers and all programs are the new ones, the old driver is gone, the memory test and a matrix multiplication are right |
+| Update from 100.4.8.0 (tried with 100.4.10.1, the test version just before this one) | real card | in place, without a restart: both drivers and all programs are the new ones, the old driver is gone, the memory test and a matrix multiplication are right |
 | Remove | virtual machine without a card | nothing left after a restart |
 | Card memory: 32.2 GB filled, then read back * | real card | no wrong value |
 | tt-umd 0.9.20: 909 tests, 346 of them use the card | real card | all passed; the reset and power limit tests were left out |
@@ -184,6 +184,10 @@ From 100.4.11.0 on, the card can read and write the memory of a program directly
 buffer of the driver, and the processor of the PC copies everything once more. On a fast PCIe link that copy can take longer than the
 transfer. It was tested on PCIe 4.0 x4 only, so how much a Gen5 x16 slot gains is not known.
 
+Lending takes time itself, about 0.5 seconds per GB here, because every 4 KB page is held in place and registered. So it is for
+memory that is used for many transfers. For a single one, copying is faster. TT-NN 0.86 for Windows therefore copies unless you ask for
+the other way ([how](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/changes.md#1-windows)).
+
 It needs Windows 11 24H2 or newer and an IOMMU, the part of the PC that decides which memory a device can reach. Switch it on in the
 BIOS: "IOMMU" or "AMD-Vi" with AMD, "VT-d" with Intel. The driver does the rest when it is installed. `ttwind-info` then says
 "Own memory: the card can reach the memory of programs directly". Without an IOMMU everything works as before. The driver never
@@ -229,7 +233,7 @@ now reads which connection the card is on, and leaves that range alone on p150 b
 **Faster**
 
 - The card may ask for 4096 bytes of the PC's memory at a time instead of 512.
-- The card can read and write a program's own memory, so nothing has to be copied to a buffer first. See
+- The card can read and write a program's own memory without a copy, which helps when the same memory is used many times. See
   [below](#memory-of-a-program-for-the-card).
 - Aiming a memory window, which programs do all the time, skips the driver's queue and takes fewer steps.
 - Waiting for the firmware takes microseconds instead of up to 15 ms.
