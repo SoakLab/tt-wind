@@ -92,14 +92,13 @@
  * hardware resources across a reset, and their EvtFileCleanup finding
  * nothing later is harmless.
  *
- * Residual risk that CANNOT be fixed here: a USER-mode mapping of BAR
- * space would stall the same way if it read during link-down. That is
- * why RESET_DEVICE still refuses (STATUS_DEVICE_BUSY) while any user
- * mapping exists, and why MAP_BAR/MAP_TLB are blocked while
- * restricted. A user mapping that exists when the link drops for some
- * OTHER reason (not this ioctl) remains exposed to the platform's
- * MMIO-stall behavior; that residual risk is documented here and
- * accepted.
+ * A USER-mode mapping of BAR space would stall the same way if it were
+ * read during link-down. RESET_DEVICE therefore refuses
+ * (STATUS_DEVICE_BUSY) while any user mapping exists, and MAP_BAR and
+ * MAP_TLB are blocked while restricted. When the card stops answering by
+ * itself, TtWindCardFailed (arc.c) takes the user mappings away as soon
+ * as the driver or a program notices it. Only a read that is under way
+ * at that moment cannot be called back.
  *
  * Known risks (documented, accepted for a dev-machine v1):
  *  - Only the first 256 bytes of config space are saved/restored (the
@@ -282,8 +281,9 @@ TtWindIoctlResetDevice(
      * create a new one while this handler runs (file cleanup only
      * removes). This is machine-safety, not just API hygiene: a user
      * read of BAR space during the link-down window stalls the CPU
-     * exactly like a kernel one (file header), and the driver cannot
-     * revoke user PTEs on Windows yet.
+     * exactly like a kernel one (file header). The mappings could be
+     * taken away (TtWindRevokeCard), but that ends the programs that use
+     * them, which a reset must not do to somebody else's calculation.
      */
     WdfWaitLockAcquire(ctx->StateLock, NULL);
     busy = !IsListEmpty(&ctx->MappingList);
