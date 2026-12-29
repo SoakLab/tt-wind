@@ -51,9 +51,13 @@ class Key(C.Structure):
                 ("state", W.DWORD)]
 
 
+class Mouse(C.Structure):
+    _fields_ = [("type", W.DWORD), ("x", C.c_short), ("y", C.c_short), ("buttons", W.DWORD), ("state", W.DWORD), ("flags", W.DWORD)]
+
+
 k.GetConsoleScreenBufferInfo.argtypes = [W.HANDLE, C.POINTER(Info)]
 k.ReadConsoleOutputCharacterW.argtypes = [W.HANDLE, W.LPWSTR, W.DWORD, W._COORD, C.POINTER(W.DWORD)]
-k.WriteConsoleInputW.argtypes = [W.HANDLE, C.POINTER(Key), W.DWORD, C.POINTER(W.DWORD)]
+k.WriteConsoleInputW.argtypes = [W.HANDLE, C.c_void_p, W.DWORD, C.POINTER(W.DWORD)]
 
 
 class Live:
@@ -91,6 +95,14 @@ class Live:
         self._console("CONIN$", write)
         time.sleep(0.8)
         return self.text() if self.process.poll() is None else ""
+
+    def click(self, column, row):
+        def write(handle):
+            for button in (1, 0):
+                k.WriteConsoleInputW(handle, C.byref(Mouse(2, column, row, button, 0, 0)), 1, C.byref(W.DWORD()))
+        self._console("CONIN$", write)
+        time.sleep(0.8)
+        return self.text()
 
     def ended(self):
         try:
@@ -136,11 +148,14 @@ with tempfile.TemporaryDirectory() as folder:
     file = pathlib.Path(folder, "new", "a.json")
     r = run(SMI, "-f", str(file))
     check("saves to a file in a new folder", r.returncode == 0 and json.loads(file.read_text("utf-8"))["device_info"], r)
+    file = pathlib.Path(folder, "b.json")
+    r = run(SMI, "-s", "-f", str(file), "--use_luwen")
+    check("prints and saves", r.returncode == 0 and json.loads(r.stdout) == json.loads(file.read_text("utf-8")), r.stderr)
     r = run(SMI, "-f", folder)
     check("says why it cannot save", r.returncode == 1 and folder in r.stderr, r)
 r = run(SMI, "-f")
 file = pathlib.Path(r.stdout.partition("Saved tt-smi log to: ")[2].strip())
-check("saves without a name", file.is_file() and file.parent == pathlib.Path.home() / ".config/tenstorrent", r)
+check("saves without a name", file.is_file() and file.parent == pathlib.Path.home() / "tt_smi_logs", r)
 if file.is_file():
     file.unlink()
 reader = subprocess.Popen([SMI, "-s"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -159,6 +174,10 @@ for key, wanted in pages.items():
     broken = [line for line in text.splitlines() if line[:1] in "╭│╰" and line[:1] and line[-1:] not in "╮│╯"]
     check(f"page {key}: straight borders", not broken, broken)
 live.press("h")
+names = live.text().splitlines()[1]
+for name, wanted in {"5 Programs": "Command", "3 Memory": "Training"}.items():
+    text = live.click(names.index(name) + 2, 1)
+    check(f"a click on {name}", wanted in text, text)
 live.press("2")
 beats = set()
 for _ in range(12):

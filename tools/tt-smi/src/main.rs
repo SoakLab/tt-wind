@@ -24,7 +24,7 @@ usage: tt-smi                     live view of all cards; h shows its keys
        tt-smi -c                  the same without the column about this PC
        tt-smi -ls                 list the cards
        tt-smi -s                  print everything about all cards as JSON
-       tt-smi -f [file]           save that to a file, without a name in .config\\tenstorrent
+       tt-smi -f [file]           save that to a file, without a name in tt_smi_logs
        tt-smi -r [cards]          restart the cards, unless a program uses them
        tt-smi -v                  version
 
@@ -38,6 +38,7 @@ enum Action {
     List,
     Print,
     Save(Option<PathBuf>),
+    PrintAndSave(Option<PathBuf>),
     Reset(Vec<String>),
     Help,
     Version,
@@ -68,18 +69,21 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
                 continue;
             }
             // Options of Tenstorrent's tt-smi that change nothing here, so that scripts with them go on working:
-            // this program never uses the network, the driver itself waits for a card after a reset, and there
-            // are no cards behind other cards.
-            "--offline" | "--snapshot_no_tty" | "--no_reinit" | "--eth_train_skip" | "-l" | "--local" => continue,
+            // this program never uses the network, the driver itself waits for a card after a reset, there are no
+            // cards behind other cards, and neither luwen nor tt-umd is needed to read one.
+            "--offline" | "--snapshot_no_tty" | "--no_reinit" | "--eth_train_skip" | "-l" | "--local" | "--use_luwen" => continue,
             _ if arg.starts_with("-glx") || arg.starts_with("--galaxy") => {
                 return Err(format!("{arg}: Galaxy systems do not work with Windows."));
             }
             _ => return Err(format!("Unknown option {arg}. tt-smi -h lists all.")),
         };
-        if action.as_ref().is_some_and(|earlier| *earlier != next) {
-            return Err("Only one of -ls, -s, -f and -r at a time.".to_string());
-        }
-        action = Some(next);
+        action = Some(match (action, next) {
+            (None, next) => next,
+            (Some(earlier), next) if earlier == next => next,
+            // Tenstorrent's tt-smi accepts both and then writes no file. Whoever names one wants it.
+            (Some(Action::Print), Action::Save(file)) | (Some(Action::Save(file)), Action::Print) => Action::PrintAndSave(file),
+            _ => return Err("Only one of -ls, -s, -f and -r at a time.".to_string()),
+        });
     }
     Ok(action.unwrap_or(Action::Screen { sidebar }))
 }
@@ -108,14 +112,14 @@ fn run(action: Action) -> Result<ExitCode, String> {
 }
 
 fn run_with(action: Action, cards: Vec<Card>) -> Result<ExitCode, String> {
-    let all_well = match action {
-        Action::Reset(targets) => reset::reset(&cards, &targets)?,
+    let all_well = match &action {
+        Action::Reset(targets) => reset::reset(&cards, targets)?,
         Action::List => {
             let answers = read(&cards);
             print(&list(&answers))?;
             complain(&answers)
         }
-        Action::Print | Action::Save(_) => {
+        Action::Print | Action::Save(_) | Action::PrintAndSave(_) => {
             let answers = read(&cards);
             let me = std::process::id();
             let programs = answers.iter().enumerate().flat_map(|(card, answer)| {
@@ -126,13 +130,16 @@ fn run_with(action: Action, cards: Vec<Card>) -> Result<ExitCode, String> {
             let time = host::now();
             let json = snapshot::snapshot(&host::host(), &driver, time, &answers, &programs.collect::<Vec<_>>());
             let text = snapshot::to_text(&json);
-            match action {
-                Action::Save(file) => {
-                    let file = file.map_or_else(|| default_file(time), Ok)?;
-                    save(&file, &text).map_err(|error| format!("{}: {error}", file.display()))?;
-                    print(&format!("Saved tt-smi log to: {}", file.display()))?;
-                }
-                _ => print(&text)?,
+            let prints = !matches!(action, Action::Save(_));
+            if let Action::Save(file) | Action::PrintAndSave(file) = &action {
+                let file = file.clone().map_or_else(|| default_file(time), Ok)?;
+                save(&file, &text).map_err(|error| format!("{}: {error}", file.display()))?;
+                let saved = format!("Saved tt-smi log to: {}", file.display());
+                // a program that reads the JSON gets nothing else
+                if prints { eprintln!("{saved}") } else { print(&saved)? }
+            }
+            if prints {
+                print(&text)?;
             }
             complain(&answers)
         }
@@ -191,11 +198,11 @@ fn list(answers: &[snapshot::Answer]) -> String {
     lines.join("\n")
 }
 
-/// In the folder that Tenstorrent's tt-smi uses.
+/// In the folder that Tenstorrent's tt-smi uses, with its name, but without the colons that Windows does not allow.
 fn default_file([year, month, day, hour, minute, second, _]: [u16; 7]) -> Result<PathBuf, String> {
     let home = std::env::home_dir().ok_or("This user has no folder. Give a file name after -f.")?;
     let name = format!("{month:02}-{day:02}-{year}_{hour:02}-{minute:02}-{second:02}_results.json");
-    Ok(home.join(".config").join("tenstorrent").join(name))
+    Ok(home.join("tt_smi_logs").join(name))
 }
 
 fn save(file: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -222,10 +229,13 @@ mod tests {
         assert_eq!(parsed("-f -"), Ok(Action::Print));
         assert_eq!(parsed("-f"), Ok(Action::Save(None)));
         assert_eq!(parsed("-f a.json"), Ok(Action::Save(Some("a.json".into()))));
+        assert_eq!(parsed("-s -f a.json"), Ok(Action::PrintAndSave(Some("a.json".into()))));
+        assert_eq!(parsed("-f --snapshot"), Ok(Action::PrintAndSave(None)));
+        assert_eq!(parsed("-ls --use_luwen --local"), Ok(Action::List));
         assert_eq!(parsed("-r"), Ok(Action::Reset(vec![])));
         assert_eq!(parsed("-r 0,1 2 --no_reinit"), Ok(Action::Reset(texts(&["0,1", "2"]))));
         assert_eq!(parsed("--reset=1"), Ok(Action::Reset(texts(&["1"]))));
-        for wrong in ["-x", "-s -r", "-glx_reset", "0", "-r -1", "--use_luwen"] {
+        for wrong in ["-x", "-s -r", "-f a -r", "-glx_reset", "--galaxy_6u_trays_reset", "0", "-r -1", "--json"] {
             assert!(parsed(wrong).is_err(), "{wrong}");
         }
     }

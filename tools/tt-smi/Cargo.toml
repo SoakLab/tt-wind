@@ -1,6 +1,6 @@
 [package]
 name = "tt-smi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Status of Tenstorrent Blackhole cards on Windows, for the tt-wind driver"
 license = "Apache-2.0"

@@ -9,7 +9,7 @@ without Python and tt-umd. Not made by Tenstorrent.
 |---|---|
 | `tt-smi` | live view of all cards; `h` shows its keys |
 | `tt-smi -ls` | lists the cards |
-| `tt-smi -s`, `tt-smi -f file` | everything about all cards as JSON |
+| `tt-smi -s`, `tt-smi -f file` | everything about all cards as JSON, on the screen or in a file, or both; without a name the file is in `tt_smi_logs` |
 | `tt-smi -r`, `tt-smi -r 0,2` | restarts all cards or some, one after the other |
 
 ## Why it was rebuilt in Rust
@@ -48,7 +48,9 @@ it has to wake the card.
   is `N/A`; the other one makes a wrong date from another number. `NUMBER_OF_TAGS` is gone; it was the number of the
   flash chip. A value that the firmware does not report is `N/A`, not 0.
 - It never uses the network, so it does not compare versions with those that Tenstorrent has tested.
-- Blackhole only, no Galaxy systems, no `--use_luwen`.
+- Blackhole only, no Galaxy systems. The other options of the original are accepted, so scripts with them go on working.
+  Those that have no meaning here change nothing: `--offline`, `--use_luwen`, `--local`, `--snapshot_no_tty`,
+  `--no_reinit`, `--eth_train_skip`. There is no key for a dark or light view; it has the colors of the console.
 
 ## Build and test
 

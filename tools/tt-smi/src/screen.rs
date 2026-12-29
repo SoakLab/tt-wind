@@ -10,7 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -30,6 +34,8 @@ const LOOK_FOR_CARDS_EVERY: Duration = Duration::from_secs(2);
 const HEART_STOPPED_AFTER: Duration = Duration::from_secs(5);
 
 const TABS: [&str; 6] = ["1 Cards", "2 Telemetry", "3 Memory", "4 Firmware", "5 Programs", "6 Health"];
+/// Below the title, see `draw`.
+const TABS_LINE: u16 = 1;
 const SIDEBAR_WIDTH: u16 = 36;
 /// Below this width the tables need the whole window.
 const ROOM_FOR_SIDEBAR: u16 = 120;
@@ -40,6 +46,7 @@ up, down, page up/down     scroll, when there are more rows than fit
 c                          show or hide the column about this PC
 h                          this help
 q, Esc                     quit
+mouse                      click a page, scroll with the wheel, mark text with Shift
 
 Load and memory in use are what the programs themselves tell the driver.
 The tt-metal for tt-wind does so. With other programs both stay 0.
@@ -85,6 +92,8 @@ pub fn run(sidebar: bool) -> io::Result<()> {
     let mut views: BTreeMap<String, Arc<Mutex<View>>> = BTreeMap::new();
     let mut looked: Option<Instant> = None;
     let mut terminal = ratatui::try_init()?;
+    // the keys do everything too, so a console without a mouse is no problem
+    let _ = execute!(io::stdout(), EnableMouseCapture);
     let result = loop {
         if looked.is_none_or(|time| time.elapsed() >= LOOK_FOR_CARDS_EVERY) {
             looked = Some(Instant::now());
@@ -109,12 +118,14 @@ pub fn run(sidebar: bool) -> io::Result<()> {
                         break Ok(());
                     }
                 }
+                Ok(Event::Mouse(mouse)) => app.mouse(mouse),
                 Ok(_) => {}
                 Err(error) => break Err(error),
             },
             Err(error) => break Err(error),
         }
     };
+    let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -234,6 +245,29 @@ impl App {
         }
         false
     }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if mouse.row == TABS_LINE => {
+                if let Some(tab) = tab_at(mouse.column) {
+                    (self.tab, self.scroll, self.help) = (tab, 0, false);
+                }
+            }
+            MouseEventKind::ScrollDown => self.scroll += 3,
+            MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_sub(3),
+            _ => {}
+        }
+    }
+}
+
+/// The page whose name is at this column of the line with the pages.
+fn tab_at(column: u16) -> Option<usize> {
+    let mut next = 0;
+    TABS.iter().position(|name| {
+        let start = next;
+        next = start + name.len() as u16 + 3; // a space on both sides, and the line to the next name
+        (start..next - 1).contains(&column)
+    })
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
@@ -651,6 +685,33 @@ mod tests {
         app.press(KeyCode::Char('1'), false);
         app.press(KeyCode::PageDown, false);
         assert!(picture(&mut app, 100, 10).contains("0000:08:00.0"));
+    }
+
+    #[test]
+    fn a_click_opens_the_page_under_it() {
+        let mut app = app(vec![view(0x40, 1, 157)]);
+        let text = picture(&mut app, 100, 24);
+        let line: Vec<char> = text.lines().nth(TABS_LINE as usize).unwrap().trim_matches('"').chars().collect();
+        let click = |column: usize, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: column as u16,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        for (tab, name) in TABS.iter().enumerate() {
+            let name: Vec<char> = name.chars().collect();
+            let start = line.windows(name.len()).position(|part| part == name).unwrap();
+            for column in [start, start + name.len() - 1] {
+                (app.tab, app.scroll) = ((tab + 1) % TABS.len(), 5);
+                app.mouse(click(column, TABS_LINE));
+                assert_eq!((app.tab, app.scroll), (tab, 0), "{name:?}");
+            }
+        }
+        let tab = app.tab;
+        for (column, row) in [(0, 0), (1, 2), (90, TABS_LINE), (line.iter().position(|c| *c == '\u{2502}').unwrap(), TABS_LINE)] {
+            app.mouse(click(column, row));
+            assert_eq!(app.tab, tab, "{column}, {row}");
+        }
     }
 
     #[test]
