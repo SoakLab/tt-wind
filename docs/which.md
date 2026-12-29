@@ -45,7 +45,7 @@ Two parts are hardly ever installed for themselves:
 
 | Part | Version | Needs exactly | Python |
 |---|---|---|---|
-| tt-wind | 100.4.10.1 | Windows 11 | none |
+| tt-wind | 100.4.11.0 | Windows 11 | none |
 | tt-winblas | 0.6.0 | | none; 3.10 or later for its Python package |
 | ttnn | 0.86.0.dev20261228+windows1 | ttnn-sfpi 8.7.0+windows1, the compiler for the card | 3.13 |
 | ttml (TT-Train) | 0.86.0.dev20261228+windows1 | the same ttnn | 3.13 |

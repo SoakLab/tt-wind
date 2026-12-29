@@ -180,7 +180,7 @@ details.
 
 ## Memory of a program for the card
 
-From 100.4.10.1 on, the card can read and write the memory of a program directly. Without it, each transfer goes through a
+From 100.4.11.0 on, the card can read and write the memory of a program directly. Without it, each transfer goes through a
 buffer of the driver, and the processor of the PC copies everything once more. On a fast PCIe link that copy can take longer than the
 transfer. It was tested on PCIe 4.0 x4 only, so how much a Gen5 x16 slot gains is not known.
 
