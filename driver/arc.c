@@ -579,6 +579,60 @@ TtWindArcLookAtBoot(
 }
 
 /*
+ * TtWindCardFailed - the card has stopped answering while it was in use:
+ * keep everybody away from it, without another access.
+ *
+ * On a PC like the one of the incident 2026-08-30 (reset.c) reads of such
+ * a card take 200 ms each, and one of them can stop the PC for good. So
+ * the programs lose their views of the card, as they do when the PC goes
+ * to sleep, and from now on the dispatcher refuses what needs the card
+ * (Ctx->CardFailed). What is left is to look at what the driver knows, and
+ * RESET_DEVICE. Caller holds ArcLock, and not StateLock.
+ */
+VOID
+TtWindCardFailed(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
+    )
+{
+    if (Ctx->NeedsHwInit || Ctx->CardFailed) {
+        return;
+    }
+    KdPrint(("ttwind: the card has stopped answering; only identification "
+             "and reset are available\n"));
+    Ctx->CardFailed = TRUE;
+    Ctx->SysmemVerified = FALSE;
+    TtWindUpdateTlbGate(Ctx);
+    TtWindRevokeCard(Ctx);
+}
+
+/*
+ * TtWindCheckCard - see whether the card still answers. It counts as failed
+ * if the boot status reads as all-1s Looks times in a row; the first look
+ * that finds anything else ends this. Does nothing while the card starts,
+ * stops, resets or has failed already. Caller holds ArcLock.
+ */
+VOID
+TtWindCheckCard(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ ULONG Looks
+    )
+{
+    UINT32 bootStatus;
+
+    if (Ctx->NeedsHwInit || Ctx->CardFailed || Ctx->FirmwarePending ||
+        Ctx->Stopping || Ctx->KernelTlb == NULL || Ctx->TlbRegs == NULL) {
+        return;
+    }
+    while (Looks-- != 0) {
+        if (TtWindArcLookAtBoot(Ctx, &bootStatus, NULL) !=
+            STATUS_DEVICE_DOES_NOT_EXIST) {
+            return;
+        }
+    }
+    TtWindCardFailed(Ctx);
+}
+
+/*
  * Discover the firmware message queue. Mirrors
  * blackhole_arc_msg_locate_queue (blackhole.c:566-597), with the route
  * to the APB block found by TtWindArcLookAtBoot.
@@ -975,6 +1029,8 @@ TtWindArcMsgSendLocked(
     _Inout_ PTTWIND_ARC_MSG Msg
     )
 {
+    NTSTATUS status;
+
     /*
      * Restricted state (armed reset not yet recovered, see reset.c):
      * every access in an exchange is MMIO through BAR0 (kernel TLB
@@ -985,13 +1041,17 @@ TtWindArcMsgSendLocked(
      * blocks SMC_MSG etc.; this check is the guard for the paths that do
      * NOT go through dispatch - power-up and power-down.
      */
-    if (Ctx->NeedsHwInit) {
+    if (Ctx->NeedsHwInit || Ctx->CardFailed) {
         return STATUS_REINITIALIZATION_NEEDED;
     }
     if (Ctx->KernelTlb == NULL || Ctx->TlbRegs == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
-    return TtWindArcExchange(Ctx, Msg);
+    status = TtWindArcExchange(Ctx, Msg);
+    if (status == STATUS_DEVICE_DOES_NOT_EXIST) {
+        TtWindCheckCard(Ctx, 1); /* all-1s once already */
+    }
+    return status;
 }
 
 NTSTATUS
@@ -1032,6 +1092,9 @@ TtWindArcFirmwareAnswers(
     status = TtWindArcExchange(Ctx, &msg);
     if (NT_SUCCESS(status) && msg.Header != 0) {
         status = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+    if (status == STATUS_DEVICE_DOES_NOT_EXIST) {
+        TtWindCheckCard(Ctx, 1);
     }
     return status;
 }
@@ -1109,9 +1172,14 @@ TtWindTelemetryTable(
 {
     UINT32 version;
 
-    *Tags = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_TAGS);
-    *Data = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_DATA);
+    *Data = 0;
     *Count = 0;
+    *Tags = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_TAGS);
+    if (*Tags == 0xFFFFFFFFu) {
+        TtWindCheckCard(Ctx, 1);
+        return FALSE;
+    }
+    *Data = TtWindArcApbRead32(Ctx, TTWIND_ARC_TELEMETRY_DATA);
 
     return NT_SUCCESS(TtWindArcCsmRead32(Ctx, *Tags, &version)) &&
            ((version >> 16) & 0xFF) <= 1 &&
@@ -1148,7 +1216,8 @@ TtWindIoctlTelemetry(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
-    if (ctx->NeedsHwInit || ctx->FirmwarePending || ctx->Stopping ||
+    if (ctx->NeedsHwInit || ctx->CardFailed || ctx->FirmwarePending ||
+        ctx->Stopping ||
         ctx->KernelTlb == NULL || ctx->TlbRegs == NULL ||
         ctx->ArcRoute == TTWIND_ARC_ROUTE_NONE ||
         !TtWindTelemetryTable(ctx, &tags, &data, &count)) {
@@ -1158,6 +1227,10 @@ TtWindIoctlTelemetry(
 
     for (i = 0; i < count && NT_SUCCESS(status); i++) {
         status = TtWindArcCsmRead32(ctx, tags + 8 + i * 4, &entry);
+        if (NT_SUCCESS(status) && entry == 0xFFFFFFFFu) {
+            TtWindCheckCard(ctx, 1);
+            status = ctx->CardFailed ? STATUS_REINITIALIZATION_NEEDED : status;
+        }
         tag = entry & 0xFFFF;
         if (NT_SUCCESS(status) && tag < TTWIND_TELEMETRY_TAGS) {
             status = TtWindArcCsmRead32(ctx, data + (entry >> 16) * 4,
@@ -1220,7 +1293,8 @@ TtWindIoctlTelemetryList(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
-    if (ctx->NeedsHwInit || ctx->FirmwarePending || ctx->Stopping ||
+    if (ctx->NeedsHwInit || ctx->CardFailed || ctx->FirmwarePending ||
+        ctx->Stopping ||
         ctx->KernelTlb == NULL || ctx->TlbRegs == NULL ||
         ctx->ArcRoute == TTWIND_ARC_ROUTE_NONE ||
         !TtWindTelemetryTable(ctx, &tags, &data, &count)) {
@@ -1230,6 +1304,10 @@ TtWindIoctlTelemetryList(
 
     for (i = 0; i < count && NT_SUCCESS(status); i++) {
         status = TtWindArcCsmRead32(ctx, tags + 8 + i * 4, &entry);
+        if (NT_SUCCESS(status) && entry == 0xFFFFFFFFu) {
+            TtWindCheckCard(ctx, 1);
+            status = ctx->CardFailed ? STATUS_REINITIALIZATION_NEEDED : status;
+        }
         if (NT_SUCCESS(status) && (entry & 0xFFFF) != 0 &&
             out->Count < TTWIND_TELEMETRY_LIST_MAX) {
             out->Entries[out->Count].Tag = entry & 0xFFFF;
@@ -1313,7 +1391,8 @@ TtWindIoctlTraffic(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
-    if (ctx->NeedsHwInit || ctx->FirmwarePending || ctx->Stopping ||
+    if (ctx->NeedsHwInit || ctx->CardFailed || ctx->FirmwarePending ||
+        ctx->Stopping ||
         ctx->KernelTlb == NULL || ctx->TlbRegs == NULL ||
         ctx->NocIdRegs == NULL || ctx->Niu1Regs == NULL ||
         ctx->ArcRoute == TTWIND_ARC_ROUTE_NONE) {
@@ -1339,6 +1418,13 @@ TtWindIoctlTraffic(
         }
     }
     ctx->LinkCounted = now;
+
+    /* What follows reads 144 registers across the NOC. */
+    TtWindCheckCard(ctx, 2);
+    if (ctx->CardFailed) {
+        WdfWaitLockRelease(ctx->ArcLock);
+        return STATUS_REINITIALIZATION_NEEDED;
+    }
 
     if (!ctx->PowerManaged || ctx->PowerFlags != 0) {
         fresh = ctx->MemoryCounted != 0 && now - ctx->MemoryCounted < limit;
@@ -1384,7 +1470,8 @@ TtWindTelemetryValue(
         return 0;
     }
     for (i = 0; i < count; i++) {
-        if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags + 8 + i * 4, &entry))) {
+        if (!NT_SUCCESS(TtWindArcCsmRead32(Ctx, tags + 8 + i * 4, &entry)) ||
+            entry == 0xFFFFFFFFu) {
             return 0;
         }
         if ((entry & 0xFFFF) == Tag) {
@@ -1542,13 +1629,15 @@ TtWindCoresOn(
     if (columns == 0) {
         return STATUS_SUCCESS;
     }
-    if (Ctx->NeedsHwInit || Ctx->KernelTlb == NULL || Ctx->TlbRegs == NULL) {
+    if (Ctx->NeedsHwInit || Ctx->CardFailed || Ctx->KernelTlb == NULL ||
+        Ctx->TlbRegs == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
     for (i = 0; i < TTWIND_CORE_COUNT(columns); i++) {
         reg = TtWindCoreRegister(Ctx, columns, i, TTWIND_TENSIX_NIU_CFG_0);
         value = READ_REGISTER_ULONG(reg);
         if (value == 0xFFFFFFFFu) {
+            TtWindCheckCard(Ctx, 1);
             return STATUS_IO_DEVICE_ERROR;
         }
         WRITE_REGISTER_ULONG(reg, value & ~TTWIND_NIU_TILE_CLK_OFF);
@@ -1655,8 +1744,8 @@ TtWindPowerUpdate(
     UINT32 wanted = 0;
     NTSTATUS status;
 
-    if (!Ctx->PowerManaged || Ctx->NeedsHwInit || Ctx->FirmwarePending ||
-        Ctx->Stopping) {
+    if (!Ctx->PowerManaged || Ctx->NeedsHwInit || Ctx->CardFailed ||
+        Ctx->FirmwarePending || Ctx->Stopping) {
         return STATUS_SUCCESS;
     }
 
@@ -1773,6 +1862,7 @@ TtWindArcExpectFirmware(
     )
 {
     Ctx->NeedsHwInit = FALSE;
+    Ctx->CardFailed = FALSE;
     Ctx->FirmwarePending = TRUE;
     Ctx->PowerManaged = FALSE;
     Ctx->PowerFailed = FALSE;
@@ -2049,7 +2139,7 @@ TtWindIoctlArcStatus(
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
 
-    if (ctx->NeedsHwInit) {
+    if (ctx->NeedsHwInit || ctx->CardFailed) {
         /*
          * Restricted state: the discovery probe is MMIO and the device
          * may be off the bus - report without touching the BARs
@@ -2064,6 +2154,9 @@ TtWindIoctlArcStatus(
         status = TtWindArcLocateQueue(ctx, &queueBase, &numEntries,
                                       &report);
         report.LastStatus = (unsigned int)status;
+        if (status == STATUS_DEVICE_DOES_NOT_EXIST) {
+            TtWindCheckCard(ctx, 1);
+        }
         if (NT_SUCCESS(status)) {
             report.Stage = TTWIND_ARC_STAGE_QUEUE_OK;
         } else if (report.Route != TTWIND_ARC_ROUTE_NONE) {

@@ -272,7 +272,8 @@ TtWindDestroyMapping(
  * TtWindRecordMapping - put a new, complete record on MappingList. When
  * another thread has closed the handle in the meantime, EvtFileCleanup
  * has already been there and the record would stay for good, so take the
- * view away again instead.
+ * view away again instead. The same if the handles have expired in the
+ * meantime: TtWindRevokeCard has already been there.
  *
  * Either way the record is no longer the caller's: from here on
  * EvtFileCleanup can free it at any moment.
@@ -283,18 +284,20 @@ TtWindRecordMapping(
     _In_ PTTWIND_USER_MAPPING Mapping
     )
 {
-    BOOLEAN closed;
+    PTTWIND_FILE_CONTEXT file = TtWindGetFileContext(Mapping->FileObject);
+    BOOLEAN closed, expired;
 
     WdfWaitLockAcquire(Ctx->StateLock, NULL);
-    closed = TtWindGetFileContext(Mapping->FileObject)->Closed;
-    if (!closed) {
+    closed = file->Closed;
+    expired = file->ResetGeneration != Ctx->ResetGeneration;
+    if (!closed && !expired) {
         InsertTailList(&Ctx->MappingList, &Mapping->ListEntry);
     }
     WdfWaitLockRelease(Ctx->StateLock);
 
-    if (closed) {
+    if (closed || expired) {
         TtWindDestroyMapping(Mapping);
-        return STATUS_FILE_CLOSED;
+        return closed ? STATUS_FILE_CLOSED : STATUS_DEVICE_REMOVED;
     }
     return STATUS_SUCCESS;
 }
@@ -609,21 +612,20 @@ TtWindExpireHandles(
 
 /*
  * TtWindRevokeCard - the card is about to lose its power or its driver
- * (D0Exit): unmap every user view of it and expire the handles. Views of
- * the sysmem buffer stay until their handles close: that is the PC's own
- * memory, and it is there until ReleaseHardware.
+ * (D0Exit), or it has stopped answering (arc.c TtWindCardFailed): unmap
+ * every user view of it and expire the handles. Views of the sysmem
+ * buffer stay until their handles close: that is the PC's own memory, and
+ * it is there until ReleaseHardware.
  */
 VOID
 TtWindRevokeCard(
-    _In_ WDFDEVICE Device
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx
     )
 {
-    PTTWIND_DEVICE_CONTEXT ctx = TtWindGetDeviceContext(Device);
-
-    WdfWaitLockAcquire(ctx->StateLock, NULL);
-    TtWindRevokeViews(ctx, NULL, TRUE);
-    TtWindExpireHandles(ctx);
-    WdfWaitLockRelease(ctx->StateLock);
+    WdfWaitLockAcquire(Ctx->StateLock, NULL);
+    TtWindRevokeViews(Ctx, NULL, TRUE);
+    TtWindExpireHandles(Ctx);
+    WdfWaitLockRelease(Ctx->StateLock);
 }
 
 /*

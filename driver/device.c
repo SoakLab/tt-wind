@@ -429,7 +429,7 @@ TtWindEvtDeviceD0Exit(
      * STATUS_DEVICE_REMOVED for every request until they open it again:
      * nothing they had on the card is there after the sleep.
      */
-    TtWindRevokeCard(Device);
+    TtWindRevokeCard(ctx);
     TtWindArcPowerDown(Device);
 
     /* ReleaseHardware may give the sysmem buffer back to Windows next. */

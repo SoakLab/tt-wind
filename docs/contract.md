@@ -62,7 +62,7 @@ takes its place here. `driver/ttwind_ioctl.h` describes each call in full.
 | Reset | `RESET_DEVICE`, the caller chooses how | `RESET_DEVICE` chooses by board, `POST_RESET` brings the card back. Not on a p300, whose two chips would both go: `ERROR_NOT_SUPPORTED` |
 | Power | `SET_POWER_STATE`, added up over all open handles; rest once nobody asks for anything (at once on Blackhole, after 5 s on Wormhole) | the same, always after 5 s. Before the rest it also takes back the highest clock that a killed program has left behind. Firmware before 18.12 has no power message, and 18.12 leaves the compute cores alone: before 19.0 the driver stops the clock of the compute cores by itself and starts it again before an open returns. The cores keep their state. It does so only when the processors of all cores are stopped already, so not after a program was killed. The GDDR interface stays on. tt-kmd does nothing with such firmware |
 | Locks between programs | `LOCK_CTL` | named mutexes in tt-kmd-lib |
-| A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED` |
+| A hung card | identification and reset only | the same; everything else fails with `ERROR_DEVICE_REINITIALIZATION_NEEDED`. It also holds for a card that hangs while it is in use: a program reports it with `REPORT_HANG`, or the driver notices by itself, and all programs lose their mappings of the card |
 | Diagnosis | sysfs, debugfs | `ARC_STATUS`, `SYSMEM_STATUS`; `ttwind-info check` makes the checks of tt-metal's `kmd_triage` that only read |
 | Not here | `GET_DRIVER_INFO`, `NOC_READ`, `NOC_WRITE`, `SET_NOC_CLEANUP`, `MAP_PEER_BAR`, `EXPORT_TLB_DMABUF`, `READ_EVENTS`, the firmware's log, telemetry in sysfs | |
 

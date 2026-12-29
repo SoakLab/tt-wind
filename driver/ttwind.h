@@ -400,6 +400,20 @@ typedef struct _TTWIND_DEVICE_CONTEXT {
     BOOLEAN NeedsHwInit;
 
     /*
+     * CardFailed - TRUE from the moment the card has stopped answering
+     * while it was in use (arc.c TtWindCardFailed): the driver has seen it
+     * itself, or a program has told it with REPORT_HANG. The programs have
+     * lost their views of the card by then, and the dispatcher lets
+     * through what it does while NeedsHwInit is TRUE.
+     *
+     * The difference is what RESET_DEVICE may do. The card is on the bus,
+     * and perhaps only one of its two NOCs is hung, so on a p150 the
+     * firmware may still be asked for a reset. A start of the firmware
+     * (TtWindArcExpectFirmware) clears this. Guarded like NeedsHwInit.
+     */
+    BOOLEAN CardFailed;
+
+    /*
      * Waiting for the firmware. After power-on the ARC firmware needs up
      * to a minute (it trains the GDDR memory), and the driver must not
      * hold up the start of Windows for that long: SelfManagedIoInit
@@ -571,7 +585,7 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL TtWindEvtIoDeviceControl;
 NTSTATUS TtWindMappingInitDevice(_In_ WDFDEVICE Device);
 EVT_WDF_FILE_CLEANUP TtWindEvtFileCleanup;
 VOID TtWindRevokeAllMappings(_In_ WDFDEVICE Device);
-VOID TtWindRevokeCard(_In_ WDFDEVICE Device);
+VOID TtWindRevokeCard(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 VOID TtWindExpireHandles(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
 NTSTATUS TtWindRecordMapping(_In_ PTTWIND_DEVICE_CONTEXT Ctx,
                              _In_ PTTWIND_USER_MAPPING Mapping);
@@ -616,6 +630,8 @@ NTSTATUS TtWindIoctlTelemetryList(_In_ WDFDEVICE Device,
 NTSTATUS TtWindIoctlTraffic(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request,
                             _Out_ size_t *BytesWritten);
 VOID TtWindArcExpectFirmware(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+VOID TtWindCardFailed(_In_ PTTWIND_DEVICE_CONTEXT Ctx);
+VOID TtWindCheckCard(_In_ PTTWIND_DEVICE_CONTEXT Ctx, _In_ ULONG Looks);
 BOOLEAN TtWindArcBringUp(_In_ WDFDEVICE Device);
 NTSTATUS TtWindArcMsgSendSync(_In_ WDFDEVICE Device,
                               _Inout_ PTTWIND_ARC_MSG Msg);

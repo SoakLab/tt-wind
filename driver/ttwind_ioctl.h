@@ -19,7 +19,7 @@
  * for writes (Direction, a reserved byte before). No structure changed
  * its size. SET_POWER_STATE is new in 100.4.3.0, TELEMETRY and handles that
  * only watch in 100.4.5.0, SET_USE and GET_USE in 100.4.7.0,
- * TELEMETRY_LIST and TRAFFIC in 100.4.8.0.
+ * TELEMETRY_LIST and TRAFFIC in 100.4.8.0, REPORT_HANG in 100.4.9.0.
  */
 
 #pragma once
@@ -95,6 +95,9 @@ DEFINE_GUID(GUID_DEVINTERFACE_TTWIND,
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_TTWIND_TRAFFIC \
     CTL_CODE(TTWIND_DEVICE_TYPE, 0x814, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define IOCTL_TTWIND_REPORT_HANG \
+    CTL_CODE(TTWIND_DEVICE_TYPE, 0x815, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /*
  * A handle that only watches. Add this to the symbolic link of the device
@@ -555,12 +558,13 @@ typedef struct _TTWIND_SET_POWER_STATE_IN {
  *
  * RESTRICTED state: until POST_RESET succeeds, only the ioctls that do
  * not need the hardware are accepted: GET_DEVICE_INFO, LINK_STATUS,
- * UNMAP_BAR, RESET_DEVICE, POST_RESET, SET_USE, GET_USE, and QUERY_SYSMEM, ARC_STATUS and
- * SYSMEM_STATUS (which then report without touching the card). Every
- * other ioctl fails with STATUS_REINITIALIZATION_NEEDED before touching
- * hardware. Stale handles (opened before the reset) fail everything with
+ * UNMAP_BAR, RESET_DEVICE, POST_RESET, SET_USE, GET_USE, REPORT_HANG, and
+ * QUERY_SYSMEM, ARC_STATUS and SYSMEM_STATUS (which then report without
+ * touching the card). Every other ioctl fails with
+ * STATUS_REINITIALIZATION_NEEDED before touching hardware. Stale handles (opened before the reset) fail everything with
  * STATUS_DEVICE_REMOVED. A card whose NOC is already hung when the
- * driver starts is put in the same state, as tt-kmd does.
+ * driver starts is put in the same state, as tt-kmd does, and so is one
+ * that stops answering later (REPORT_HANG).
  *
  * STARTING state: after power-on the firmware can need up to a minute.
  * Until it is ready (or 60 s have passed) the same short list is
@@ -755,6 +759,33 @@ typedef struct _TTWIND_USE {
 } TTWIND_USE;
 
 /*
+ * Input of IOCTL_TTWIND_REPORT_HANG. No output buffer.
+ *
+ * A program that has the card mapped tells the driver that the card has
+ * stopped answering: reads give all-1s after the completion timeout. The
+ * driver does not look for itself, because each read of a hung card can
+ * stop the PC. It takes the views of the card away from every program (an
+ * access after that is an access violation; views of sysmem stay) and
+ * makes all other handles stale. The device is then RESTRICTED, see
+ * RESET_DEVICE. The handle that reports stays valid and can ask for a
+ * reset. On a p150 the firmware has to do that, and to ask it takes a read
+ * of the card, with the risk above: to switch the PC fully off and on is
+ * the safe way. A stop and start of the device, and a sleep of the PC,
+ * end the state too.
+ *
+ * The driver comes to the same end by itself when one of its own reads
+ * gives all-1s and another look confirms it, and it looks when a program
+ * opens a card that nobody else has open.
+ *
+ * Succeeds without doing anything if the device is restricted already or
+ * its firmware is still starting. Flags and Reserved must be 0.
+ */
+typedef struct _TTWIND_REPORT_HANG_IN {
+    unsigned int Flags;          /* must be 0 */
+    unsigned int Reserved;       /* must be 0 */
+} TTWIND_REPORT_HANG_IN;
+
+/*
  * Output of IOCTL_TTWIND_TELEMETRY_LIST. No input buffer.
  *
  * Everything in the firmware's telemetry table, in its order, with the
@@ -822,6 +853,7 @@ static_assert(sizeof(TTWIND_TELEMETRY_OUT) == 336, "wire size");
 static_assert(sizeof(TTWIND_USE) == 16, "wire size");
 static_assert(sizeof(TTWIND_TELEMETRY_LIST_OUT) == 2056, "wire size");
 static_assert(sizeof(TTWIND_TRAFFIC_OUT) == 32, "wire size");
+static_assert(sizeof(TTWIND_REPORT_HANG_IN) == 8, "wire size");
 #else
 C_ASSERT(sizeof(TTWIND_DEVICE_INFO_OUT) == 120);
 C_ASSERT(sizeof(TTWIND_MAP_BAR_IN) == 24);
@@ -848,4 +880,5 @@ C_ASSERT(sizeof(TTWIND_TELEMETRY_OUT) == 336);
 C_ASSERT(sizeof(TTWIND_USE) == 16);
 C_ASSERT(sizeof(TTWIND_TELEMETRY_LIST_OUT) == 2056);
 C_ASSERT(sizeof(TTWIND_TRAFFIC_OUT) == 32);
+C_ASSERT(sizeof(TTWIND_REPORT_HANG_IN) == 8);
 #endif

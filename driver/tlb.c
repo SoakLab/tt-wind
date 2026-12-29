@@ -185,10 +185,10 @@ TtWindProgramTlb2M(
  * TtWindUpdateTlbGate - open or close the direct path of CONFIGURE_TLB
  * to match the state of the device.
  *
- * Called with ArcLock held after every change of NeedsHwInit,
- * FirmwarePending, PowerFailed or Stopping. Once this returns with the gate closed,
- * no CONFIGURE_TLB is writing registers on another thread, and none will
- * start to.
+ * Called with ArcLock held after every change of NeedsHwInit, CardFailed,
+ * FirmwarePending, PowerFailed or Stopping. Once this returns with the gate
+ * closed, no CONFIGURE_TLB is writing registers on another thread, and none
+ * will start to.
  */
 VOID
 TtWindUpdateTlbGate(
@@ -196,7 +196,8 @@ TtWindUpdateTlbGate(
     )
 {
     WdfWaitLockAcquire(Ctx->StateLock, NULL);
-    Ctx->TlbGateOpen = !Ctx->NeedsHwInit && !Ctx->FirmwarePending &&
+    Ctx->TlbGateOpen = !Ctx->NeedsHwInit && !Ctx->CardFailed &&
+                       !Ctx->FirmwarePending &&
                        !Ctx->PowerFailed && !Ctx->Stopping &&
                        Ctx->TlbRegs != NULL;
     WdfWaitLockRelease(Ctx->StateLock);

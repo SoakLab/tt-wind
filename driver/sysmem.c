@@ -391,7 +391,7 @@ TtWindSysmemArm(
 
     ctx->SysmemVerified = FALSE;
 
-    if (ctx->NeedsHwInit) {
+    if (ctx->NeedsHwInit || ctx->CardFailed) {
         /*
          * Restricted: no MMIO while a reset is in flight (reset.c).
          * Not a real attempt - deliberately do NOT overwrite the
@@ -474,7 +474,8 @@ TtWindSysmemDisarm(
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
     ctx->SysmemVerified = FALSE;
     TtWindPciBusMaster(ctx, FALSE);
-    if (!ctx->NeedsHwInit && ctx->OutboundIatu[0].Enabled &&
+    if (!ctx->NeedsHwInit && !ctx->CardFailed &&
+        ctx->OutboundIatu[0].Enabled &&
         TtWindDevicePresent(ctx)) {
         (VOID)TtWindIatuProgramOutbound(ctx, 0, 0, 0, 0);
     }
@@ -585,7 +586,7 @@ TtWindIoctlSysmemStatus(
 
     RtlCopyMemory(out->Probes, ctx->SysmemProbes, sizeof(out->Probes));
 
-    if (!ctx->NeedsHwInit && !ctx->FirmwarePending &&
+    if (!ctx->NeedsHwInit && !ctx->CardFailed && !ctx->FirmwarePending &&
         ctx->Bar2Iatu != NULL && TtWindDevicePresent(ctx)) {
         /* Live region-0 readback, in the arm path's write order. */
         static const UINT32 regOrder[TTWIND_SYSMEM_IATU_REGS] = {

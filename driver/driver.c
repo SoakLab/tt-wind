@@ -204,6 +204,10 @@ TtWindEvtDeviceAdd(
  * dispatcher refuses what needs the card (Ctx->PowerFailed): the status
  * reports stay available to find out why.
  *
+ * The first program after a while also gets a card that still answers, or
+ * one that is out of reach: what the last program did to it may have hung
+ * it without anybody noticing.
+ *
  * A handle that only watches leaves the card as it is.
  */
 VOID
@@ -224,6 +228,9 @@ TtWindEvtDeviceFileCreate(
     file->ProcessId = IoGetRequestorProcessId(WdfRequestWdmGetIrp(Request));
 
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
+    if (!file->Monitor && IsListEmpty(&ctx->OpenHandles)) {
+        TtWindCheckCard(ctx, 2);
+    }
     file->ResetGeneration = ctx->ResetGeneration;
     if (!file->Monitor) {
         file->PowerFlags = TTWIND_POWER_DEFAULT;

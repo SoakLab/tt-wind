@@ -827,11 +827,12 @@ VOID MmFreeContiguousMemorySpecifyCache(PVOID Va, SIZE_T Bytes,
 
     /*
      * From here on this memory belongs to somebody else. A window can
-     * stay open only after a reset that has not come (yet).
+     * stay open only after a reset that has not come (yet), or on a card
+     * that has stopped answering.
      */
     if (!OffBus()) {
         CHECK((Config16(COMMAND) & 4) == 0);
-        for (n = 0; n < 16 && !Ctx->NeedsHwInit; n++) {
+        for (n = 0; n < 16 && !Ctx->NeedsHwInit && !Ctx->CardFailed; n++) {
             CHECK((Card.Iatu[n * 0x200 / 4 + 1] >> 31) == 0);
         }
     }
@@ -1549,6 +1550,13 @@ static NTSTATUS SetPower(WDFFILEOBJECT File, UINT32 Flags)
     return Ioctl(File, IOCTL_TTWIND_SET_POWER_STATE, &in, sizeof(in), NULL, 0);
 }
 
+static NTSTATUS ReportHang(WDFFILEOBJECT File, UINT32 Flags, UINT32 Reserved)
+{
+    TTWIND_REPORT_HANG_IN in = { Flags, Reserved };
+
+    return Ioctl(File, IOCTL_TTWIND_REPORT_HANG, &in, sizeof(in), NULL, 0);
+}
+
 static TTWIND_ARC_STATUS_OUT ArcStatus(void)
 {
     TTWIND_ARC_STATUS_OUT out;
@@ -1864,14 +1872,259 @@ static void TestPulledOut(void)
     Card.Gone = TRUE;
     accesses = Card.Accesses;
     CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_DOES_NOT_EXIST);
-    CHECK(ArcStatus().LastStatus == (UINT32)STATUS_DEVICE_DOES_NOT_EXIST);
+    CHECK(CardViews == 0); /* an access to it could stop the PC */
+    CHECK(Unmap(A, va) == STATUS_DEVICE_REMOVED);
+    Open(A);
+    CHECK(ArcStatus().LastStatus == (UINT32)STATUS_REINITIALIZATION_NEEDED);
     CHECK(Ioctl(A, IOCTL_TTWIND_SYSMEM_STATUS, NULL, 0, &sysmem,
                 sizeof(sysmem)) == STATUS_SUCCESS && !sysmem.IatuValid);
     CHECK(Ioctl(A, IOCTL_TTWIND_LINK_STATUS, NULL, 0, &link, sizeof(link)) ==
           STATUS_DEVICE_DOES_NOT_EXIST);
-    CHECK(ResetDevice(B) == STATUS_DEVICE_BUSY); /* A still has a view */
+    CHECK(ResetDevice(A) == STATUS_DEVICE_DOES_NOT_EXIST);
     Stop();
     CHECK(Card.Accesses == accesses);
+}
+
+/* Both programs have the card mapped, and then it stops answering. */
+static void HangInUse(const BOARD *Board)
+{
+    UINT64 va;
+    UINT32 id;
+
+    Start(Board);
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    CHECK(MapTlb(A, id, &va) == STATUS_SUCCESS);
+    CHECK(MapBar(B, 4, 0, &va) == STATUS_SUCCESS);
+    CHECK(MapSysmem(B, 0, &va) == STATUS_SUCCESS);
+    CHECK(CardViews == 2 && HostViews == 1);
+    Card.Hung = TRUE;
+}
+
+/* What the driver does on a thread of its own when it finds the card hung. */
+static void NoticeHang(void)
+{
+    WdfWaitLockAcquire(Ctx->ArcLock, NULL);
+    TtWindCheckCard(Ctx, 2);
+    WdfWaitLockRelease(Ctx->ArcLock);
+}
+
+/* Nobody has the card any more, and nothing goes to it on its own. */
+static void CheckLetGo(void)
+{
+    TTWIND_DEVICE_INFO_OUT info;
+    UINT32 accesses = Card.Accesses;
+
+    CHECK(CardViews == 0 && !Ctx->TlbGateOpen);
+    CHECK(Ioctl(B, IOCTL_TTWIND_GET_DEVICE_INFO, NULL, 0, &info,
+                sizeof(info)) == STATUS_DEVICE_REMOVED);
+    Close(B);
+    Open(B);
+    CHECK(HostViews == 0);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    CHECK(ArcStatus().LastStatus == (UINT32)STATUS_REINITIALIZATION_NEEDED);
+    CHECK(SetPower(A, 0) == STATUS_REINITIALIZATION_NEEDED);
+    CHECK(PostReset(A) == STATUS_IO_DEVICE_ERROR);
+    Advance(20000);
+    CHECK(Card.Accesses == accesses);
+}
+
+/* A program notices it and says so: not one access after that. */
+static void TestHangReported(void)
+{
+    UINT32 accesses, reads;
+
+    HangInUse(&P150);
+    OpenAs(M, L"\\monitor");
+    accesses = Card.Accesses;
+    CHECK(ReportHang(M, 0, 0) == STATUS_ACCESS_DENIED);
+    CHECK(ReportHang(A, 1, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(ReportHang(A, 0, 1) == STATUS_INVALID_PARAMETER);
+    CHECK(CardViews == 2);
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS);
+    CheckLetGo();
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS); /* once more: nothing new */
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+
+    /* It ends, and somebody else opens the card. */
+    Close(A);
+    Close(B);
+    Close(M);
+    Advance(10000);
+    Open(A);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    CHECK(Card.Accesses == accesses);
+
+    /* The firmware would have to do the reset. It is asked only once. */
+    reads = Card.Reads;
+    CHECK(ResetDevice(A) == STATUS_DEVICE_HARDWARE_ERROR);
+    CHECK(Card.Reads - reads <= 2 && Card.Resets == 0);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+
+    /* A new start of the device brings it back, if the card has recovered. */
+    Card.Hung = FALSE;
+    Restart();
+    Open(A);
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* Only the NOC that the program used is hung: the firmware still answers. */
+static void TestHangOtherNoc(void)
+{
+    HangInUse(&P150);
+    Card.Hung = FALSE;
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS);
+    CHECK(ResetDevice(A) == STATUS_DEVICE_BUSY); /* B still sees the buffer */
+    CheckLetGo();
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS); /* in the middle of it */
+    Advance(2000);
+    CHECK(Card.Resets == 1 && PostReset(A) == STATUS_SUCCESS);
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* A p100 resets itself by its timer, however hung it is. */
+static void TestHangReset100(void)
+{
+    HangInUse(&P100);
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS);
+    CheckLetGo();
+    CHECK(ResetDevice(A) == STATUS_SUCCESS);
+    Advance(2000);
+    CHECK(Card.Resets == 1 && PostReset(A) == STATUS_SUCCESS);
+    CheckUp(TRUE);
+    Stop();
+}
+
+/* The driver notices by itself, with each thing that it reads. */
+static void TestHangNoticed(void)
+{
+    static TTWIND_TELEMETRY_LIST_OUT list;
+    static TTWIND_TELEMETRY_OUT telemetry;
+    TTWIND_TRAFFIC_OUT traffic;
+    UINT32 how, reads, answer;
+
+    for (how = 0; how < 5; how++) {
+        HangInUse(&P150);
+        OpenAs(M, L"\\monitor");
+        reads = Card.Reads;
+        switch (how) {
+        case 0:
+            CHECK(Message(0x90, 0, &answer) == STATUS_DEVICE_DOES_NOT_EXIST);
+            break;
+        case 1:
+            CHECK(Ioctl(M, IOCTL_TTWIND_TELEMETRY, NULL, 0, &telemetry,
+                        sizeof(telemetry)) != STATUS_SUCCESS);
+            break;
+        case 2:
+            CHECK(Ioctl(M, IOCTL_TTWIND_TELEMETRY_LIST, NULL, 0, &list,
+                        sizeof(list)) != STATUS_SUCCESS);
+            break;
+        case 3:
+            CHECK(ArcStatus().LastStatus ==
+                  (UINT32)STATUS_DEVICE_DOES_NOT_EXIST);
+            break;
+        default:
+            CHECK(ResetDevice(A) == STATUS_DEVICE_BUSY); /* does not look */
+            CHECK(Card.Reads == reads);
+            CHECK(Ioctl(M, IOCTL_TTWIND_TRAFFIC, NULL, 0, &traffic,
+                        sizeof(traffic)) == STATUS_REINITIALIZATION_NEEDED);
+            reads += 12; /* the PCIe tile's own registers */
+            break;
+        }
+        CHECK(Card.Reads - reads <= 2);
+        Open(A);
+        CheckLetGo();
+        Close(M);
+        Card.Hung = FALSE;
+        Stop();
+    }
+}
+
+/* Nobody says anything, as on 2026-12-28: the next program must not get it. */
+static void TestHangUnreported(void)
+{
+    UINT32 reads, id;
+
+    /* It opens the card right away... */
+    HangInUse(&P150);
+    Close(A);
+    Close(B);
+    reads = Card.Reads;
+    Open(A);
+    CHECK(Card.Reads - reads == 2);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    Card.Hung = FALSE;
+    Stop();
+
+    /* ... or after the driver has tried to put the card to rest. */
+    HangInUse(&P150);
+    Close(A);
+    Close(B);
+    reads = Card.Reads;
+    Advance(6000);
+    CHECK(Card.Reads - reads == 2);
+    Open(A);
+    CheckRefused(STATUS_REINITIALIZATION_NEEDED);
+    CHECK(Card.Reads - reads == 2);
+    Card.Hung = FALSE;
+    Stop();
+
+    /* A single wrong answer is no reason, and a healthy card costs one read. */
+    Start(&P150);
+    Close(A);
+    Close(B);
+    reads = Card.Reads;
+    Open(A);
+    CHECK(Card.Reads - reads == 1);
+    Open(B);
+    CHECK(Card.Reads - reads == 1); /* not for the second one */
+    CHECK(AllocateTlb(A, &id) == STATUS_SUCCESS);
+    Stop();
+}
+
+/*
+ * One program is just mapping the card when the driver finds it hung because
+ * of another one: no view may be left over.
+ */
+static void TestHangWhileMapping(void)
+{
+    NTSTATUS status;
+    UINT64 va;
+    UINT32 i;
+
+    for (i = 0; i < 4; i++) {
+        Start(&P150);
+        Card.Hung = TRUE;
+        Meanwhile = NoticeHang;
+        MeanwhileAfter = i % 2; /* before the work, or in its middle */
+        status = i < 2 ? MapBar(B, 0, 0, &va) : MapSysmem(B, 0, &va);
+        CHECK(status == (i == 2 ? STATUS_DEVICE_NOT_READY
+                                : STATUS_DEVICE_REMOVED));
+        CHECK(Meanwhile == NULL && CardViews == 0 && HostViews == 0);
+        Open(A);
+        CheckLetGo();
+        Card.Hung = FALSE;
+        Stop();
+    }
+}
+
+/* The sleep of the PC takes the card's power, and that brings it back. */
+static void TestHangThenSleep(void)
+{
+    HangInUse(&P150);
+    CHECK(ReportHang(A, 0, 0) == STATUS_SUCCESS);
+    PowerDown();
+    Advance(3600000);
+    ChipReset();
+    ConfigByWindows();
+    Card.Hung = FALSE;
+    Card.PowerOnAt = Card.Now;
+    PowerUp(FALSE);
+    Reopen();
+    CheckUp(TRUE);
+    Stop();
 }
 
 static void TestSleep(void)
@@ -2884,6 +3137,13 @@ static const struct { const char *Name; void (*Run)(void); } Tests[] = {
     { "answers that come too late, ring of 3",          TestLateAnswers3 },
     { "message queue with impossible contents",         TestBrokenQueue },
     { "card pulled out",                                TestPulledOut },
+    { "hangs in use: a program reports it",             TestHangReported },
+    { "hangs in use: the firmware still answers",       TestHangOtherNoc },
+    { "p100a: hangs in use, then reset",                TestHangReset100 },
+    { "hangs in use: the driver notices",               TestHangNoticed },
+    { "hangs in use: nobody reports it",                TestHangUnreported },
+    { "hangs in use, while a program maps it",          TestHangWhileMapping },
+    { "hangs in use, and the PC goes to sleep",         TestHangThenSleep },
     { "sleep, and a restart by Windows",                TestSleep },
     { "BAR numbers and mappings",                       TestBars },
     { "TLB windows",                                    TestWindows },

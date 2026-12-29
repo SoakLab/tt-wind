@@ -89,8 +89,8 @@ static void print_win32_error(const char *prefix, DWORD err)
                 "power-on this can take a minute.\n");
         break;
     case ERROR_DEVICE_REINITIALIZATION_NEEDED:
-        fprintf(stderr, "The driver keeps away from the card: it was hung "
-                "at the start, or a reset is\nnot finished. If this stays, "
+        fprintf(stderr, "The driver keeps away from the card: it has stopped "
+                "answering, or a reset is\nnot finished. If this stays, "
                 "shut the PC down and switch its power off and on.\n");
         break;
     case ERROR_DEVICE_HARDWARE_ERROR:

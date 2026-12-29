@@ -169,6 +169,7 @@ TtWindIoctlNeedsNoHardware(
     case IOCTL_TTWIND_POST_RESET:
     case IOCTL_TTWIND_SET_USE:
     case IOCTL_TTWIND_GET_USE:
+    case IOCTL_TTWIND_REPORT_HANG:
         return TRUE;
     default:
         return FALSE;
@@ -215,6 +216,42 @@ TtWindIoctlSetUse(
     file->MemoryUsed = in->MemoryUsed;
     file->BusyPerMille = in->BusyPerMille;
     file->UseTold = KeQueryInterruptTime();
+    WdfWaitLockRelease(Ctx->ArcLock);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Handler for IOCTL_TTWIND_REPORT_HANG: a program reads the card through
+ * its own view, so it is the first to notice that the card has stopped
+ * answering. Takes its word for it and does not touch the card: every
+ * further read of a hung NOC can take the PC with it.
+ */
+static NTSTATUS
+TtWindIoctlReportHang(
+    _In_ PTTWIND_DEVICE_CONTEXT Ctx,
+    _In_ WDFREQUEST Request
+    )
+{
+    WDFFILEOBJECT fileObject = WdfRequestGetFileObject(Request);
+    TTWIND_REPORT_HANG_IN *in;
+    NTSTATUS status;
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
+                                           (PVOID *)&in, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (fileObject == NULL || in->Flags != 0 || in->Reserved != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    WdfWaitLockAcquire(Ctx->ArcLock, NULL);
+    if (!Ctx->NeedsHwInit && !Ctx->FirmwarePending && !Ctx->Stopping) {
+        TtWindCardFailed(Ctx);
+        /* It may go on to ask for a reset. */
+        TtWindGetFileContext(fileObject)->ResetGeneration =
+            Ctx->ResetGeneration;
+    }
     WdfWaitLockRelease(Ctx->ArcLock);
     return STATUS_SUCCESS;
 }
@@ -308,7 +345,8 @@ TtWindEvtIoDeviceControl(
 
     /*
      * Restricted state (armed reset not yet recovered, see reset.c, or
-     * a chip that was hung when the driver started): the device may be
+     * a chip that was hung when the driver started, or that has stopped
+     * answering since): the device may be
      * off the bus, and on this platform an MMIO read during link-down
      * stalls the machine (incident 2026-08-30). Anything that could
      * touch MMIO or hand out a mapping of it fails BEFORE touching
@@ -320,7 +358,7 @@ TtWindEvtIoDeviceControl(
      * The same goes for a card that did not wake up from its rest.
      */
     WdfWaitLockAcquire(ctx->ArcLock, NULL);
-    restricted = ctx->NeedsHwInit;
+    restricted = ctx->NeedsHwInit || ctx->CardFailed;
     starting = ctx->FirmwarePending || ctx->PowerFailed;
     WdfWaitLockRelease(ctx->ArcLock);
 
@@ -415,6 +453,10 @@ TtWindEvtIoDeviceControl(
 
     case IOCTL_TTWIND_GET_USE:
         status = TtWindIoctlGetUse(ctx, Request, &bytesWritten);
+        break;
+
+    case IOCTL_TTWIND_REPORT_HANG:
+        status = TtWindIoctlReportHang(ctx, Request);
         break;
 
     default:

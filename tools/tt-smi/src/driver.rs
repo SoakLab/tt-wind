@@ -311,7 +311,7 @@ pub fn explain(error: &io::Error) -> String {
     let advice = match error.raw_os_error().unwrap_or(0) as u32 {
         ERROR_NOT_READY => " The card's firmware is still starting. After power-on this can take a minute.",
         ERROR_DEVICE_REINITIALIZATION_NEEDED => {
-            " The driver keeps away from the card: it was hung at the start, or a reset is not finished. \
+            " The driver keeps away from the card: it has stopped answering, or a reset is not finished. \
              If this stays, shut the PC down and switch its power off and on."
         }
         ERROR_DEVICE_HARDWARE_ERROR => {

@@ -523,8 +523,11 @@ TtWindIoctlPostReset(
         goto out;
     }
     if (!ctx->NeedsHwInit) {
-        /* Nothing pending (or already recovered): idempotent success. */
-        status = STATUS_SUCCESS;
+        /*
+         * Nothing pending (or already recovered): idempotent success. A
+         * card that has stopped answering needs RESET_DEVICE first.
+         */
+        status = ctx->CardFailed ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
         goto out;
     }
 
