@@ -367,9 +367,8 @@ sealed class Setup
                 code = RunScript("setup");
             }
         }
-        catch (Exception e)
+        catch (Exception e)   // all of them: a window that just disappears looks as if all had gone well
         {
-            if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException || e is System.ComponentModel.Win32Exception)) throw;
             Write(e.Message);
             if (e is InUse || e is IOException) Write(Say("Close tt-smi and other programs that use the card, then try again."));
             Keep(e);
@@ -422,22 +421,36 @@ sealed class Setup
             }
     }
 
+    [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder name, ref uint length);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+
+    // "" for a program that Windows protects or that has ended. Process.MainModule cannot be used
+    // for this: it fails with a NullReferenceException for programs that are just starting or ending.
+    static string PathOf(int id)
+    {
+        const uint QueryLimitedInformation = 0x1000;
+        var process = OpenProcess(QueryLimitedInformation, false, id);
+        if (process == IntPtr.Zero) return "";
+        try
+        {
+            var name = new StringBuilder(32768);
+            uint length = (uint)name.Capacity;
+            return QueryFullProcessImageNameW(process, 0, name, ref length) ? name.ToString() : "";
+        }
+        finally { CloseHandle(process); }
+    }
+
     // Files of a running program can be neither replaced nor deleted. Better to
     // find out before the first of them is gone.
     static void CheckInUse()
     {
-        var names = new List<string>();
-        foreach (var p in Process.GetProcesses())
-            using (p)
-            {
-                try
-                {
-                    if (p.Id != Process.GetCurrentProcess().Id && !Own.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase) && p.MainModule.FileName.StartsWith(Target + "\\", StringComparison.OrdinalIgnoreCase)) names.Add(p.ProcessName + ".exe");
-                }
-                catch (System.ComponentModel.Win32Exception) { }   // a protected process of Windows
-                catch (InvalidOperationException) { }              // it has just ended
-            }
-        if (names.Count > 0) throw new InUse(string.Join(", ", names.Distinct()));
+        var all = Process.GetProcesses();
+        var paths = all.Where(p => p.Id != Process.GetCurrentProcess().Id).Select(p => PathOf(p.Id)).ToList();
+        foreach (var p in all) p.Dispose();
+        var names = paths.Where(path => path.StartsWith(Target + "\\", StringComparison.OrdinalIgnoreCase)
+            && !Own.Contains(Path.GetFileNameWithoutExtension(path), StringComparer.OrdinalIgnoreCase)).Select(Path.GetFileName).Distinct().ToList();
+        if (names.Count > 0) throw new InUse(string.Join(", ", names));
     }
 
     void Unpack()
