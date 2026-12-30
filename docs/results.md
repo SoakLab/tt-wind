@@ -28,7 +28,7 @@ up to 300 W.
 
 With 100.4.7.0 and the [tt-metal for this driver](https://github.com/SoakLab/tt-metal/tree/p150-windows), a program that
 kept the cores at work all the time was shown with a load of 97 to 98 %, one that worked for 32 % of the time with 30 to
-31 %, and 8 GB of data as 8.0 GB.
+31 %, and 8 GB of data as 8.0 GB. That was version 0.81 of it. With 0.86 the load is shown and the memory reads 0.
 
 ## Memory
 

@@ -135,7 +135,8 @@ C:\ProgramData\Tenstorrent\Logs\    설치 기록
 - 상태 창, `tt-smi`, `ttwind-info status`는 쉬는 카드를 깨우지 않습니다.
 - 부하와 메모리 사용량은 카드를 쓰는 프로그램이 알려 주는 값입니다. 카드의 펌웨어(카드 안에서 도는 관리 프로그램)도 드라이버도
   이 값을 알 수 없습니다. [이 드라이버용 tt-metal](https://github.com/SoakLab/tt-metal/tree/p150-windows)은 알려 주고, 다른
-  프로그램을 쓰면 둘 다 0으로 나옵니다. 부하는 계산 코어가 하나라도 일한 시간의 비율입니다. 프로그램에서 알려 주는 방법은
+  프로그램을 쓰면 둘 다 0으로 나옵니다. 그 0.86판은 부하만 알려 주므로 메모리 사용량은 0으로 보입니다
+  ([까닭](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/changes.ko.md#1-윈도우)). 부하는 계산 코어가 하나라도 일한 시간의 비율입니다. 프로그램에서 알려 주는 방법은
   [docs/contract.md](docs/contract.md)(영어)에 있습니다.
 - 작업 관리자의 그래프는 계산(Compute), 메모리 읽기와 쓰기(Memory read, Memory write), PC에서 카드로 복사(Copy to card),
   카드에서 PC로 복사(Copy from card)입니다. 한 번에 네 개가 보이고, 그래프 제목을 누르면 다른 것으로 바꿀 수 있습니다. 메모리와

@@ -137,7 +137,8 @@ without the driver, and `Uninstall.exe` removes it. Or switch the PC off, take t
 - The monitor, `tt-smi` and `ttwind-info status` do not wake a card at rest.
 - Load and memory in use come from the programs themselves, because neither the firmware nor the driver can know them.
   The [tt-metal for this driver](https://github.com/SoakLab/tt-metal/tree/p150-windows) tells them; with other programs
-  both read 0. Load is the share of the time in which at least one compute core was at work.
+  both read 0. Its version 0.86 tells the load only, so the memory in use reads 0
+  ([why](https://github.com/SoakLab/tt-metal/blob/p150-windows/windows/changes.md#1-windows)). Load is the share of the time in which at least one compute core was at work.
   [docs/contract.md](docs/contract.md) says how a program does it.
 - Task Manager has graphs for compute, memory read, memory write, copy to card and copy from card. Four are visible at a
   time, and a click on the title of a graph chooses another. Memory and copies are shares of what the memory and the slot
