@@ -47,8 +47,8 @@ tt-wind  드라이버
 |---|---|---|---|
 | tt-wind | 100.4.11.0 | 윈도우 11 | 필요 없음 |
 | tt-winblas | 0.6.0 | | 필요 없음. 파이썬 꾸러미를 쓰면 3.10 이상 |
-| ttnn | 0.86.0.dev20261228+windows1 | ttnn-sfpi 8.7.0+windows1 (카드용 컴파일러) | 3.13 |
-| ttml (TT-Train) | 0.86.0.dev20261228+windows1 | 같은 ttnn | 3.13 |
+| ttnn | 0.86.0.dev20261228+windows2 | ttnn-sfpi 8.7.0+windows1 (카드용 컴파일러) | 3.13 |
+| ttml (TT-Train) | 0.86.0.dev20261228+windows2 | 같은 ttnn | 3.13 |
 | tt-umd | 0.9.20+windows1 | | 3.13 |
 | tt-exalens | 0.4.6+windows1 | tt-umd 0.9.20 | 3.13 |
 
